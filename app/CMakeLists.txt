@@ -71,6 +71,8 @@ set(SA2_SOURCES
     src/wwe2k14_renderer_stats.cpp
     # WWE 2K14: the job dispatcher's lost "done" event with few cores (from Jarrodfeng's port).
     src/wwe2k14_job_dispatch_fix.cpp
+    # Test builds: ends a stuck run by itself and logs every guest thread.
+    src/wwe2k14_debug_watch.cpp
     # Stage 2: the native renderer (src/me, masseffect-nx's PM4-ring Vulkan renderer as adapted by banjo-nx). It
     # replaces the emulated Xenos GPU with sa2_renderer_native = true; off by default until it draws SA2 right.
     src/me/me_native_system.cpp

@@ -4,6 +4,11 @@
 
 license_mask = 1
 
+# A test build ends itself: 5 minutes at most, or 2 minutes without a draw. 0 turns each off.
+wwe2k14_watch_exit_s = 300
+wwe2k14_watch_no_draw_exit_s = 120
+wwe2k14_watch_dump_s = 15
+
 # Renut's renderer on deko3d. The NRO has no Vulkan driver (build_switch.ps1 -NoNvk).
 sa2_renderer = "renut"
 renut_gpu_backend = "deko3d"

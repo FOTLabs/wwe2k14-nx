@@ -17,6 +17,7 @@
 #include <rex/system/gpu_plugin.h>
 
 #include "cpu/sa2_enhancements.h"
+#include "wwe2k14_debug_watch.h"
 #include "me/me_native_system.h"
 #include "me/sa2_render_mode.h"
 #include "profiler/sa2_cpu_profile_pc.h"
@@ -172,6 +173,7 @@ class Sa2App : public rex::ReXApp {
   // Video recording of the game image for testing (sa2_video_s = N seconds after start; 0 = off). Taken from the
   // presenter's guest output, so it works minimized and nothing can cover it.
   void OnPostSetup() override {
+    wwe2k14::debug::StartWatch(app_context(), window());
     // PC only: the sampling CPU profiler (sa2_cpu_profile_from_s) and the stack dump (sa2_stack_dump_s).
     nfsmw::perfil_pc::Arrancar();
     // Every 10 s: how often each active enhancement was used (a log shows they really ran).

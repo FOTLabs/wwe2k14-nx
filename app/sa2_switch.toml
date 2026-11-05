@@ -3,10 +3,20 @@
 # The game as a game_root folder beside the NRO. Also the built-in value from the next rebuild.
 asset_pack = false
 
+# Ends a stuck run by itself: 5 minutes at most, or 2 minutes without a draw. Thread dumps every 15 s while not drawing.
+wwe2k14_watch_exit_s = 300
+wwe2k14_watch_no_draw_exit_s = 120
+wwe2k14_watch_dump_s = 15
+
 log_level = "info"
 log_to_file = true
-switch_profile_stacks = true
-switch_profile_report = true
+# Each file open and read, with the guest call stack, up to this many lines.
+sa2_io_debug_log = 3000
+# Off: the watchdog logs where each guest thread is, and both known console locks with a known config had the profiler on.
+switch_profile_stacks = false
+switch_profile_report = false
+# Off: the first console run stopped 2 ms after this layout took effect (the suspect, not proven).
+sa2_renut_core_layout = false
 renut_memory_report = 10.0
 renut_gpu_profile = 10.0
 

@@ -19,6 +19,20 @@
 #include <rex/logging.h>
 #include <rex/string.h>
 
+// For debug logs: how the kernel has the first and last byte of a range mapped.
+std::string RexDescribeHostMemory(const void* address, size_t size) {
+  std::string out;
+  const uintptr_t first = reinterpret_cast<uintptr_t>(address);
+  for (const uintptr_t at : {first, first + (size ? size - 1 : 0)}) {
+    MemoryInfo info{};
+    u32 page = 0;
+    const Result rc = svcQueryMemory(&info, &page, at);
+    out += fmt::format("{}type {:#x} perm {:#x} attr {:#x} ipc {} dev {} rc {:#x}", out.empty() ? "" : ", ",
+                       info.type & MemState_Type, info.perm, info.attr, info.ipc_refcount, info.device_refcount, rc);
+  }
+  return out;
+}
+
 namespace rex::filesystem {
 
 namespace {

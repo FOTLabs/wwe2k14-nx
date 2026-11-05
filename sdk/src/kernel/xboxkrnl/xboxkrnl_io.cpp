@@ -25,8 +25,10 @@
 #include <rex/memory.h>
 #include <rex/hook.h>
 #include <rex/types.h>
+#include <rex/system/guest_backtrace.h>
 #include <rex/system/info/file.h>
 #include <rex/system/kernel_state.h>
+#include <rex/system/thread_state.h>
 #include <rex/system/util/string_utils.h>
 #include <rex/system/xevent.h>
 #include <rex/system/xfile.h>
@@ -52,6 +54,29 @@
  *
  * A monotonic clock read per call is a few nanoseconds next to a trip to the SD. It is on.
  */
+#if REX_PLATFORM_SWITCH
+std::string RexDescribeHostMemory(const void* address, size_t size);  // pack_storage_switch.cpp
+#endif
+
+namespace rex::system {
+std::string GuestBacktrace(const PPCContext& ctx, uint32_t stack_low, uint32_t stack_high, int max_frames) {
+  auto* memory = REX_KERNEL_MEMORY();
+  std::string out = fmt::format("lr {:08X}", uint32_t(ctx.lr));
+  uint32_t sp = ctx.r1.u32;
+  for (int i = 0; i < max_frames; ++i) {
+    if (sp < stack_low || sp >= stack_high || (sp & 3)) break;
+    const uint32_t caller = *memory->TranslateVirtual<const rex::be<uint32_t>*>(sp);
+    if (caller <= sp || caller > stack_high || (caller & 3) || caller < stack_low + 8) break;
+    out += fmt::format(" <- {:08X}", uint32_t(*memory->TranslateVirtual<const rex::be<uint32_t>*>(caller - 8)));
+    sp = caller;
+  }
+  return out;
+}
+}  // namespace rex::system
+
+REXCVAR_DEFINE_INT32(sa2_io_debug_log, 0, "Filesystem",
+                     "Log this many file opens and reads, with the path, the guest call stack and, for reads, a line "
+                     "when each starts and one when it ends (0 = none). Warnings, so each reaches the card at once.");
 REXCVAR_DEFINE_INT32(sa2_io_warning_ms, 8, "Filesystem",
                      "Logs a warning for every open or read that takes more than this many ms (0 = never).");
 REXCVAR_DEFINE_INT32(sa2_io_us_per_kb, 0, "Filesystem",
@@ -177,6 +202,21 @@ struct SnapshotIo {
 };
 SnapshotIo g_io_snapshot;
 std::mutex g_io_snapshot_mutex;
+
+std::atomic<int32_t> g_io_debug_lines{0};
+inline bool IoDebugLine() {
+  const int32_t limit = REXCVAR_GET(sa2_io_debug_log);
+  return limit > 0 && g_io_debug_lines.fetch_add(1, std::memory_order_relaxed) < limit;
+}
+
+std::string CurrentGuestBacktrace() {
+  auto* thread = rex::system::XThread::GetCurrentThread();
+  auto* state = rex::runtime::ThreadState::Get();
+  if (!thread || !state) return {};
+  const auto* kthread = thread->guest_object<rex::system::X_KTHREAD>();
+  if (!kthread) return {};
+  return rex::system::GuestBacktrace(*state->context(), uint32_t(kthread->stack_limit), uint32_t(kthread->stack_base));
+}
 
 inline uint64_t NowUs() {
   return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
@@ -512,6 +552,10 @@ u32 NtCreateFile_entry(mapped_u32 handle_out, u32 desired_access,
   }
 
   *handle_out = handle;
+  if (IoDebugLine()) {
+    REXFS_WARN("[dbg-io] open '{}' -> {:#x} handle {:#x} | {}", target_path, uint32_t(result), uint32_t(handle),
+               CurrentGuestBacktrace());
+  }
   if (XFAILED(result)) {
     REXKRNL_IMPORT_FAIL("NtCreateFile", "path='{}' -> {:#x}", target_path, result);
   } else {
@@ -585,10 +629,25 @@ u32 NtReadFile_entry(u32 file_handle, u32 event_handle, mapped_void apc_routine_
       // Where the read starts. If no offset is given, the game reads from the file position.
       const uint64_t displacement =
           byte_offset_ptr ? static_cast<uint64_t>(*byte_offset_ptr) : file->position();
+      const bool debug_line = IoDebugLine();
+      if (debug_line) {
+#if REX_PLATFORM_SWITCH
+        const std::string memory = RexDescribeHostMemory(
+            REX_KERNEL_MEMORY()->TranslateVirtual<void*>(buffer.guest_address()), buffer_length);
+#else
+        const std::string memory;
+#endif
+        REXFS_WARN("[dbg-io] read start '{}' at {} len {:#x} buf {:#x} [{}] | {}", file->path(), displacement,
+                   uint32_t(buffer_length), buffer.guest_address(), memory, CurrentGuestBacktrace());
+      }
       const uint64_t io_us_start = NowUs();
       result = file->Read(buffer.guest_address(), buffer_length,
                           byte_offset_ptr ? static_cast<uint64_t>(*byte_offset_ptr) : -1,
                           &bytes_read, apc_context.guest_address());
+      if (debug_line) {
+        REXFS_WARN("[dbg-io] read end '{}' -> {:#x}, {} bytes, {:.1f} ms", file->path(), uint32_t(result), bytes_read,
+                   double(NowUs() - io_us_start) / 1000.0);
+      }
       if (const int32_t us_kb = REXCVAR_GET(sa2_io_us_per_kb); us_kb > 0 && bytes_read) {
         std::this_thread::sleep_for(std::chrono::microseconds(uint64_t(us_kb) * bytes_read / 1024));
       }

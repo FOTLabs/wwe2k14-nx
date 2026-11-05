@@ -24,7 +24,11 @@
 #include <mach-o/dyld.h>
 #endif
 
+#include <memory>
+
 #include <rex/assert.h>
+#include <rex/cvar.h>
+#include <rex/platform.h>
 #include <rex/filesystem.h>
 #include <rex/logging.h>
 #include <rex/platform/env.h>
@@ -47,6 +51,11 @@ using rex_off64_t = off64_t;
 #define rex_fseeko64 fseeko64
 #define rex_ftello64 ftello64
 #define rex_ftruncate64 ftruncate64
+#endif
+
+#if REX_PLATFORM_SWITCH
+REXCVAR_DEFINE_INT32(sa2_io_bounce_kb, 1024, "Filesystem",
+                     "Reads over 4 KB go through a host buffer of this size (0 = straight into guest memory)");
 #endif
 
 namespace rex {
@@ -242,6 +251,36 @@ class PosixFileHandle : public FileHandle {
   }
   bool Read(size_t file_offset, void* buffer, size_t buffer_length,
             size_t* out_bytes_read) override {
+#if REX_PLATFORM_SWITCH
+    // When Horizon refuses the destination as a transfer buffer, libnx's own fallback fetches 4 KB per request, which
+    // can take minutes for a large read. Reading through host memory costs one copy and has no such case.
+    const size_t bounce_size = size_t(REXCVAR_GET(sa2_io_bounce_kb)) * 1024u;
+    if (bounce_size && buffer_length > 4096) {
+      static thread_local std::unique_ptr<uint8_t[]> bounce;
+      static thread_local size_t bounce_has = 0;
+      if (bounce_has != bounce_size) {
+        bounce = std::make_unique<uint8_t[]>(bounce_size);
+        bounce_has = bounce_size;
+      }
+      size_t total = 0;
+      while (total < buffer_length) {
+        const size_t piece = buffer_length - total < bounce_size ? buffer_length - total : bounce_size;
+        const ssize_t got = pread(handle_, bounce.get(), piece, file_offset + total);
+        if (got < 0) {
+          if (!total) {
+            *out_bytes_read = 0;
+            return false;
+          }
+          break;
+        }
+        if (got == 0) break;
+        std::memcpy(static_cast<uint8_t*>(buffer) + total, bounce.get(), size_t(got));
+        total += size_t(got);
+      }
+      *out_bytes_read = total;
+      return true;
+    }
+#endif
     ssize_t out = pread(handle_, buffer, buffer_length, file_offset);
     if (out < 0) {
       *out_bytes_read = 0;

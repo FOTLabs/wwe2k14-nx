@@ -771,7 +771,11 @@ X_STATUS HostPathFile::DirectRead(std::span<uint8_t> buffer, size_t byte_offset,
       // stopped, which is better than a single pread (that returned the short read and nothing more).
       break;
     }
+    const size_t before = total;
     total += read;
+    if (total / (64u << 20) != before / (64u << 20)) {
+      REXFS_WARN("[io] large read: {} MB of {} MB at offset {}", total >> 20, request >> 20, byte_offset);
+    }
   }
 
   *out_bytes_read = total;
