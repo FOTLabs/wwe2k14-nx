@@ -69,6 +69,8 @@ set(SA2_SOURCES
     src/sa2_debug_hooks.cpp
     # WWE 2K14: draw, clear and resolve counts, and what they cost, under either renderer.
     src/wwe2k14_renderer_stats.cpp
+    # WWE 2K14: the job dispatcher's lost "done" event with few cores (from Jarrodfeng's port).
+    src/wwe2k14_job_dispatch_fix.cpp
     # Stage 2: the native renderer (src/me, masseffect-nx's PM4-ring Vulkan renderer as adapted by banjo-nx). It
     # replaces the emulated Xenos GPU with sa2_renderer_native = true; off by default until it draws SA2 right.
     src/me/me_native_system.cpp
@@ -622,8 +624,8 @@ if(REXGLUE_PLATFORM_SWITCH)
     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/sa2_switch_defaults.toml")
     # The homebrew menu's entry: name, author, version and icon (app/icon.jpg, 256x256 JPEG).
     rexglue_switch_add_nro(sa2
-        NAME "Sonic Adventure 2"
-        AUTHOR "ChanseyIsTheBest"
-        VERSION "1.0.6"
+        NAME "WWE 2K14 (test)"
+        AUTHOR "wwe2k14-nx"
+        VERSION "0.0.1"
         ICON "${CMAKE_CURRENT_SOURCE_DIR}/icon.jpg")
 endif()

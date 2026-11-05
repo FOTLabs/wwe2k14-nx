@@ -24,6 +24,7 @@ $nvk = if ($env:NVK_SDK) { $env:NVK_SDK } else {
     'C:/devkitPro/mesa-switch-main-nfsmw-source/mesa-switch-main/mesa-unified-install/opt/devkitpro/portlibs/switch' }
 # devkitPro's installer exports DEVKITPRO as an MSYS path (/opt/devkitpro) that Windows CMake cannot open.
 $devkitpro = if ($env:DEVKITPRO -and (Test-Path $env:DEVKITPRO)) { $env:DEVKITPRO } else { 'C:/devkitPro' }
+$env:DEVKITPRO = $devkitpro  # the toolchain file reads it in CMake's try_compile too, where -D values don't reach
 $build = Join-Path $root 'out\nx'
 $glslang = Join-Path $root 'out\glslang\StandAlone\glslangValidator.exe'  # host tool: SPIR-V is portable
 if ($Reconfigure -or -not (Test-Path (Join-Path $build 'CMakeCache.txt'))) {

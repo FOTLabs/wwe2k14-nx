@@ -178,6 +178,39 @@ they are not the same frames: crowd, lights, banners, mat shadows and wrestlers 
 Limits: the fight is not on identical frames under the two renderers, and Renut has sa2-nx's other optimisations on, so the CPU
 gap is not Renut's alone. None of this predicts the console's CPU or GPU cost.
 
+## First Switch build
+
+Prepared 2026-11-05, not yet run on a console.
+
+    $env:NVK_SDK='F:/ufc3-work/mesa262/sdk'   # headers only with -NoNvk
+    tools\winuild_switch.ps1 -Jobs 4 -LtoJobs 4 -Pgo none -NoNvk -Reconfigure
+    tools/win/package_wwe2k14.sh <staging folder>
+
+The NRO is 116 MB, plain codegen, no PGO, no hot lists, so it is the slowest this renderer will be. The link's LTO step took
+about 12 minutes at 4 jobs. Renut on deko3d, 720p handheld and docked, three cores from the homebrew menu.
+
+- **Shaders:** `docs/renut-renderer.md`'s chain with `uam` built by MSYS2 gcc: `tools/deko3d_build_tools.sh` wants a MinGW clang
+  that is not installed. 677 shaders compile. New ones can still compile on the console the first time they are drawn.
+- **Game on the SD:** `switch/wwe2k14-nx/game_root`, 8.4 GB, 714 files, largest 818 MB. A pack would be 8 GB, which
+  `build_asset_pack.py` refuses for FAT32. So `asset_pack = false`.
+- **Config:** `app/sa2_switch_defaults.toml` holds only what differs from the PC, so the console runs what the PC tested. SA2's list
+  of natives and ring keys is gone. `sa2_renut_setter_marks` is off: on the PC its check turned it off a few seconds in anyway.
+- **Job dispatcher:** `app/src/wwe2k14_job_dispatch_fix.cpp`, Jarrodfeng's fix for a permanent entrance freeze with few CPU threads.
+  Checked on the PC: the scripted match still runs. Whether WWE would freeze without it on the Switch is untested.
+- **Record heap:** by reading the SDK, a virtual heap allocation is committed in one go and mapped once, so the 64 MiB costs no
+  more than it did in the physical heap's mirrors. It takes 64 MiB of backing from the start, and how much the records use is unknown.
+
+`tools/check_switch_build.py` fails three checks, all read and none a defect, but its lists are SA2's and need redoing for WWE:
+
+- No optimised flavour: expected on plain codegen.
+- Branch-to-self in `sub_82D29FC8` and `sub_83123B40`: a list walk that keeps comparing 0 to a non-zero target once the list ends,
+  with no memory read left in the loop. It spins forever in the guest too, so no barrier was lost.
+- One vector `fmla` in `sub_82727528`: two adjacent guest `fmadds`, packed. Same fused results.
+
+Not done: the fourth core (`tools/forwarder`, needs a forwarder install), PGO, hot lists. Other fixes on Jarrodfeng's list wait for
+their symptom. WWE's scene is 4x MSAA in four tiles, which may be the GPU's largest cost; his `wwe2k14_force_no_msaa` route is the
+reference if so.
+
 ## Which graphics route
 
 Renut draws WWE correctly on the PC. It is not yet the chosen final route. WWE already has its own direct path on the PC,
