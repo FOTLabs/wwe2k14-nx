@@ -12,6 +12,8 @@ log_level = "info"
 log_to_file = true
 # Each file open and read, with the guest call stack, up to this many lines.
 sa2_io_debug_log = 3000
+# Each distinct texture binding once, up to this many: text compared with the PC.
+wwe2k14_bind_log = 1500
 # Off: the watchdog logs where each guest thread is, and both known console locks with a known config had the profiler on.
 switch_profile_stacks = false
 switch_profile_report = false

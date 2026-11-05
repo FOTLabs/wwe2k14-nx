@@ -44,7 +44,9 @@ void DumpThreads(const char* why) {
   if (!kernel) return;
   REXLOG_WARN("[watch] threads ({}):", why);
   for (const auto& thread : kernel->object_table()->GetObjectsByType<rex::system::XThread>()) {
-    if (!thread || !thread->is_guest_thread() || !thread->thread_state()) continue;
+    // A finished thread stays in the table with its stack released.
+    if (!thread || !thread->is_guest_thread() || !thread->is_running() || !thread->thread_state()) continue;
+    if (!rex::system::GuestReadable(thread->guest_object())) continue;
     const auto* kthread = thread->guest_object<rex::system::X_KTHREAD>();
     if (!kthread) continue;
     const PPCContext& ctx = *thread->thread_state()->context();

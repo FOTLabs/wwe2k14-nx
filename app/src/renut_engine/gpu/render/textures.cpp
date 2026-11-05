@@ -1,6 +1,7 @@
 /**
  * @file    gpu/render/textures.cpp
  */
+#include <unordered_set>
 #include "renut_engine/gpu/render/textures.h"
 
 #include <algorithm>
@@ -27,6 +28,9 @@
 #include <rex/cvar.h>
 
 REXCVAR_DECLARE(bool, sa2_renut_direct_resolve_mips);  // sa2-nx (2026-10-28): render/draw.cpp
+
+REXCVAR_DEFINE_INT32(wwe2k14_bind_log, 0, "WWE2K14",
+                     "Log each distinct texture binding once, up to this many, to compare the PC and the console (0 = none)");
 
 namespace renut::gpu {
 
@@ -1088,6 +1092,41 @@ void TransitionTextureLocked(HostTexture *texture, plume::RenderTextureLayout la
   cmd->barriers(copy ? plume::RenderBarrierStage::COPY : plume::RenderBarrierStage::GRAPHICS,
                 plume::RenderTextureBarrier(texture->texture.get(), layout));
   texture->layout = layout;
+}
+
+// What a draw samples: the guest's description, what the host made of it and how the first guest bytes look.
+void LogTextureBindLocked(u32 slot_index, u32 texture_va, const TextureFetch &fetch, uint32_t host_slot, u32 pixel_shader) {
+  static const int limit = REXCVAR_GET(wwe2k14_bind_log);
+  static int logged = 0;
+  if (limit <= 0 || logged >= limit)
+    return;
+  static std::unordered_set<uint64_t> seen;
+  uint64_t key = texture_va ^ (uint64_t(pixel_shader) << 32);
+  for (u32 word : fetch.dword)
+    key = key * 0x100000001B3ull ^ word;
+  if (!seen.insert(key).second)
+    return;
+  ++logged;
+  u32 width = 0, height = 0, depth = 0;
+  fetch.Size(width, height, depth);
+  const HostTexture *t = texture_va ? TextureSlot(texture_va).get() : nullptr;
+  std::string content = "gpu or none";
+  if (t && !t->gpu_written && fetch.BasePage() && fetch.BasePage() < 0x20000) {
+    const auto *bytes = GuestPtr<const uint8_t>(0xA0000000u | (fetch.BasePage() << 12));
+    int nonzero = 0, ff = 0;
+    for (int i = 0; i < 256; ++i) {
+      nonzero += bytes[i] != 0;
+      ff += bytes[i] == 0xFF;
+    }
+    content = fmt::format("256 bytes: {} nonzero, {} FF, starts {:02X}{:02X}{:02X}{:02X}{:02X}{:02X}{:02X}{:02X}", nonzero, ff,
+                          bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7]);
+  }
+  RGPU_WARN("[bind] frame {} ps {:08X} s{} va {:08X} fetch {:08X} {:08X} {:08X} {:08X} {:08X} {:08X} | fmt {} {}x{}x{} swizzle {:o} "
+            "tiled {} endian {} | host {} mips {} written {} view swizzle {:o} slot {} | {}",
+            g_frame, pixel_shader, slot_index, texture_va, fetch.dword[0], fetch.dword[1], fetch.dword[2], fetch.dword[3],
+            fetch.dword[4], fetch.dword[5], int(fetch.Format()), width, height, depth, fetch.Swizzle(), fetch.Tiled(),
+            fetch.Endian(), t ? int(t->host_format) : -1, t ? t->mip_levels : 0, t ? t->gpu_written : false,
+            t ? t->view_swizzle : 0, host_slot, content);
 }
 
 TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetch, BindEffects *fx) {

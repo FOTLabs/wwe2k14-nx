@@ -33,6 +33,13 @@ std::string RexDescribeHostMemory(const void* address, size_t size) {
   return out;
 }
 
+bool RexHostReadable(const void* address) {
+  MemoryInfo info{};
+  u32 page = 0;
+  return R_SUCCEEDED(svcQueryMemory(&info, &page, reinterpret_cast<uintptr_t>(address))) && (info.perm & Perm_R) &&
+         (info.type & MemState_Type) != MemType_Unmapped;
+}
+
 namespace rex::filesystem {
 
 namespace {

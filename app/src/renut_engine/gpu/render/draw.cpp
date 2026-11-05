@@ -2098,6 +2098,7 @@ void FillTextures(const GuestDevice &device, u32 fetch_mask, SharedConstants &sc
     }
     BindEffects fx;
     const TextureBinding binding = BindTextureLocked(texture_va, fetch, &fx);
+    LogTextureBindLocked(r, texture_va, fetch, binding.slot, device.U32(d3d::kDeviceOffsetPixelShader));
     if (slot_fx)
       slot_fx[r] = fx;
     const uint32_t dim = binding.dimension == TextureDimension::Tex3D  ? 1

@@ -56,17 +56,28 @@
  */
 #if REX_PLATFORM_SWITCH
 std::string RexDescribeHostMemory(const void* address, size_t size);  // pack_storage_switch.cpp
+bool RexHostReadable(const void* address);                            // pack_storage_switch.cpp
 #endif
 
 namespace rex::system {
+bool GuestReadable(uint32_t guest_address) {
+#if REX_PLATFORM_SWITCH
+  return RexHostReadable(REX_KERNEL_MEMORY()->TranslateVirtual<const void*>(guest_address));
+#else
+  (void)guest_address;
+  return true;
+#endif
+}
+
 std::string GuestBacktrace(const PPCContext& ctx, uint32_t stack_low, uint32_t stack_high, int max_frames) {
   auto* memory = REX_KERNEL_MEMORY();
   std::string out = fmt::format("lr {:08X}", uint32_t(ctx.lr));
   uint32_t sp = ctx.r1.u32;
   for (int i = 0; i < max_frames; ++i) {
-    if (sp < stack_low || sp >= stack_high || (sp & 3)) break;
+    if (sp < stack_low || sp >= stack_high || (sp & 3) || !GuestReadable(sp)) break;
     const uint32_t caller = *memory->TranslateVirtual<const rex::be<uint32_t>*>(sp);
     if (caller <= sp || caller > stack_high || (caller & 3) || caller < stack_low + 8) break;
+    if (!GuestReadable(caller - 8)) break;
     out += fmt::format(" <- {:08X}", uint32_t(*memory->TranslateVirtual<const rex::be<uint32_t>*>(caller - 8)));
     sp = caller;
   }
