@@ -5,9 +5,3 @@
 
 #include <rex/ppc.h>
 
-extern "C" void renut_native_sub_8254D9A8(PPCContext& ctx, uint8_t* base);  // AllocateInlineData
-extern "C" void renut_native_sub_8254F400(PPCContext& ctx, uint8_t* base);  // CBlocker::Check
-extern "C" void renut_native_sub_82565758(PPCContext& ctx, uint8_t* base);  // D3DDevice_BeginVertices
-extern "C" void renut_native_sub_82565C18(PPCContext& ctx, uint8_t* base);  // D3DDevice_DrawVerticesUP
-extern "C" void renut_native_sub_82565C60(PPCContext& ctx, uint8_t* base);  // D3DDevice_DrawVertices
-extern "C" void renut_native_sub_82566078(PPCContext& ctx, uint8_t* base);  // D3DDevice_DrawIndexedVertices

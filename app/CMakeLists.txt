@@ -67,6 +67,8 @@ set(SA2_SOURCES
     src/sa2_crash_log.cpp
     # Temporary hooks that log the callers of functions a boot crashed in.
     src/sa2_debug_hooks.cpp
+    # WWE 2K14: draw, clear and resolve counts, and what they cost, under either renderer.
+    src/wwe2k14_renderer_stats.cpp
     # Stage 2: the native renderer (src/me, masseffect-nx's PM4-ring Vulkan renderer as adapted by banjo-nx). It
     # replaces the emulated Xenos GPU with sa2_renderer_native = true; off by default until it draws SA2 right.
     src/me/me_native_system.cpp

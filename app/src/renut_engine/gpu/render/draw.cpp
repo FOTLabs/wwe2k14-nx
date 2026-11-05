@@ -1,6 +1,7 @@
 /**
  * @file    gpu/render/draw.cpp
  */
+#include "wwe2k14_renderer_stats.h"
 #include "renut_engine/gpu/render/draw.h"
 
 #include <algorithm>
@@ -4137,6 +4138,7 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
   if (declaration)
     __builtin_prefetch(declaration);
   if (!vs || !declaration) {
+    wwe2k14::stats::NoteDropped(vs ? wwe2k14::stats::kDroppedNoDeclaration : wwe2k14::stats::kDroppedNoVertexShader);
     static uint32_t logged = 0;
     if (LogLimited(logged, 16)) {
       const u32 va = vs ? declaration_va : vs_va;

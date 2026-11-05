@@ -111,6 +111,12 @@ class Sa2App : public rex::ReXApp {
   // (src/me), and the emulated Xenos GPU plugin is not loaded (ReXApp only loads it when config.graphics is empty).
   void OnPreSetup(rex::RuntimeConfig& config) override {
     sa2::enh::ApplyGpuBoost();
+    if (!rex::cvar::HasNonDefaultValue("ignore_offset_for_ranged_allocations"))
+      rex::cvar::SetFlagByName("ignore_offset_for_ranged_allocations", "true");
+#if !defined(__SWITCH__)
+    // Renut on the PC: Vulkan as well, so both renderers run on the same API (its own default is D3D12).
+    if (!rex::cvar::HasNonDefaultValue("renut_gpu_backend")) rex::cvar::SetFlagByName("renut_gpu_backend", "vulkan");
+#endif
 #if SA2_RENUT_RENDERER
     if (banjo::renut_gpu::Active()) {
       // No SDK graphics system and no GPU plugin: the renderer is the app's (its own window swapchain and thread).
@@ -131,7 +137,6 @@ class Sa2App : public rex::ReXApp {
     const auto set_default = [](const char* name, const char* value) {
       if (!rex::cvar::HasNonDefaultValue(name)) rex::cvar::SetFlagByName(name, value);
     };
-    set_default("ignore_offset_for_ranged_allocations", "true");
 #if !defined(__SWITCH__)
     // The emulated GPU, for the PC reference picture. D3D12 hung the device 70 s into the first boot, and the PC port
     // notes the same title faulting there: Vulkan. Its plugin registers its settings when it loads, so load it here.

@@ -7,6 +7,8 @@
 
 // The store cards' host-side counters (banjo-nx's runtime, PC diagnostics): none.
 extern "C" uint64_t RexStoreCardsHostBytes(int) { return 0; }
+// WWE 2K14 (first boot): the plain codegen has no store-card marks, so Renut hashes its cached copies.
+extern "C" const bool g_banjo_store_cards = false;
 
 // Keys of banjo-nx's own native renderer (its src/me) that Renut's tuning reads too: defined here with banjo-nx's
 // defaults and descriptions.

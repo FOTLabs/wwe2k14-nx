@@ -12,6 +12,8 @@
 #include <rex/hook.h>
 #include <rex/ppc.h>
 
+#include "wwe2k14_renderer_stats.h"
+
 namespace banjo::renut_gpu {
 
 // banjo_renderer == "renut", read once (the choice holds for the session). banjo-nx (2026-10-19): inline, a byte load
@@ -72,3 +74,27 @@ inline bool Active() {
     __imp__##subroutine(ctx, base);                                                    \
     return;                                                                            \
   }
+
+// wwe2k14: a hook timed and counted under either renderer (wwe2k14_renderer_stats.h).
+#define WWE_RENUT_HOOK_TIMED(subroutine, function, kind)                               \
+  REX_EXTERN(__imp__##subroutine);                                                     \
+  extern "C" REX_FUNC(subroutine) {                                                    \
+    ::wwe2k14::stats::Scope wwe_scope(::wwe2k14::stats::kind);                         \
+    if (::banjo::renut_gpu::Active()) {                                                \
+      ::rex::ppc::HostToGuestFunction<function>(ctx, base);                            \
+      return;                                                                          \
+    }                                                                                  \
+    __imp__##subroutine(ctx, base);                                                    \
+  }
+#define WWE_RENUT_HOOK_RAW_TIMED(subroutine, kind)                                     \
+  REX_EXTERN(__imp__##subroutine);                                                     \
+  static void banjo_renut_raw_##subroutine(PPCContext& ctx, uint8_t* base);            \
+  extern "C" REX_FUNC(subroutine) {                                                    \
+    ::wwe2k14::stats::Scope wwe_scope(::wwe2k14::stats::kind);                         \
+    if (::banjo::renut_gpu::Active()) {                                                \
+      banjo_renut_raw_##subroutine(ctx, base);                                         \
+      return;                                                                          \
+    }                                                                                  \
+    __imp__##subroutine(ctx, base);                                                    \
+  }                                                                                    \
+  static void banjo_renut_raw_##subroutine([[maybe_unused]] PPCContext& __restrict ctx, uint8_t* base)

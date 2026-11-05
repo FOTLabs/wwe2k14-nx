@@ -164,6 +164,10 @@ static constexpr std::pair<DeclUsage, size_t> INTERPOLATORS[] =
     { DeclUsage::Normal, 2 },
     { DeclUsage::Tangent, 0 },
     { DeclUsage::Binormal, 0 },
+    // mk9-nx (2026-10-20): Mortal Kombat Komplete Edition (UE3) passes COLOR2 and COLOR3 too (135 of its 5,075 runtime
+    // shaders). Last, so every earlier interpolator keeps its location (25 in all, inside 905's 32-bit mask).
+    { DeclUsage::Color, 2 },
+    { DeclUsage::Color, 3 },
 #endif
 };
 
