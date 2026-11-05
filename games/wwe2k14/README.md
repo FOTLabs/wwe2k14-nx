@@ -81,6 +81,60 @@ These show the fields are used at those offsets with the right access type. What
 function it sits in. Jarrodfeng's port reads 12240, 12920, 12904, 12812, 12816, 12832, 13068 and 13072 with the same meanings,
 and hooks the same functions the MK9 route found (`82CB19E0`, `82CB1520`, `82CB4B00`, `82CB37C0`, `82CB6EA8`, `82CB5D80`).
 
+## Renut's hooks at WWE's addresses
+
+Not applied yet. Found from `docs/mk9-renut-census.md` in mk9-nx: the MK9 function compared with WWE's by instruction shape, ignoring
+offsets and call targets. 1.00 means the same instructions. `app/src/renut_engine/gpu/d3d/hooks/state.cpp` is not built in sa2-nx
+or mk9-nx, so its setter addresses do not count.
+
+| Function | SA2 | MK9 | WWE | Match |
+|---|---|---|---|---|
+| Direct3D_CreateDevice | 8254FC10 | 82BF6108 | 82CB2758 | 1.00 |
+| InitializePresentationParameters | 8255CB20 | 82C014C8 | 82CC0B20 | 0.95 |
+| InitializeApiState | 8255C150 | 82C01260 | 82CC0150 | 1.00 |
+| hardware path setup 1 | | 82BF5F90 | 82CB25E0 | 1.00 |
+| hardware path setup 2 | | 82BF57A8 | 82CB2080 | 0.70; same start and caller |
+| hardware path setup 3 | | 82BEB450 | 82CB10B8 | 1.00 |
+| InsertCallback | 8254EEE8 | 82BFD090 | 82CB71D0 | 1.00 |
+| SynchronizeToPresentationInterval | 825589D8 | 82BF6928 | 82CB3300 | 0.97 |
+| KickOff | 8254EBB8 | 82BFCD60 | 82CB6EA8 | 1.00 |
+| KickOffSegment | 8254E830 | 82BFCBD8 | 82CB6B20 | 1.00 |
+| BeginRingBig | 8254EDF8 | 82BFCFA0 | 82CB70E0 | 1.00 |
+| RingBufferDeviceAllocate | 8254D4B8 | 82BFB948 | 82CB57F0 | 1.00 |
+| AllocateInlineData | 8254D9A8 | 82BFBB78 | 82CB5C98 | 1.00 |
+| ring segment allocator | 8254DA90 | 82BFC0B0 | 82CB5D80 | 0.86 |
+| SetRingBufferParameters | 8254EF40 | 82BFD0E8 | 82CB7228 | 1.00 |
+| Swap | 82558E98 | 82BF6D58 | 82CB37C0 | 0.90; hooked and counting frames |
+| BlockOnFence | 8254D6E8 | 82BFBC60 | 82CB5A20 | 1.00 |
+| CBlocker::Check | 8254F400 | 82BF5680 | 82CB1F50 | 0.93 |
+| IsFencePending | 8254ECF8 | 82BFCEA0 | 82CB6FE8 | 1.00 |
+| DrawIndexedVertices | 82566078 | 82BF0DF8 | 82CB19E0 | 1.00 |
+| BeginVertices | 82565758 | 82BEFEF8 | 82CB1520 | 1.00 |
+| EndVertices (not hooked) | | 82BEFEE8 | 82CB1510 | same but one offset, 13844 |
+| ClearF | 82563978 | 82BEF680 | 82CB4B00 | 1.00 |
+| Resolve | 825656F8 | 82BFB4C8 | 82CAFB88 | 1.00 |
+| D3DResource_Destroy | 8254A200 | 82BE5318 | 82CAD760 | 0.92 |
+| XGRegisterVertexShader | 8255E658 | 82BEB740 | 82CB12D8 | 1.00 |
+| XGRegisterPixelShader | 8255DBF8 | 82BE9B98 | 82CB0978 | 12 words the same; not a pdata start, as in MK9 |
+| CreateVertexDeclaration | 8255E198 | 82BEA068 | 82CB0ED8 | 1.00 |
+
+No WWE function found, and none needed so far: DrawVertices, DrawVerticesUP, DrawIndexedVerticesUP, and `D3DVertexShader_Bind`,
+which MK9's comments tie to UE3. `82C1B2F8` looks like a game-side DrawVerticesUP: BeginVertices, memcpy, EndVertices.
+
+`82CB9250`, `82CB9900` and `82CB9D20` have the same state flush as the draws and match nothing MK9 hooks, but were called 0 times
+in the attract loop.
+
+**What the game draws**, per frame, counted on the PC over about 2 minutes of attract loop and demo match:
+
+| | Title screen | Demo match |
+|---|---|---|
+| DrawIndexedVertices | 0 | 1,120 to 1,700 |
+| BeginVertices | 3 to 380 | 33 |
+| ClearF | 1 | 30 |
+| Resolve | 1 | 54 |
+
+Indexed draws and resolves are where Renut's cost per draw and copy will show. The demo match is not a played one.
+
 ## Which graphics route
 
 Renut is the route to the first picture. It is not yet the chosen final route. WWE already has its own direct path on the PC,
