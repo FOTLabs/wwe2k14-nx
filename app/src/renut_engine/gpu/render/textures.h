@@ -235,6 +235,10 @@ extern uint64_t g_texture_epoch;
 extern uint64_t g_depth_epoch;
 TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetch, BindEffects *fx = nullptr);
 void LogTextureBindLocked(u32 slot_index, u32 texture_va, const TextureFetch &fetch, uint32_t host_slot, u32 pixel_shader);
+// wwe2k14_linear_trace: the base page of a traced texture the draw being made samples (0: none), cleared by the call;
+// 'slot': the fetch slot | the host slot << 8. LinearTraceLineLocked: whether a line is left (and takes it).
+u32 TracedDrawPageLocked(u32 *slot);
+bool LinearTraceLineLocked();
 
 // banjo-nx (2026-10-19, banjo_deko3d_depth_handover; render/draw.cpp): the slot a depth resolve destination is sampled
 // through while its content is a target's image ('mapping': the fetch swizzle as its own views take it), or UINT32_MAX

@@ -4754,6 +4754,26 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
   }
   if (reuse_on)
     preuse = {hint.seq, PipelineLookupsLocked(), prebuild_epoch, pipeline};
+  // wwe2k14_linear_trace: the whole state of each distinct draw that samples a traced texture (a line of menu text).
+  if (u32 traced_slot = 0, traced_page = TracedDrawPageLocked(&traced_slot); traced_page) {
+    static std::unordered_set<uint64_t> seen;
+    uint64_t h = 0xcbf29ce484222325ull ^ traced_page;
+    const auto *kb = reinterpret_cast<const uint8_t *>(&key);
+    for (size_t i = 0; i < sizeof(key); ++i)
+      h = (h ^ kb[i]) * 0x100000001B3ull;
+    if (seen.insert(h).second && LinearTraceLineLocked()) {
+      RGPU_WARN("[linear-draw] frame {} page {:05X} slot {}/{} | VS {:016X} PS {:016X} | prim {} colors {} fmt {} "
+                "depth fmt {} samples {} | blend {:08X} mask {:08X} depthctl {:08X} mode {:08X} a2c {} | alpha "
+                "test {} key func {} | blend skip {} trim {:08X} | rect {} sprite {} | bools {:08X}{:08X} / {:08X}{:08X} "
+                "| pipeline {}",
+                TextureFrameLocked(), traced_page, traced_slot & 0xFF, traced_slot >> 8, vs->hash, ps ? ps->hash : 0,
+                int(key.topology), key.color_count, int(key.color_formats[0]), int(key.depth_format), key.samples,
+                key.blend_control[0], key.color_mask, key.depth_control, key.mode_control, key.alpha_to_coverage,
+                sc.alpha_test_func, key.alpha_func, key.blend_skip, key.output_trim, key.rectangle_list,
+                key.point_sprite, key.bool_mask[4], key.bool_mask[0], key.bool_values[4], key.bool_values[0],
+                pipeline != nullptr);
+    }
+  }
   if (!pipeline || !BindTargets(targets))
     return false;
   plume::RenderCommandList *cmd = s.command_list;

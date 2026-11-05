@@ -32,6 +32,11 @@ REXCVAR_DECLARE(bool, sa2_renut_direct_resolve_mips);  // sa2-nx (2026-10-28): r
 REXCVAR_DEFINE_INT32(wwe2k14_bind_log, 0, "WWE2K14",
                      "Log each distinct texture binding once, up to this many, to compare the PC and the console (0 = none)");
 
+REXCVAR_DEFINE_INT32(wwe2k14_linear_trace, 0, "WWE2K14",
+                     "Trace small CPU-written textures (64 texels high or less: a line of menu text): each upload "
+                     "and content change, and each distinct draw state that samples one, up to this many lines "
+                     "(0 = none). Compares the PC and the console");
+
 namespace renut::gpu {
 
 namespace {
@@ -860,11 +865,45 @@ void ApplyUnlocksLocked() {
 //   stopped changing.
 // - Otherwise the content is hashed at every check.
 // A write after the check shows the next frame.
+// wwe2k14_linear_trace: the lines left, and how many a texture has had (one texture cannot fill the log).
+int &LinearTraceLeft() {
+  static int left = REXCVAR_GET(wwe2k14_linear_trace);
+  return left;
+}
+
+bool LinearTraced(const HostTexture &t) { return LinearTraceLeft() > 0 && !t.gpu_written && t.height <= 64; }
+
+void TraceLinearLocked(const HostTexture &t, const TextureFetch &fetch, const char *path, bool uploaded,
+                       uint64_t old_hash) {
+  static std::unordered_map<u32, int> per_texture;
+  int &n = per_texture[fetch.BasePage()];
+  if (n >= 48)
+    return;
+  ++n;
+  --LinearTraceLeft();
+  std::string bytes = "none";
+  if (fetch.BasePage() && fetch.BasePage() < 0x20000) {
+    const auto *b = GuestPtr<const uint8_t>(0xA0000000u | (fetch.BasePage() << 12));
+    bytes = fmt::format("{:02X}{:02X}{:02X}{:02X}{:02X}{:02X}{:02X}{:02X} {:02X}{:02X}{:02X}{:02X}{:02X}{:02X}{:02X}{:02X}",
+                        b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13], b[14],
+                        b[15]);
+  }
+  RGPU_WARN("[linear] frame {} page {:05X} {}x{} fmt {} | {} uploaded {} | hash {:016X} -> {:016X} | lock {} dyn {} "
+            "unlocked {} changes {} | bytes {}",
+            g_frame, fetch.BasePage(), t.width, t.height, int(fetch.Format()), path, uploaded, old_hash,
+            t.content_hash, t.lock_driven, t.dynamic, t.unlocked, t.changes, bytes);
+}
+
 void RefreshLinearLocked(HostTexture &t, const TextureFetch &fetch) {
   ApplyUnlocksLocked();
+  const bool traced = LinearTraced(t);
+  const uint64_t old_hash = t.content_hash;
+  const char *path = !t.uploaded ? "first" : t.lock_driven ? "lock" : t.dynamic ? "dynamic" : "hash";
+  bool did_upload = false;
   auto upload = [&](uint64_t hash) {
     t.content_hash = hash;
     t.uploaded = Upload(t, fetch, true);
+    did_upload = true;
   };
   const bool verify_due = g_frame - t.verified_frame >= kLinearVerifyFrames;
   // banjo-nx (2026-10-19, render-thread proposal 1): every hash through CheckedHash (the cards).
@@ -900,6 +939,7 @@ void RefreshLinearLocked(HostTexture &t, const TextureFetch &fetch) {
       banjo::renut_gpu::CountTextureCards(uint64_t(t.sample_sizes[0]) + t.sample_sizes[1], 2);
     } else {
       t.uploaded = Upload(t, fetch, true);
+      did_upload = true;
     }
   } else {
     const uint64_t hash = CheckedHash(fetch, t, false);
@@ -911,6 +951,10 @@ void RefreshLinearLocked(HostTexture &t, const TextureFetch &fetch) {
       t.changes = 0;
     }
   }
+  // Uploads, and the first 8 checks of a texture (whether it is checked at all, and what it held).
+  static std::unordered_map<u32, int> checks;
+  if (traced && (did_upload || old_hash != t.content_hash || checks[fetch.BasePage()]++ < 8))
+    TraceLinearLocked(t, fetch, path, did_upload, old_hash);
   t.unlocked = false;
 }
 
@@ -1095,7 +1139,32 @@ void TransitionTextureLocked(HostTexture *texture, plume::RenderTextureLayout la
 }
 
 // What a draw samples: the guest's description, what the host made of it and how the first guest bytes look.
+u32 g_traced_draw_page = 0;  // wwe2k14_linear_trace: a traced texture the current draw samples (its base page)
+u32 g_traced_draw_slot = 0;
+
+u32 TracedDrawPageLocked(u32 *slot) {
+  const u32 page = g_traced_draw_page;
+  if (slot)
+    *slot = g_traced_draw_slot;
+  g_traced_draw_page = 0;
+  return page;
+}
+
+bool LinearTraceLineLocked() {
+  if (LinearTraceLeft() <= 0)
+    return false;
+  --LinearTraceLeft();
+  return true;
+}
+
 void LogTextureBindLocked(u32 slot_index, u32 texture_va, const TextureFetch &fetch, uint32_t host_slot, u32 pixel_shader) {
+  if (LinearTraceLeft() > 0 && texture_va) {
+    const HostTexture *traced = TextureSlot(texture_va).get();
+    if (traced && LinearTraced(*traced) && !fetch.Tiled()) {
+      g_traced_draw_page = fetch.BasePage();
+      g_traced_draw_slot = slot_index | (host_slot << 8);
+    }
+  }
   static const int limit = REXCVAR_GET(wwe2k14_bind_log);
   static int logged = 0;
   if (limit <= 0 || logged >= limit)
