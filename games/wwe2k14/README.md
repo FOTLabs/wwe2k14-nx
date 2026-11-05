@@ -47,6 +47,71 @@ at 0.8 similarity or better, 21 of them exact.
 - Hot lists are empty until a console profile of this game.
 - The project keeps sa2-nx's internal name `sa2`. A rename comes with the split into layers, once the game boots.
 
+## Device offsets read from WWE's code
+
+All 23 `kDeviceOffset*` values in `app/src/renut_engine/gpu/d3d/d3d.h` now have evidence in WWE's D3D library. The 8 that had
+little or none, from a scan of `0x82CA0000-0x82CD0000`:
+
+| Offset | Field | Evidence |
+|---|---|---|
+| 12240 | VertexDeclaration | written at `82CB0DD0`, `82CB14E8`; read at `82CBE5A8` |
+| 12836 | StreamSources | indexed: `addi r11,r4,3209` then `slwi` at `82CAB4F4`, `82CAB438` |
+| 12920 | Textures | indexed: `addi r11,r4,3230` then `slwi` at `82CA8B4C`, `82CAAE60`, `82CAAEE0` |
+| 11056 | SwapFenceTag | written at `82CB3E68` (in Swap), `82CB6FC4` (in InsertFence) |
+| 15344 | PresentFenceTag | read and written at `82CB3E98`, `82CB3EF4` (in Swap), `82CB5EBC`, `82CB5EDC` (in the segment allocator) |
+| 10616 | TessellationControl | `lwz` / `stw` at `82CAA508-82CAA530` |
+| 10620 | MaxTessellationLevel | `stfs` / `lfs` at `82CAA4D8`, `82CAA4F8` |
+| 10624 | MinTessellationLevel | `stfs` / `lfs` at `82CAA4A0`, `82CAA4C0` |
+
+These show the fields are used at those offsets with the right access type. What each one means comes from SA2's names and the
+function it sits in. Jarrodfeng's port reads 12240, 12920, 12904, 12812, 12816, 12832, 13068 and 13072 with the same meanings,
+and hooks the same functions the MK9 route found (`82CB19E0`, `82CB1520`, `82CB4B00`, `82CB37C0`, `82CB6EA8`, `82CB5D80`).
+
+## Which graphics route
+
+Renut is the route to the first picture. It is not yet the chosen final route. WWE already has its own direct path on the PC,
+which has to be weighed before spending on Renut's speed.
+
+**What Jarrodfeng's D3D stack is** (v0.2.18, BSD-3, `src/d3d_*.h` plus `patches/rexglue-sdk`). One switch, `wwe2k14_d3d_owned`,
+called TRUE NATIVE in the launcher, turns on four stages:
+
+1. The library's indexed draw writer `0x82CB19E0` is replaced. A record is built from the device's dirty masks and shadows, so
+   no PM4 is written for those draws. Inline draws and copies have their own records.
+2. No ring (`d3d_noring.h`): segments, fences, the flip handshake, interrupts and the present go through a host queue.
+3. The renderer is fed from the records, keeping a register image rather than writing the register file.
+4. Its own shaders in place of translated ones, textures by game object, and the crowd drawn by its own program.
+
+It is off by default, and its author has tested it with one match on a PC (`docs/release/KNOWN_ISSUES.md`). The default NATIVE
+renderer still takes the ordinary route for most of this. The design documents its comments cite (`docs/native/...`) are not in
+the published repository, so the code is the only reference.
+
+| | Renut (sa2-nx, mk9-nx) | Jarrodfeng's D3D stack |
+|---|---|---|
+| Where it cuts in | About 20 D3D functions, reading the game's device | The library's writers, reading dirty masks and shadows |
+| Command thread and register state | None | Kept: a consumer thread and a register image |
+| Runs on deko3d | Yes, through plume | No. The consumer is Vulkan code in the SDK's `vulkan/native` |
+| Shipped on a Switch | Yes, in several ports | No. PC and Android |
+| Knows WWE | Not yet: addresses and shaders to do | Yes: crowd, shaders, tiling, copies |
+
+Patch size, as lines added across the cumulative SDK diffs (an overcount, since later diffs rewrite earlier ones): about 29,000
+in `vulkan/native`, 27,000 in other Vulkan code, 24,000 in API-neutral graphics code. None of the Vulkan part can run on the
+console as it stands, and the diffs target their own SDK tree, not ours.
+
+**What this means for the port:**
+
+- Do not transplant the stack. Its renderer is Vulkan, and its queue and record stages exist to get away from a command
+  processor that Renut never has.
+- Lift its knowledge, which is WWE-specific and portable: the dirty mask to register map in `d3d_layer.h`, the shader bind plan
+  in `d3d_shader_bind.h`, textures by game object in `d3d_textures.h`, what the crowd does, and where the frame goes.
+- Lift its CPU kernels and their checking: `native_fn.h` (a native version checked byte for byte against the recompiled one),
+  `native_bpe.h`, `native_lzx.h`, `native_zlib.h`, `native_skin.h`. These need no renderer.
+- Check its own-shader work once Renut draws. It is the part most likely to move GPU time on the console.
+
+**What decides the final route:** Renut's cost per draw on real WWE frames, on the PC first and on the console when the user
+agrees to a run. UFC 3's Renut trial lost about 10 CPU-ms a frame. If WWE does the same, the next step is a direct consumer on
+deko3d: WWE's records from the device, drawn by plume, with UFC 3's direct path as the design reference. If it does not, Renut
+stays and only the knowledge above comes across.
+
 ## Game constants still written inside tools
 
 Move these to one per-game file when the layers split:

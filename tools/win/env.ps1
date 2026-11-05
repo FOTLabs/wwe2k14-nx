@@ -25,7 +25,7 @@ if (-not $env:SA2_ENV_LOADED) {
         if ($_ -match '^([^=]+)=(.*)$') { Set-Item -Path "env:$($Matches[1])" -Value $Matches[2] }
     }
     if (-not $env:VCToolsInstallDir) { throw "vcvars64.bat did not set up MSVC" }
-    $env:PATH = "$llvm\bin;$cm\CMake\bin;$cm\Ninja;$env:PATH"
+    $env:PATH = "C:\Python314;$llvm\bin;$cm\CMake\bin;$cm\Ninja;$env:PATH"
     $env:CC = 'clang'
     $env:CXX = 'clang++'
     $env:SA2_ENV_LOADED = '1'

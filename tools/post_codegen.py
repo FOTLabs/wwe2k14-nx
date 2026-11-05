@@ -165,7 +165,9 @@ def main():
     if not scratch:
         # sa2-nx (2026-10-28): and the bulk copies with their hook files (src/cpu/sa2_hot_bulk_<N>.cpp compile them).
         bulk = os.path.join(APP, 'src', 'cpu', 'hot', 'localized_bulk.txt')
-        run(tool('localize_native.py'), '--list', os.path.join(APP, 'src', 'cpu', 'hot', 'localized.txt'),
+        # WWE 2K14: no localized copies until this game's console profile (the sources they go in are out of the build).
+        if not FIRST_BOOT:
+            run(tool('localize_native.py'), '--list', os.path.join(APP, 'src', 'cpu', 'hot', 'localized.txt'),
             *(['--bulk', bulk] if os.path.exists(bulk) else []))
     if optimised:
         game = os.path.join(gen, 'default')
@@ -174,7 +176,9 @@ def main():
         # the PC build checks every one (REX_LR_WRITE_SAME_CHECK). Strictly, without --assume-indirect: peggle2-nx's
         # PC check found 1,473 wrong write-backs with it (functions that end through __restgprlr, reached through
         # pointers or hooks).
-        run(tool('lr_preserve.py'), '--gen', game, '--out', proofs, '--rewrite')
+        # Its NORETURN list is another game's.
+        if not FIRST_BOOT:
+            run(tool('lr_preserve.py'), '--gen', game, '--out', proofs, '--rewrite')
         run(tool('vsel_neon.py'), '--gen', game)
         # Last of all: inline copies of the tiny leaves each file calls in another.
         run(tool('inline_leaves.py'), '--gen', game)
