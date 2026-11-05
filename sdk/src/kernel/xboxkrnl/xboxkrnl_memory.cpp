@@ -15,6 +15,7 @@
 #include <cstring>
 
 #include <rex/assert.h>
+#include <rex/cvar.h>
 #include <rex/kernel/xboxkrnl/private.h>
 #include <rex/logging.h>
 #include <rex/math.h>
@@ -22,6 +23,10 @@
 #include <rex/types.h>
 #include <rex/system/kernel_state.h>
 #include <rex/system/xtypes.h>
+
+REXCVAR_DEFINE_BOOL(ignore_offset_for_ranged_allocations, false, "Kernel",
+                    "Do not apply the heap's physical address offset to a physical allocation that has both a "
+                    "minimum and a maximum address (per-title, from xenia-canary)");
 
 namespace rex::kernel::xboxkrnl {
 using namespace rex::system;
@@ -387,10 +392,11 @@ u32 MmAllocatePhysicalMemoryEx_entry(u32 flags, u32 region_size, u32 protect_bit
   // min_addr_range/max_addr_range are bounds in physical memory, not virtual.
   uint32_t heap_base = heap->heap_base();
   uint32_t heap_physical_address_offset = heap->GetPhysicalAddress(heap_base);
-  // NOTE: xenia-canary has a per-title workaround (ignore_offset_for_ranged_allocations cvar)
-  // for title 545108B4 where min_addr_range comparison fails due to 0x1000 offset.
-  // If needed, set heap_physical_address_offset = 0 when min_addr_range && max_addr_range.
-  // Reference: xenia-canary 81aaf98e0.
+  // Per-title workaround from xenia-canary 81aaf98e0: some titles' ranged requests fail the
+  // min_addr_range comparison because of the 0x1000 offset. WWE 2K14 needs it.
+  if (min_addr_range && max_addr_range && REXCVAR_GET(ignore_offset_for_ranged_allocations)) {
+    heap_physical_address_offset = 0;
+  }
   uint32_t heap_min_addr = rex::sat_sub(min_addr_range, heap_physical_address_offset);
   uint32_t heap_max_addr = rex::sat_sub(max_addr_range, heap_physical_address_offset);
   uint32_t heap_size = heap->heap_size();

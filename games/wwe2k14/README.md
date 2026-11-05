@@ -39,13 +39,27 @@ at 0.8 similarity or better, 21 of them exact.
 
 ## State of the first boot
 
-- Renderer: the emulated GPU on the PC, Renut off. Its hooks are at SA2's addresses, and sources written for those addresses
-  are out of the build (`app/CMakeLists.txt`, as mk9-nx left them out).
-- Codegen: the classic flavour, no post-codegen steps. `app/perf_overrides.toml` has only keys that need no per-game audit.
-- `tools/post_codegen.py` has `FIRST_BOOT = True`, which keeps `inline_memcalls`, `leaf_dead_stores` and the ABI half of
-  `dead_ctx_defs` out of the optimised flavour.
+Boots on the PC from the disc image with the emulated GPU, on Vulkan. Captured on 2026-11-05 with an AMD RX 6600: legal screen,
+title screen, attract loop and a demo match at WrestleMania, with the arena, crowd, wrestlers and HUD all drawn. No controller
+input yet, so menus and a played match are not tested. It held 60 fps on the menus and 46-60 in the demo match, with `Swap`
+hooked at `0x82CB37C0` to count frames. Those are PC figures with the plain codegen and say nothing about the Switch.
+
+- GPU settings, in `ApplyGameSettings` (`app/src/sa2_app.h`): Vulkan, `gpu_allow_invalid_fetch_constants`,
+  `render_target_path_vulkan = fsi`, `ignore_offset_for_ranged_allocations`, all from Jarrodfeng's port. D3D12 hung the device
+  about 70 s in on the one boot it had, which its notes also warn of; the cause was not looked into.
+- Still logged: `Resolve region is empty` with a failed draw (18 of them in the last run), and
+  `XFileXctdCompressionInformation unimplemented`. The physical heap errors are the game sizing its pools by trying allocations.
+- `cache:` is not mounted, so match highlights will not work. When it is, refuse `CAR.cac` and `EditEx.cac`: Jarrodfeng's
+  v0.2.17 had endless loading screens with them.
+- Renderer: Renut off. Its hooks are at SA2's addresses, and sources written for those addresses are out of the build
+  (`app/CMakeLists.txt`, as mk9-nx left them out).
+- Codegen: the classic flavour. `app/perf_overrides.toml` has only keys that need no per-game audit.
+- `tools/post_codegen.py` has `FIRST_BOOT = True`, which keeps the steps holding other games' lists out of the build.
 - Hot lists are empty until a console profile of this game.
-- The project keeps sa2-nx's internal name `sa2`. A rename comes with the split into layers, once the game boots.
+- The project keeps sa2-nx's internal name `sa2`. A rename comes with the split into layers.
+
+Boot and capture: `tools/win/boot_pc.ps1 -Out <folder> -Extra '--sa2_video_s=8 --sa2_video_frames=26 --sa2_video_every=300 --sa2_video_lockstep=false'`
+writes `out/pc/captures/video_8s.rgba` (640x360, `rgb0`). The recording only finishes if the run lasts long enough for its frames.
 
 ## Device offsets read from WWE's code
 

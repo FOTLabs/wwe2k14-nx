@@ -14,6 +14,7 @@
 #include <rex/logging.h>
 #include <rex/rex_app.h>
 #include <rex/runtime.h>
+#include <rex/system/gpu_plugin.h>
 
 #include "cpu/sa2_enhancements.h"
 #include "me/me_native_system.h"
@@ -34,6 +35,9 @@
 #include "renut_engine/gpu/overlay/app_integration.h"
 #include "renut_engine/gpu/banjo_renut_capture.h"
 #endif
+
+REXCVAR_DEFINE_STRING(wwe2k14_gpu_backend, "vulkan", "WWE2K14",
+                      "Backend of the emulated GPU on the PC: vulkan, d3d12 or any");
 
 class Sa2App : public rex::ReXApp {
  public:
@@ -119,6 +123,27 @@ class Sa2App : public rex::ReXApp {
       config.graphics = me::native::CreateGraphicsSystem();
       REXLOG_INFO("graphics: native Vulkan renderer (PM4 ring)");
     }
+    ApplyGameSettings(config);
+  }
+
+  // WWE 2K14's settings, found by Jarrodfeng's PC port (src/wwe2k14_app.h, BSD-3). Each only if left at its default.
+  void ApplyGameSettings(rex::RuntimeConfig& config) {
+    const auto set_default = [](const char* name, const char* value) {
+      if (!rex::cvar::HasNonDefaultValue(name)) rex::cvar::SetFlagByName(name, value);
+    };
+    set_default("ignore_offset_for_ranged_allocations", "true");
+#if !defined(__SWITCH__)
+    // The emulated GPU, for the PC reference picture. D3D12 hung the device 70 s into the first boot, and the PC port
+    // notes the same title faulting there: Vulkan. Its plugin registers its settings when it loads, so load it here.
+    if (config.graphics || config.gpu_plugin.empty()) return;
+    config.graphics = rex::system::LoadGpuPlugin(config.gpu_plugin, REXCVAR_GET(wwe2k14_gpu_backend));
+    // The game sets the "invalid" type on many texture fetch constants; skipping those darkens the arena.
+    set_default("gpu_allow_invalid_fetch_constants", "true");
+    // The default render target path loses depth and flashes black in this game.
+    set_default("render_target_path_vulkan", "fsi");
+#else
+    (void)config;
+#endif
   }
 
 #if SA2_RENUT_RENDERER

@@ -10,5 +10,5 @@ $run = Join-Path $PSScriptRoot 'run.ps1'
     "-DGLSLANG_TESTS=OFF -DENABLE_GLSLANG_BINARIES=ON -DENABLE_HLSL=OFF -DGLSLANG_ENABLE_INSTALL=OFF " +
     "-DCMAKE_POLICY_VERSION_MINIMUM=3.5") | Select-Object -Last 2
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-& powershell -NoProfile -ExecutionPolicy Bypass -File $run out\glslang_build.log "cmake --build out/glslang --target glslangValidator -j 6" | Select-Object -Last 2
+& powershell -NoProfile -ExecutionPolicy Bypass -File $run out\glslang_build.log "cmake --build out/glslang --target glslangValidator -j 4" | Select-Object -Last 2
 exit $LASTEXITCODE
