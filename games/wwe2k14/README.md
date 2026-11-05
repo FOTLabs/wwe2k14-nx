@@ -183,7 +183,7 @@ gap is not Renut's alone. None of this predicts the console's CPU or GPU cost.
 Prepared 2026-11-05, not yet run on a console.
 
     $env:NVK_SDK='F:/ufc3-work/mesa262/sdk'   # headers only with -NoNvk
-    tools\winuild_switch.ps1 -Jobs 4 -LtoJobs 4 -Pgo none -NoNvk -Reconfigure
+    tools/win/build_switch.ps1 -Jobs 4 -LtoJobs 4 -Pgo none -NoNvk -Reconfigure
     tools/win/package_wwe2k14.sh <staging folder>
 
 The NRO is 116 MB, plain codegen, no PGO, no hot lists, so it is the slowest this renderer will be. The link's LTO step took
@@ -203,8 +203,9 @@ about 12 minutes at 4 jobs. Renut on deko3d, 720p handheld and docked, three cor
 `tools/check_switch_build.py` fails three checks, all read and none a defect, but its lists are SA2's and need redoing for WWE:
 
 - No optimised flavour: expected on plain codegen.
-- Branch-to-self in `sub_82D29FC8` and `sub_83123B40`: a list walk that keeps comparing 0 to a non-zero target once the list ends,
-  with no memory read left in the loop. It spins forever in the guest too, so no barrier was lost.
+- Branch-to-self in `sub_82D29FC8` and `sub_83123B40`: not lost polling, since plain codegen's guest accesses are volatile and a
+  loop with a memory read can't become `b .`. The first is a list walk that keeps comparing 0 to a non-zero target once the list
+  ends. The second is reached only if a local count is negative. Both would spin in the guest too.
 - One vector `fmla` in `sub_82727528`: two adjacent guest `fmadds`, packed. Same fused results.
 
 Not done: the fourth core (`tools/forwarder`, needs a forwarder install), PGO, hot lists. Other fixes on Jarrodfeng's list wait for
