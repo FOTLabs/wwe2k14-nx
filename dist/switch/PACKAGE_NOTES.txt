@@ -1,0 +1,302 @@
+kameo-nx: notes for this package
+=================================
+
+Version 1.0.1: game memory and the NRO's code on 2 MB blocks.
+
+In your standing-still test at stock clocks, the second test build ran about 4.3 % faster: 30.0 fps with both fixes, 28.8 without. This package's NRO differs from that build only in the latency test, the emulator's self-test and the version. It passed on the emulator but hasn't run on your console, so boot it once and check it runs.
+
+The code move takes about 53 MB more memory. Shader files are unchanged from 1.0.0.
+
+To turn a fix off, add banjo_window_blocks = false or banjo_code_blocks = false to kameo.toml. For the latency test, add banjo_tlb_test_s = 120 and send the log: its [tlb] lines haven't run on a console since I corrected them.
+
+----
+
+Version 1.0.0: the final PGO + LTO build, the same NRO as the release page and the installer.
+
+This package holds the installer's shaders, with the DLC's: 5,722 made from the game's files, plus the 139 in the NRO. They were made by the page's own tools in Node, and the page's browser build ran the same chain. The pipeline list is from your console.
+
+kameo.toml is the short one from your table, so only crash logs are written. For a bug report, remove the # in front of log_level. For a profile, copy configs/renut_profile.toml over kameo.toml.
+
+What to check:
+1. Frame rate against rc20. No console profile of this build exists, and the profile data came from the emulator.
+2. Dynamic resolution, handheld and docked. It has only run in its test mode on the emulator.
+3. Sky bands in the Badlands, the portraits and far goblins, the DXN swap and the FMV orb, all still waiting on a console result.
+4. DLC content. Two DLC pixel shaders needed an installer fix and have never been seen on screen: ps_31E80B337E6737C3 and ps_D8285199D6D8B325, in a model in pack C9352F19.
+
+One hang was seen: the first emulator run of this NRO sat on the Badlands loading screen for about 5 minutes. It loaded on your console and in a 10-minute emulator retry. Cause not proven. If it happens on the console, send the log.
+
+Don't put a shader package from the native chain (version 1) beside this NRO: the world won't draw.
+
+----
+
+Ryujinx and the PC are proxies: every timing they give is theirs, not the A57's. Your two console runs are the only real measurements.
+
+New in this package: the short kameo.toml, the language setting, a working SMAA switch, and the NRO's icon, version and author. Your console's shader cache and pipeline list are included. Tested on the emulator only.
+
+kameo.toml now holds only your options. Everything else is built into the NRO. Copy this kameo.toml over your old one, or the old 600-line file keeps overriding the built-in settings.
+
+What changes how the game runs, because your table asked for it:
+- Dynamic resolution is on: 540-720 handheld, 720-1080 docked. It has never run on your console. On the emulator its test mode stepped through the heights and the picture was fine, but the emulator can't show when the console's GPU would trigger a drop.
+- frame_cap is 60, not Off.
+- The docked height with dynamic resolution off is 900, not 1080.
+- Only crash logs are written. For a bug report, remove the # in front of log_level, or use configs/renut_play.toml. For a profile, use configs/renut_profile.toml, which keeps the old fixed resolution and no cap so results compare with earlier runs.
+
+Language: "system" follows the Switch. French was tested on the emulator: menus, level names and button prompts are all French.
+
+SMAA is still off by default. As shipped before, it did nothing in Kameo, because it waited for a shader only Banjo has. It now runs after Kameo's composite shader, on every gameplay frame in the emulator test, and edges look smoother. Other composites, such as water or depth of field, might use another shader, and SMAA would skip those frames.
+
+MSAA: msaa_level only lowers MSAA the game already uses, and the 3D scene has none, so it won't smooth the 3D image. It only affects one small target.
+
+Your forwarder id: 05D6EA1333487000 is Banjo's. This port's is 05E750DF55751000. A Sphaira forwarder is recognised either way.
+
+What to check:
+1. The NRO's icon, version 1.0.0 and author in the homebrew menu.
+2. Dynamic resolution, handheld and docked, in a heavy area such as the Badlands plaza. Does the frame rate hold, and is the softer picture acceptable?
+3. From rc19, below: the coloured patches.
+
+From rc19: a real fix for the coloured patches on the ground, which you've now confirmed on the console. rc18's fix was wrong, as you found.
+
+Tested on the emulator only, NOT on your console yet. With your save, the patches appear with the fix off and are gone with it on, in the same views, as Kameo and as the creeper.
+
+The cause: the Xbox 360's GPU treats anything times 0 as 0, even an invalid number (NaN). The Switch's GPU keeps the NaN. The ground's vertex shaders use a vertex colour's red value to pick a shader constant, then multiply it by 0, so it should do nothing. Many of those constants hold garbage, including NaNs. NaN in the red and blue channels writes as 0 there, which leaves only green. The garbage changes during play, which would explain why the colours followed your form. Now NaN and infinite constants reach the shaders as 0. RePowered does the same.
+
+What to check:
+1. Select Kameo, press Play, walk to where the patches were, change to the creeper and back. They should be gone.
+2. Any other coloured or black specks you have noticed, such as the blue and pink dots from the audit. They might have the same cause. That is a guess, so tell me either way.
+3. Does the sky and light go amber and then dark blue after a while in Badlands, with hard bands in the sky? The emulator shows this. The light colours come from the game itself, but I can't tell whether the bands also appear on the console.
+
+banjo_renut_const_nan_flush = false in kameo.toml turns the fix off.
+
+Still waiting on a console result: rc18's normal map swap and FMV orb rule, and the portraits and goblins from rc12. banjo_renut_dxn_swap = false and banjo_renut_fmv_orb_skip = false turn off the two rc18 rules.
+
+From rc17: a fix for the 3 fps area in the big level. You confirmed it works.
+
+The cause: draws get partial copies of their vertex data first. Those filled the vertex cache, and then the compact whole-buffer copies that would replace them were refused. The partial copies stayed in use, so nothing ever freed up, and the CPU reconverted about 600 MB of vertices every frame. Now whole-buffer copies may go 256 MB over the limit, and the partial copies they replace are dropped. It should not change the picture.
+
+What to check:
+1. The slow area, and the loading stretch of that level. Use the shipped limit: stream cache 256 MB, not the 768 MB test config.
+2. Please use configs/renut_profile.toml as kameo.toml, and send the NEWEST renut log. Last time renut_001.log was still the run before. In its "whole buffers" lines I want "cache full" near 0 and "cache" settling well under 512 MB. "upload ring" should be far below 17,000 MB per 10 s.
+3. Any "no new chunk" line: that means memory ran short.
+
+If it misbehaves, banjo_renut_whole_over_cap_mb = 0 in kameo.toml turns it off.
+
+From rc16: a fix for the "problem with the disc" message, and probably for the crash during the Microsoft logo. You confirmed the loading problem is gone.
+
+The cause: at startup our kernel tells the game the sign-in changed. Kameo's DLC scan treats that as a reason to start over, so it closed its DLC packs and scanned again while DLC audio was still loading. Cues from a bank still loading got added twice, and the game calls that a bad disc. Now the game knows from the start that you are signed in, so the scan runs once and the packs stay mounted. Other ports don't hit this because their games don't restart a scan on that notice.
+
+The disc message is explained by the game's code and by emulator boots. The crash link is likely but not proven.
+
+What to check:
+1. Boot it several times. The disc message and the logo crash were both intermittent, so one clean boot proves little.
+2. In renut_001.log there should now be four "XamContentCreate root 'dlc" lines, not eight, no "[save] close" lines for DLC, and no FAILED line for M_DLCsfx.xwb.
+3. DLC content and sounds, and whether boot is a little faster.
+4. Then what rc13 asked for, below: the big battle level, portraits and the goblin army.
+
+Keys, if it misbehaves:
+- kameo_dlc_no_rescan = false brings back the old double scan.
+- kameo_ignore_disc_error = true logs the disc message without showing it. For testing only: the game carries on with whatever failed.
+
+If the disc message still appears, send renut_001.log. The lines to look for are "[kameo] bad-disc message raised", "[NtReadFile] FAILED", "[io] read failed" and "[io] short read".
+
+rc14's change that kept closed DLC packs readable is now off, because it did not stop the message (content_keep_closed_dlc). Its fix to how finished operations are reported stays.
+
+From rc14: two boot fixes aimed at the crash during the Microsoft logo.
+
+The crash was intermittent, so one clean boot proves little, and I have not proved these two bugs caused it.
+
+What the crash was: the game's own memory list was damaged, and the next allocation walked into it. Something wrote over it earlier, and the log does not say what.
+
+The two fixes:
+- At boot the game closes its DLC packs and mounts them again while it still has work queued on them. We pulled the packs away at once, so a queued open failed and any file still open lost its handle. A closed DLC pack now stays readable. A failed read also sends the game to its disc error, so this may be the "problem with the disc" message too.
+- When an operation finished, we marked it done before writing the rest of its result, so the game could act too early. Done is now written last.
+
+What to check:
+1. Boot it several times, past the Microsoft logo. Tell me about any crash or disc message.
+2. In renut_001.log, the line FAILED: path='dlc2:\audio\M_DLCsfx.xwb' should be gone, and the DLC "[save] close" lines should say "stays readable".
+3. Then everything rc13 asked for, below: the big battle level, portraits and the goblin army.
+4. DLC sounds and the DLC content in the menus, since that audio now loads where it used to fail.
+
+If it misbehaves, content_keep_closed_dlc = false in kameo.toml turns off the first fix. The second has no switch.
+
+From rc13: the fix for the crash loading the big battle level.
+
+The cause: that level's first frames send so much data per draw that our upload memory grew past 1.4 GB inside one frame and the console ran out. Now a frame past 192 MB is split: what it has drawn finishes on the GPU and the memory is reused, with nothing shown on screen. It should not change the picture.
+
+What to check:
+1. Load the level. It should no longer crash. Your log should show "[kameo] long frame split" and few or no "Upload ring" failures.
+2. Then the portraits and the goblin army: the fix for those is in rc12 and still has no result, because the crash came first.
+3. How long the level takes to load, and any long pause: a split waits for the GPU. Not measured.
+
+If it misbehaves, banjo_renut_split_frame_mb = 0 in kameo.toml turns the split off, and banjo_renut_resolve_clears_both = false the portrait fix.
+
+From rc12: New in this package: the fix for the broken portraits and the exploded far-away goblins. Nothing else changed since rc11.
+
+NOT RUN. It compiles. It comes from reading the game's code and our trace, so your console run is its first test.
+
+The cause: the game draws these models one at a time on a scratch surface, and after each it asks for colour and depth to be cleared for the next one. We only cleared the colour, so each model was depth-tested against the one before and only the nearer parts drew.
+
+What to check:
+1. Portraits in dialogue, with your save.
+2. The goblin army from your last screenshot, and the odd hatched plant shapes in the same shot.
+3. The menus and the opening: this also clears the scene's depth in a few places where the game asks and we did not before. If something looks wrong, set banjo_renut_resolve_clears_both = false in kameo.toml and tell me whether that changes it.
+4. Please send renut_001.log from that battle scene again. Your last log had 16 seconds of failed upload buffers there, with GPU memory full at 1,882 MB. I do not know the cause yet, and draws can be lost while it happens. The line to look for is "Upload ring".
+
+From rc11: the stray lights are fixed, confirmed by you. Its four rendering fixes from your rc10 run and the audit against RePowered change the picture, towards the original.
+
+NOT RUN. These compile and link. They have not been run on the emulator or anywhere else, so this is their first test. A mistake in one could make things worse.
+
+Each has a key. If something looks broken, set it to false in kameo.toml to see which one did it:
+  banjo_renut_real_occlusion      light glows hidden behind walls
+  banjo_renut_poly_offset         decals sitting over a surface
+  banjo_renut_cull_both           draws the game culls entirely
+  banjo_renut_last_pixel_shader   colour draws with no pixel shader bound
+
+What to test, in order:
+1. The dots on walls. On the courtyard wall from your screenshot, the orange dots should be gone, as in your hardware video. Torches and lights you can see should keep their glow. If every glow has vanished, the counts are coming back as 0: tell me.
+2. Blue and pink dots on the same wall. I have not identified these. The occlusion fix may remove them, or they may be sprites from rc10. Tell me which.
+3. The portrait, with your save. A guess, not a finding: banjo_renut_last_pixel_shader may fix it. If it does not, the next suspect is how we read the portrait back after drawing it.
+4. The glitter around the teleport pad in your save: bright white hexagons and rings. It may be correct. I have not compared it with hardware or with rc9.
+5. Fading models, such as a baby warrior being absorbed. They may now draw where they did not.
+6. Your frame rate. Occlusion queries and polygon offset add a little work per draw that uses them. Not measured.
+
+What to send me: renut_001.log, and a screenshot of anything wrong. The log has a line starting "[kameo] occlusion queries" with how many came back 0 samples and how many timed out.
+
+The ring columns above Kameo's hands in the intro are cracked-ice marks she leaves on the wall. They are also in your hardware video, though I can only compare them through its compression. These fixes may change them slightly.
+
+From rc10: point sprites are fixed.
+
+Kameo's dust motes, the burst of motes and the water cannon's spray were drawn at the wrong size and sampled one fixed texel of their texture. They should now look right. This changes the picture of those effects, towards the original.
+
+What is known: on the emulator a test build showed the sprites at about 5 pixels with the coordinate running the right way across them. What is not known: no run has shown the real effects in a scene where they are dense, so yours is the first real look.
+
+What to look for:
+- The water cannon warrior's spray. It should be a spray of soft particles.
+- The burst of motes around Kameo when she absorbs a baby warrior.
+- Clouds of drifting dust motes. RePowered's notes put 40,000 of them in one area it calls the basin. Look at the frame rate there too: the sprites now cover their real size, so that scene costs more than it did. Not measured.
+- Anything that looks wrong and did not before: big squares or flat-coloured blocks would mean a problem with this fix. kameo.toml has no switch for it.
+
+Also new, please tell me if you ever see it: the game can stop at boot on its own page, "There's a problem with the disc you're using". It happened in 2 emulator runs I have screenshots of, cause unknown, and the next boots were fine. If it happens on the console, restart and send me renut_001.log.
+
+From rc9, and still untested as far as I know: Kameo: RePowered's four cheat codes.
+
+NOT TESTED. No run has reached them: the emulator test was stopped before its first press, because you are testing them on the console.
+The code compiles and the hooks are in the binary. That is all that is known. A wrong address would show up here first.
+
+Enter these on any pause or options page, eight presses. A sound plays when it works.
+  Level Select             LB RB LB RB X Y X Y
+  Unlock All Extras        X X Y Y LB LB RB RB
+  All Warriors & Upgrades  Y X Y X RB LB RB LB
+  Collectibles (tracker)   X Y LB RB X Y LB RB
+
+BACK UP YOUR SAVE before you try Level Select. Starting from a task sets the story to that point and saves the game. Collectibles are kept, the story position is not.
+
+What to try, in this order, in gameplay:
+1. Pause and enter a code. You should hear the sound.
+2. Go into Game Options. There should be an Extras line at the end. With no code entered it must not be there, and that page should look as it always has.
+3. Open Extras. Turn Unlock All Extras and All Warriors & Upgrades on and off, and check that the value changes and the cursor stays put.
+4. Open Collectibles and check the counts look sensible. B goes back.
+5. Open Level Select, pick a chapter, pick a task. The confirmation opens on Cancel. Try Cancel, then Start. The pause should close and the task should load.
+6. With All Warriors on, start a level and check the warriors are in the sack. With Unlock All Extras on, look at the extras menu.
+7. Turn the console off and on: what you unlocked and turned on should still be there.
+
+What to send me if something goes wrong: which step, what you saw, and renut_001.log. Its lines start "[kameo] cheat code entered" and "[kameo] level select".
+
+Good to know:
+- The two cheats only work with banjo_cpu_native_bulk on, which is the default.
+- kameo_codes.txt next to the NRO holds what you unlocked. Delete it to start over. kameo_cheat_codes = false in kameo.toml removes the feature.
+- Labels are in English only. RePowered's Options pages, its tribe shop sales and its cheat guard (a leaderboard mark and a save backup) are not ported.
+- If a code seems to do nothing, it may already be unlocked: a code only plays its sound the first time.
+
+From the last package (rc8), still worth your console's time: your third console run (docs/console-run-3-2026-11-03.md, docs/kameo-notes.md in the source):
+- Ten GPU changes, none meant to change a pixel: colour resolves left in the target's image (banjo_deko3d_color_handover), the frame's last
+  resolve scanned out with no copy (banjo_deko3d_scanout_handover), depth sampled while a draw only tests it (banjo_deko3d_depth_handover_sampled,
+  banjo_deko3d_depth_read_layout), the gamma ramp copied only when it changes (banjo_renut_gamma_upload_once) and in a smaller format, a cheaper scan-out
+  (banjo_renut_present_no_pow, banjo_renut_present_texel_load), a register cap on four shaders (banjo_deko3d_gpr32), and fewer target binds
+  (banjo_deko3d_resolve_keeps_target). Each is one key in kameo.toml, false to turn it off.
+- My estimate: about 1.5 ms of the GPU's 22 ms, not measured. The frame rate in handheld should not change: the drawing thread is the limit.
+- Also in here, from the last package: the fourth core and the hand work on the drawing thread. The hand work has now had its first real run
+  under the guard: 0 differences in 3.8 million compared calls. Three of those edits cannot be compared: sub_82524E98, sub_820E7F10, sub_820E5100.
+
+Watch for: flickering or wrong shading on soft particles and fog, near where they meet geometry. That is depth being sampled while bound
+(banjo_deko3d_depth_handover_sampled = false turns it off), the change the emulator can check least, since it models neither depth compression
+nor Zcull. Tell me where it shows. A hitch or missing surface in a menu or a cutscene is the colour hand-over: banjo_deko3d_color_handover = false.
+
+The picture in the emulator: the same set of output levels as the old build in every channel, and wall and lilac within what runs of
+the old build vary by. That is not a proof of identical pixels: the scene differs from run to run. An in-run on/off test is the next check.
+
+Cores
+-----
+In Sphaira, press X on kameo-nx.nro, Install Forwarder, Address Space 39-bit, Create Forwarder. Start that forwarder twice: the first start
+writes its four-core NPDM to sdmc:/atmosphere/contents/05E750DF55751000/exefs/main.npdm, and the second has all four. The id is what Sphaira
+gives this exact path, sdmc:/switch/kameo-nx/kameo-nx.nro. The log's "[banjo] system core:" line says whether it was granted, and
+rex_profile.log's "system core 3: idle N%" what is left of it. Delete that main.npdm to go back to three.
+This needs the kameo.toml in this package: an older one on your card has an empty banjo_forwarder_program_id, which overrides the built-in
+one. banjo-nx measured stutter when the system had 41-55 % of core 3; here the Audio Worker and compiler should take about 29 %. If sound
+stutters with four cores, set banjo_system_core = 0 in kameo.toml and tell me.
+
+Known differences from the reference (docs/kameo-notes.md has the captures): none open in the idle view of Thorn's Castle. The rings
+above the player are denser than in the reference: the game places them by frame rate, so your console's spacing will follow its own.
+
+Ryujinx had a bug that made metal in the hole in the wall look mottled lilac. It was in Ryujinx's shader translator, not this build, and
+is fixed in the Ryujinx on this PC. A console should not show it: if that metal looks mottled on your console, tell me, because then
+this reading is wrong (banjo_gpu_output_trim = false in kameo.toml would be the first test).
+
+No model or level in the game or its DLC uses the tessellated draw command, so banjo-nx's tessellation work is not in this port. If a
+later level is missing geometry, tell me where: that scan does not cover draws built directly in code.
+
+Setting up
+----------
+A package made with -Ready has a switch folder holding everything: copy it to the root of the SD card, merging with the card's
+switch folder, and start kameo-nx from the homebrew menu. About 5.7 GB, and about 90 MB more when the DLC installs at the first
+start. A card that already has an earlier package needs only two files from switch/kameo-nx: kameo-nx.nro and kameo.toml (keep your
+own kameo.toml's changes if you made any). Otherwise:
+1. Copy COPY_TO_SD_switch_kameo-nx to sdmc:/switch/kameo-nx/ .
+2. game_root/: your extracted disc, with title update 2's default.xexp next to default.xex.
+3. update/: title update 2's language folders (English, French ...).
+4. dlc/ (optional): the four DLC packages as they came, one copy of the Add-On Pack. Installed at the first start.
+5. Start the NRO.
+
+deko3d_shaders.bin holds compiled shaders, built on the PC and merged with what your console compiled; deko3d_shaders.idx is its
+index, which only saves time at each start; pipeline_list.bin, from your console run, says which pipelines to build ahead. Delete
+any of them to start it over; shaders it lacks are compiled as they come.
+
+Which toml
+----------
+The NRO reads only kameo.toml, over its built-in settings. (These notes used to say renut.toml: that file does nothing.) The
+one here is configs/renut.toml. To use another, copy it from configs/ over kameo.toml.
+renut.toml        shipped settings, logs and diagnostics on: use this first. It is what the emulator tests ran, plus their test keys.
+renut_play.toml   the same with the render-thread diagnostics off, for playing.
+renut_ab.toml     the in-run A/B list, 30 s halves, target 1 as a do-nothing control. A round is 9 minutes and the list starts
+                  at boot, so the first round lands partly on menus and loading: get into gameplay, stand still in one place
+                  for 25 minutes or more, and send logs/renut_001.log. The "[renut A/B]" lines give each target; read them
+                  against target 1's spread. In the emulator that spread was 3 ms, and no target could be judged.
+The others        renut_verify.toml (slow; every verify key), renut_profile.toml (sampling profile), renut_pgo.toml, and the
+                  options that change the picture, each one key away from renut.toml, for you to decide on.
+No kameo.toml     delete it and the NRO writes a short one with the player's options (language, buttons, frame cap) and runs on the
+                  built-in settings: the same picture settings as renut.toml, with no log. Not run in the emulator with this NRO.
+
+What to test, in order
+----------------------
+1. Boot to the title, menus and a new game. Does the Rare logo, the opening movie and Thorn's Castle appear?
+2. New Quest's keyboard is the Switch's own (not exercised in the emulator: the tests answer it with its default).
+3. Sound in the movie and in gameplay.
+4. Frame rate in Thorn's Castle, handheld (720 lines) and docked (1080 lines). Docked at 1080 has not been run at all.
+5. A DLC outfit, if the DLC is installed. Never selected in a test so far; Expert no longer refuses for the Power Pack.
+6. A 25-minute stay in one place with configs/renut_ab.toml copied over kameo.toml. Target 71 is the question for you: Begin*Vertices draws in the delta chain,
+   on here and off in banjo-nx. It removes about 12 MB/s of memcpy from the drawing thread on the PC, and could not be measured
+   in the emulator. Target 72 is new: its off half loses the glow on the clouds and should cost almost nothing to keep on.
+7. The sky through the window in Thorn's Castle, the first thing to compare against a real 360 or the reference: orange bands on the
+   clouds near the sun, cream where the sun itself shows. The colour moves as the clouds do, so look for a few seconds.
+
+Things most likely to go wrong
+------------------------------
+- banjo_renut_deferred_chain is ON here, against banjo-nx's default, because Kameo has one device. It hung banjo-nx's emulator
+  when there were two. If the game freezes after some minutes, set it to false in kameo.toml and tell me whether that cured it.
+- GPU memory: the region peaked at 963 MB in the emulator at 720 lines. 1080 docked will use more; the log's "Memory:" lines
+  every 10 s say how much.
+
+Turning on a console profile
+----------------------------
+Copy configs/renut_profile.toml over kameo.toml, play the slow scene for a few minutes, and send logs/rex/rex_profile.log, the
+log, and this package's name. kameo-nx.elf and source_<commit>.tgz here are what maps its samples to source lines: keep them
+with the NRO. The kameo.toml here already samples, so one run of the same scene as your last compares the two directly.
