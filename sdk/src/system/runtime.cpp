@@ -12,6 +12,7 @@
 #include <rex/chrono/clock.h>
 #include <rex/cvar.h>
 #include <rex/platform.h>
+#include <rex/filesystem/devices/disc_image_device.h>
 #include <rex/filesystem/devices/host_path_device.h>
 #include <rex/filesystem/devices/null_device.h>
 #include <rex/filesystem/devices/pack_device.h>
@@ -344,6 +345,14 @@ bool Runtime::SetupVfs() {
     if (!device->Initialize()) {
       REXSYS_WARN("Runtime::SetupVfs: the asset pack is unusable, using the game folder");
       device.reset();
+    }
+  }
+  // A disc image as the game root. Not on the Switch: there MappedMemory reads the whole file into RAM.
+  if (!device && std::filesystem::is_regular_file(abs_game_root)) {
+    device = std::make_unique<rex::filesystem::DiscImageDevice>(mount_path, abs_game_root);
+    if (!device->Initialize()) {
+      REXSYS_ERROR("Runtime::SetupVfs: Failed to read the disc image {}", abs_game_root.string());
+      return false;
     }
   }
   if (!device) {

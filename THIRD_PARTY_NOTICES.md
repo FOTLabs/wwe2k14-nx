@@ -8,6 +8,9 @@ license of the folder it is in (see below).
 
 | Project | Used for | License |
 |---|---|---|
+| [sa2-nx](https://github.com/ChanseyIsTheBest/sa2-nx) by ChanseyIsTheBest | The base of this repository (baf523b) | GPL-3.0 |
+| [mk9-nx](https://github.com/Thorhax/mk9-nx) by Thorhax | The Direct3D function census and the stubs of `app/src/me/game_api_stubs.cpp` | GPL-3.0 |
+| [wwe2k14-recomp](https://github.com/Jarrodfeng/wwe2k14-recomp) by Jarrodfeng | WWE 2K14's function boundaries and jump tables (`games/wwe2k14/config`) | BSD-3-Clause (`games/wwe2k14/LICENSE.jarrodfeng`) |
 | [masseffect-nx](https://github.com/nebadasSwifty/masseffect-nx) by NebadasSwifty | The tree this port started from: the native renderer (`app/src/me`), the structure of `app/`, the shader library tools (`shaders/tools`), the CPU enhancement framework and many scripts in `tools/` | GPL-3.0 |
 | [nfsmw-nx](https://github.com/StevensND/nfsmw-nx) by StevensND | The Horizon (Switch) layer of the SDK, the NVK driver build the NRO linked up to 1.0.2.1, the profiling and PGO method | GPL-3.0; BSD-3-Clause for the SDK parts |
 | [NFSMW Recompiled](https://github.com/madelrandel-blip/NFSMW-Recompiled) by madelrandel-blip | The recompilation project the ports above started from: the structure of `app/` (application hooks, configuration, code generator setup) and the build and analysis scripts in `tools/` | GPL-3.0 |

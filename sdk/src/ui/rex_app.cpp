@@ -244,7 +244,7 @@ bool ReXApp::ConstructRuntime(const PathConfig& paths) {
   }
   // The game data is the folder, or only its asset cache (<folder>.nxpack + .nxidx, see pack_device.h): on the Switch
   // the folder is usually not on the card at all once the pack is there.
-  if (!std::filesystem::is_directory(paths.game_data_root) &&
+  if (!std::filesystem::exists(paths.game_data_root) &&
       !rex::filesystem::PackDevice::Exists(std::filesystem::absolute(paths.game_data_root))) {
     auto msg = fmt::format("--game_data_root does not exist: {}", paths.game_data_root.string());
     REXLOG_ERROR("{}", msg);

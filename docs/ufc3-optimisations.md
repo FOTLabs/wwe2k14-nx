@@ -1,7 +1,7 @@
 # What UFC 3's port has that this base does not
 
-Written 2026-11-05 from UFC 3's `claude/equivalence-audit-951977` trunk (`native/`) and this repo's source. "Base" is
-kameo-nx at `f050e16e`. "In base" comes from searching this tree, so a "no" means no such code by name, not proof
+Written 2026-11-05 from UFC 3's `claude/equivalence-audit-951977` trunk (`native/`) and this repo's source. "Base" was
+kameo-nx at `f050e16e` when written; sa2-nx, now the base, has a similar set and has not been searched separately. "In base" comes from searching this tree, so a "no" means no such code by name, not proof
 that nothing similar exists.
 
 UFC 3 runs on its own runtime on SDK 0.8. None of this can be copied in unchanged: each item is a port to this base's

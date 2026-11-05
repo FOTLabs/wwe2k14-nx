@@ -39,7 +39,7 @@ import struct
 import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-ENTRY_POINT = 0x82543108  # sa2-nx: the image's PE header (AddressOfEntryPoint 0x543108 + base 0x82000000)
+ENTRY_POINT = 0x82262638  # sa2-nx: the image's PE header (AddressOfEntryPoint 0x543108 + base 0x82000000)
 
 
 def R(n):

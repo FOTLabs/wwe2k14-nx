@@ -51,6 +51,9 @@ import re
 import subprocess
 import sys
 
+# WWE 2K14: leaves out what assumes the guest ABI until tools/non_argument_audit.py has run on this game (Jarrodfeng's
+# non_argument_as_local hung at boot) and what names another game's addresses.
+FIRST_BOOT = True
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 APP = os.path.join(ROOT, 'app')
 GEN = os.path.join(APP, 'generated')
@@ -145,15 +148,19 @@ def main():
         # fp_sign_ops: exact while the game never selects round-up / round-down (the "[census] FPSCR rounding mode"
         # line of sa2_diag_runtime_census counts the guest's choices).
         run(tool('fp_sign_ops.py'), '--gen', game)
-        run(tool('leaf_dead_stores.py'), '--gen', game, '--image', IMAGE)
+        if not FIRST_BOOT:
+            run(tool('leaf_dead_stores.py'), '--gen', game, '--image', IMAGE)
         run(tool('single_floats.py'), '--gen', game)
-        run(tool('inline_memcalls.py'), '--gen', game)
+        # Its defaults are another game's memcpy and memset: a wrong address would turn calls of an unrelated function into
+        # copies. Off until this game's are checked.
+        if not FIRST_BOOT:
+            run(tool('inline_memcalls.py'), '--gen', game)
         run(tool('vec_unaligned_stores.py'), '--gen', game)
         run(tool('ro_constants_cfg.py'), '--gen', game, '--image', IMAGE, '--xex', XEX)
         if os.environ.get('SA2_DEAD_DEFS_OFF'):
             run(tool('dead_ctx_defs.py'), '--gen', game, '--restore-only')
         elif not os.environ.get('SA2_DEAD_DEFS_HOLD'):  # tools/dead_defs_bisect.py has set the files: leave them
-            run(tool('dead_ctx_defs.py'), '--gen', game, '--image', IMAGE, '--abi-indirect')
+            run(tool('dead_ctx_defs.py'), '--gen', game, '--image', IMAGE, *([] if FIRST_BOOT else ['--abi-indirect']))
         run(tool('flush_hoist.py'), '--gen', game)
     if not scratch:
         # sa2-nx (2026-10-28): and the bulk copies with their hook files (src/cpu/sa2_hot_bulk_<N>.cpp compile them).

@@ -7,8 +7,8 @@
 # Override the locations with $env:SA2_LLVM, $env:SA2_VSDIR, $env:SA2_CMAKE_DIR if yours differ.
 $ErrorActionPreference = 'Stop'
 $root = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
-$llvm = if ($env:SA2_LLVM) { $env:SA2_LLVM } else { Join-Path $root '..\_tools\llvm' }
-$vs = if ($env:SA2_VSDIR) { $env:SA2_VSDIR } else { 'C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools' }
+$llvm = if ($env:SA2_LLVM) { $env:SA2_LLVM } else { 'C:\Program Files\LLVM' }
+$vs = if ($env:SA2_VSDIR) { $env:SA2_VSDIR } else { 'C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools' }
 $cm = if ($env:SA2_CMAKE_DIR) { $env:SA2_CMAKE_DIR } else { Join-Path $vs 'Common7\IDE\CommonExtensions\Microsoft\CMake' }
 
 $llvm = (Resolve-Path $llvm).Path

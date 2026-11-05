@@ -49,8 +49,8 @@ endif()
 
 set(SA2_SOURCES
     src/main.cpp
+    src/me/game_api_stubs.cpp
     # Stage 2, phase A: wraps the game's Direct3D candidates and logs them (cvar sa2_d3d_trace, off by default).
-    src/sa2_d3d_trace.cpp
     # Video recordings of the game image for testing (cvar sa2_video_s; tools/make_video.sh makes the MP4).
     src/sa2_capture.cpp
     # CPU cycles per thread over a lockstep capture (PC; an empty function elsewhere).
@@ -61,7 +61,6 @@ set(SA2_SOURCES
     src/sa2_language.cpp
     # The control options from OpenSA2 (sa2_action_buttons, sa2_analog_fix, sa2_deadzone, sa2_camera_invert,
     # sa2_hold_toggle), off by default.
-    src/sa2_controls.cpp
     # PGO profile collection (the Switch build with SA2_PGO=generate; empty otherwise).
     src/sa2_pgo.cpp
     # Windows: logs fatal host exceptions the SDK does not report (illegal instruction, ...) with module + offset.
@@ -81,14 +80,8 @@ set(SA2_SOURCES
     src/me/native/sa2_shader_library.cpp
     src/me/native/sa2_native_glue.cpp
     # SA2's D3D addresses (draw-time shader load, Draw*) and the shader container dump (sa2_dump_shaders).
-    src/me/sa2_me_hooks.cpp
-    src/me/sa2_d3d_api.cpp
     # The Direct3D setters' marks for Renut's delta capture (sa2_renut_setter_marks): the setters without a hook.
-    src/me/sa2_setter_marks.cpp
     # The native Direct3D layer (docs/api-renderer.md): Direct3D entry points as native code writing the ring's records.
-    src/me/sa2_api_draw.cpp
-    src/me/sa2_api_clear.cpp
-    src/me/sa2_api_resolve.cpp
     # Render resolution per console mode (docked / handheld, live) and MSAA: sa2_render_height_*, sa2_msaa.
     src/me/sa2_render_mode.cpp
     # Switchable enhancements (docs/enhancements.md): masters sa2_cpu_enhancements / sa2_noncpu_enhancements, one key
@@ -98,20 +91,13 @@ set(SA2_SOURCES
     src/cpu/sa2_codegen_checks.cpp
     # Every start: the helpers that have a form for one processor only, against plain C++ references (one log line).
     src/cpu/sa2_forms_selfcheck.cpp
-    src/cpu/sa2_gpu_wait.cpp
     src/cpu/sa2_gpu_boost.cpp
     # Native replacements of hot guest functions (src/cpu/hot), each with a self-check guard and its own key.
-    src/cpu/sa2_hot_guest.cpp
     # sa2-nx (2026-10-28): the bulk localized copies (app/src/cpu/hot/localized_bulk.txt), in four shards so they
     # compile in parallel (tools/localize_native.py --bulk writes their hook files).
-    src/cpu/sa2_hot_bulk_0.cpp
-    src/cpu/sa2_hot_bulk_1.cpp
-    src/cpu/sa2_hot_bulk_2.cpp
-    src/cpu/sa2_hot_bulk_3.cpp
 )
 # The files of localized copies and natives: the game code's compile rules apply to all of them (below).
-set(SA2_HOT_SOURCES src/cpu/sa2_hot_guest.cpp src/cpu/sa2_hot_bulk_0.cpp src/cpu/sa2_hot_bulk_1.cpp
-    src/cpu/sa2_hot_bulk_2.cpp src/cpu/sa2_hot_bulk_3.cpp)
+set(SA2_HOT_SOURCES)
 # Diagnostic builds only (e.g. the Direct3D census: out/census/sa2_d3d_census_all.cpp): extra sources, empty by default.
 set(SA2_EXTRA_SOURCES "" CACHE STRING "Extra source files for diagnostic builds (empty for normal builds)")
 if(SA2_EXTRA_SOURCES MATCHES "census")
@@ -150,7 +136,7 @@ rexglue_setup_target(sa2 GPU_PLUGINS xenos)
 # An emulator (Ryujinx) starts NROs without argv[0]: the SDK then takes the NRO's usual place on the SD for its folder
 # (sdk/src/core/filesystem_posix.cpp, from banjo-nx). hbloader on the console always passes argv[0].
 if(REXGLUE_PLATFORM_SWITCH AND TARGET rexcore)
-    target_compile_definitions(rexcore PRIVATE REX_SWITCH_FALLBACK_EXE="/switch/sa2-nx/sa2.nro")
+    target_compile_definitions(rexcore PRIVATE REX_SWITCH_FALLBACK_EXE="/switch/wwe2k14-nx/wwe2k14-nx.nro")
 endif()
 
 # Renut's Direct3D-level renderer (reNut by masterspike52, through banjo-nx; docs/renut-renderer.md): no PM4 ring, no
