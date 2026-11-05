@@ -2011,6 +2011,11 @@ TextureSlotMemo g_texture_slot_memo[kTextureMemoEntries];
 // sa2-nx (2026-10-20, sa2_renut_chain_reuse): 'slot_fx' (32 entries, or null) receives each bound slot's effects (its
 // memo entry's on a hit, the bind's otherwise) and 'all_memo' whether every bound slot went through the memo (a
 // texture header to key it), for the chain's reuse of the next draw.
+// WWE 2K14: the game draws with fetch constants whose type bits are 0 and no texture in the device's slot (the crowd's
+// light map in the crowd atlas, the blur and shadow passes). The base address and format stay in the constant, and the
+// console's GPU samples them (the emulated path needs gpu_allow_invalid_fetch_constants for the same reason). Renut
+// binds by header, so here the base page finds the header last bound or resolved to at that address.
+std::unordered_map<u32, u32> g_wwe_header_by_base;
 void FillTextures(const GuestDevice &device, u32 fetch_mask, SharedConstants &sc, BindEffects *slot_fx = nullptr,
                   bool *all_memo = nullptr) {
   if (all_memo)
@@ -2047,8 +2052,21 @@ void FillTextures(const GuestDevice &device, u32 fetch_mask, SharedConstants &sc
   for (u32 r = 0; r < d3d::kTextureFetchSlots; ++r) {
     if (!(fetch_mask & (1u << r)))
       continue;
-    const TextureFetch fetch = DeviceTextureFetch(dev, r);
-    const u32 texture_va = device.U32(d3d::kDeviceOffsetTextures + r * 4);
+    TextureFetch fetch = DeviceTextureFetch(dev, r);
+    u32 texture_va = device.U32(d3d::kDeviceOffsetTextures + r * 4);
+    if (texture_va) {
+      if (fetch.IsTexture())
+        g_wwe_header_by_base[fetch.BasePage()] = texture_va;
+    } else if (!fetch.IsTexture() && fetch.BasePage()) {
+      const auto known = g_wwe_header_by_base.find(fetch.BasePage());
+      if (known != g_wwe_header_by_base.end()) {
+        texture_va = known->second;
+        fetch.dword[0] = (fetch.dword[0] & ~3u) | 2u;
+        wwe2k14::stats::NoteDropped(wwe2k14::stats::kFetchByBase);
+      } else {
+        wwe2k14::stats::NoteDropped(wwe2k14::stats::kFetchNoHeader);
+      }
+    }
     const auto *header = texture_va ? GuestPtr<const d3d::BaseTexture>(texture_va) : nullptr;
     TextureSlotMemo &m =
         g_texture_slot_memo[((texture_va ^ (fetch.dword[0] * 0x85EBCA6Bu) ^ fetch.dword[1]) * 0x9E3779B1u) >> 23];
@@ -5905,6 +5923,8 @@ void ResolveStateLocked(const u8 *device_state, u32 flags, const ClearRect *sour
   const GuestDevice device(device_state);
   if (!device.valid())
     return;
+  if (dest_texture_va && dest_format)
+    g_wwe_header_by_base[TextureFetch::FromHeader(*dest_format).BasePage()] = dest_texture_va;
 
   const u32 source = flags & 7;
   const u32 source_va = source == 4 ? device.U32(d3d::kDeviceOffsetDepthStencil)

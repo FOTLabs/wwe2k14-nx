@@ -51,7 +51,9 @@
     X(TexCoord,  7, 19) \
     X(TexCoord,  8, 20) \
     X(TexCoord,  9, 21) \
-    X(TexCoord, 10, 22)
+    X(TexCoord, 10, 22) \
+    X(BlendWeight,  1, 23) \
+    X(BlendIndices, 1, 24)
 
 // SPEC_CONSTANTS_ONLY keeps the HLSL below out of host C++ TUs, which IntelliSense would otherwise parse.
 #if (!defined(__cplusplus) || defined(__INTELLISENSE__)) && !defined(SHADER_COMMON_SPEC_CONSTANTS_ONLY)
@@ -402,7 +404,7 @@ float4 tfetch3D(uint resourceDescriptorIndex, uint samplerDescriptorIndex, float
 
 struct CubeMapData
 {
-	#ifdef REBLUE_RECOMP
+	#if defined(REBLUE_RECOMP) || defined(RENUT_RECOMP)
     // BD's cube-shadow PCF issues up to 9 cube ops per shader (bd_mirror_cs_ps /
     // bd_glass_cs_ps); overflowing this array drops the stored directions and
     // every tfetchCube reads OOB -> point-light shadows vanish.

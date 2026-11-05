@@ -603,6 +603,68 @@ void QueueHostResolve(u32 device, u32 flags, const ClearRect *rect, u32 dest_tex
 WWE_RENUT_HOOK_TIMED(sub_82CB19E0, D3DDevice_DrawIndexedVertices_hook, kIndexed);  // D3DDevice_DrawIndexedVertices [0x826567C8]
 WWE_RENUT_HOOK_TIMED(sub_82CB1520, D3DDevice_BeginVertices_hook, kBegin);  // D3DDevice_BeginVertices [0x8222CC50]
 
+// The window scissor writer (r3 device, r4-r7 left, top, right, bottom), which SetViewport, SetScissorRect, Clear and
+// Resolve call. WWE's Direct3D, like SA2's, writes these registers only into the command buffer, and Renut's draws read
+// them from the device's window packet: without this they keep the first scissor set. The packet gets what the original
+// writes in the untiled case, then the original runs (its packets go to the ring sink).
+BANJO_RENUT_HOOK_RAW(sub_82CA8CD0) {
+  auto *packet = GuestPtr<d3d::WindowPacket>(ctx.r3.u32 + u32(offsetof(d3d::Device, m_WindowPacket)));
+  const u32 left = ctx.r4.u32, top = ctx.r5.u32, right = ctx.r6.u32, bottom = ctx.r7.u32;
+  packet->WindowOffset = 0;
+  packet->WindowScissorTL = ((top << 16) & 0x3FFF0000u) | (left & 0x3FFFu);
+  packet->WindowScissorBR = ((bottom << 16) & 0x3FFF0000u) | (right & 0x3FFFu);
+  __imp__sub_82CA8CD0(ctx, base);
+}
+
+// void D3DDevice_BeginTiling(D3DDevice*, DWORD Flags, DWORD Count, const D3DRECT *pTileRects, const D3DVECTOR4 *pColor,
+//     float ClearZ, DWORD ClearStencil): ClearZ in f1, ClearStencil in r9. WWE tiles its 3D scene in four strips 320
+// wide. The host renders every tile into one target of the whole extent (SetTilingExtentLocked), so here the renderer
+// gets the tiles and the clear, and Direct3D's own function keeps the device's state (its packets go to the ring sink).
+// As in sub_82CB78E0: no clear with bit 0 of Flags or bit 0x20 of the device's byte 11071.
+BANJO_RENUT_HOOK_RAW(sub_82CB78E0) {
+  const u32 device = ctx.r3.u32, flags = ctx.r4.u32, count = ctx.r5.u32, rects_va = ctx.r6.u32, color_va = ctx.r7.u32;
+  std::vector<ClearRect> tiles;
+  u32 width = 0, height = 0;
+  for (u32 i = 0; i < count; ++i) {
+    ClearRect rect;
+    if (!ReadRect(rects_va + i * 16, rect))
+      break;
+    tiles.push_back(rect);
+    width = std::max(width, u32(rect.x2));
+    height = std::max(height, u32(rect.y2));
+  }
+  if (!IsRecordingCommandBuffer(device)) {
+    FlushDeferredVertices(device);
+    render_thread::Queue([tiles, width, height] {
+      SetTilingExtentLocked(width, height);
+      SetTilesLocked(tiles.data(), u32(tiles.size()));
+    });
+  }
+  native::Device d = native::DeviceAt(device);
+  if (!(flags & 1) && !(d.B(native::off::Flags3) & 0x20)) {
+    float color[4] = {0, 0, 0, 0};
+    if (color_va)
+      ReadVector4(color_va, color);
+    QueueHostClear(device, 0x3F, nullptr, color, float(ctx.f1.f64), ctx.r9.u32);
+  }
+  __imp__sub_82CB78E0(ctx, base);
+}
+
+// HRESULT D3DDevice_EndTiling(D3DDevice*, DWORD ResolveFlags, const D3DRECT *pResolveRects, D3DBaseTexture *pDest,
+//     const D3DVECTOR4 *pColor, float ClearZ, DWORD ClearStencil, const D3DRESOLVE_PARAMETERS *): Direct3D's function
+// calls D3DDevice_Resolve per tile, which the hook below gives the renderer; then the target is the size it was.
+BANJO_RENUT_HOOK_RAW(sub_82CB7C50) {
+  const u32 device = ctx.r3.u32;
+  __imp__sub_82CB7C50(ctx, base);
+  if (!IsRecordingCommandBuffer(device)) {
+    FlushDeferredVertices(device);
+    render_thread::Queue([] {
+      SetTilingExtentLocked(0, 0);
+      SetTilesLocked(nullptr, 0);
+    });
+  }
+}
+
 // void D3DDevice_ClearF(D3DDevice*, DWORD Flags, const D3DRECT *pRect, const D3DVECTOR4 *pColor, float Z,
 //     DWORD Stencil) [sub_82CB4B00; N&B 0x822811A0]: Z in f1 (r7's slot), Stencil in r8.
 WWE_RENUT_HOOK_RAW_TIMED(sub_82CB4B00, kClear) {

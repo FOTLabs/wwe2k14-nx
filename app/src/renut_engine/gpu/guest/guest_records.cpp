@@ -41,7 +41,8 @@ u32 AllocPhysicalBlock(u32 size) {
   u32 guest_va = 0;
   if (!heap->Alloc(size, 64u * 1024u,
                    rex::memory::kMemoryAllocationReserve | rex::memory::kMemoryAllocationCommit,
-                   rex::memory::kMemoryProtectRead | rex::memory::kMemoryProtectWrite, true,
+                   rex::memory::kMemoryProtectRead | rex::memory::kMemoryProtectWrite,
+                   false,  // WWE 2K14: bottom-up, clear of the ranged window at the top (see Init)
                    &guest_va)) {
     RGPU_ERROR("Reserving {} bytes of guest physical memory failed", size);
     return 0;
@@ -54,9 +55,15 @@ bool Init() {
   if (g_heap)
     return true;
 
+  // WWE 2K14: not the physical heap. Its top is where WWE's ranged 4 KB allocations go (physical
+  // 0x1C939000-0x1FC01000, the video decoder's buffers among them), and 64 MiB taken top-down filled that window. Records
+  // only need a guest address, and the virtual heap maps host and guest 1:1 in offset too.
   auto *memory = REX_KERNEL_MEMORY();
-  const u32 guest_va = AllocPhysicalBlock(kHeapSize);
-  if (!guest_va) {
+  u32 guest_va = 0;
+  if (!memory->LookupHeapByType(false, 64u * 1024u)
+           ->Alloc(kHeapSize, 64u * 1024u,
+                   rex::memory::kMemoryAllocationReserve | rex::memory::kMemoryAllocationCommit,
+                   rex::memory::kMemoryProtectRead | rex::memory::kMemoryProtectWrite, true, &guest_va)) {
     RGPU_ERROR("Record heap: reserving {} bytes failed", kHeapSize);
     return false;
   }

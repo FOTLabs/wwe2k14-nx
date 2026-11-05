@@ -25,11 +25,13 @@ struct Counter {
 };
 extern Counter g_counters[kKinds];
 
-// Draws Renut's render thread gave up on, counted by reason.
+// What Renut's render thread gave up on or had to work around, counted by reason.
 enum Dropped : int {
   kDroppedNoVertexShader,   // the vertex shader's container is not in the shader table
   kDroppedNoDeclaration,    // the vertex declaration is not one the renderer knows
   kDroppedNoPixelShader,    // the pixel shader's container is not in the shader table
+  kFetchByBase,             // a fetch constant with type 0 and no texture, bound by its base address
+  kFetchNoHeader,           // ... with no header known at that address: the null texture
   kDroppedKinds,
 };
 extern std::atomic<uint64_t> g_dropped[kDroppedKinds];

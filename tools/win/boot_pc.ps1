@@ -24,3 +24,6 @@ Get-CimInstance Win32_Process -Filter "Name='WerFault.exe'" | Where-Object { $_.
     ForEach-Object { "stopping the error reporter of this run"; Stop-Process -Id $_.ProcessId -Force }
 Get-ChildItem (Split-Path $exe) -File | Where-Object { $_.Extension -eq '.log' -and $_.LastWriteTime -gt (Get-Date).AddSeconds(-$Seconds - 30) } |
     ForEach-Object { Copy-Item $_.FullName $Out; "kept $($_.Name)" }
+# The game's own log goes to out\pc\logs and the next run replaces it.
+Get-ChildItem (Join-Path (Split-Path $exe) 'logs') -File -ErrorAction SilentlyContinue | Where-Object { $_.LastWriteTime -gt (Get-Date).AddSeconds(-$Seconds - 30) } |
+    ForEach-Object { Copy-Item $_.FullName $Out; "kept $($_.Name)" }

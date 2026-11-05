@@ -1674,7 +1674,7 @@ bool BaseHeap::AllocRange(uint32_t low_address, uint32_t high_address, uint32_t 
   }
   if (start_page_number == UINT_MAX || end_page_number == UINT_MAX) {
     // Out of memory.
-    REXSYS_ERROR("BaseHeap::Alloc failed to find contiguous range");
+    REXSYS_ERROR("BaseHeap::Alloc failed to find contiguous range: {} bytes, alignment {:X}, {:08X}-{:08X}", size, alignment, low_address, high_address);
     assert_always("Heap exhausted!");
     return false;
   }

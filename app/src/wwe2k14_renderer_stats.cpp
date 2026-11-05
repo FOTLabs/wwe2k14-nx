@@ -38,9 +38,9 @@ double ThreadCpuMs() { return 0.0; }
 }  // namespace
 
 void OnFrame(uint64_t game_frame, bool renut) {
-  if (game_frame % kFrames) return;
   static auto last = std::chrono::steady_clock::now();
   static double last_process = ProcessCpuMs(), last_thread = ThreadCpuMs();
+  if (game_frame % kFrames) return;
   const auto now = std::chrono::steady_clock::now();
   const double frame_ms = std::chrono::duration<double, std::milli>(now - last).count() / kFrames;
   const double process = ProcessCpuMs(), thread = ThreadCpuMs();
@@ -59,10 +59,10 @@ void OnFrame(uint64_t game_frame, bool renut) {
 
   REXLOG_INFO("[frames] {} frame {}: {:.1f} fps, {:.2f} ms; CPU ms/frame: swap thread {:.2f}, process {:.2f}; per frame "
               "(calls, ms): indexed {:.1f} {:.2f}, begin {:.1f} {:.2f}, clear {:.1f} {:.2f}, resolve {:.1f} {:.2f}; "
-              "dropped: vs {} decl {} ps {}",
+              "dropped: vs {} decl {} ps {}; type-0 fetches: bound by base {}, no header {}",
               renut ? "renut" : "xenos", game_frame, 1000.0 / frame_ms, frame_ms, thread_ms, process_ms, calls[kIndexed],
               ms[kIndexed], calls[kBegin], ms[kBegin], calls[kClear], ms[kClear], calls[kResolve], ms[kResolve],
-              dropped[kDroppedNoVertexShader], dropped[kDroppedNoDeclaration], dropped[kDroppedNoPixelShader]);
+              dropped[kDroppedNoVertexShader], dropped[kDroppedNoDeclaration], dropped[kDroppedNoPixelShader], dropped[kFetchByBase], dropped[kFetchNoHeader]);
 }
 
 }  // namespace wwe2k14::stats
