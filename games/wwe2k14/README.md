@@ -51,8 +51,7 @@ hooked at `0x82CB37C0` to count frames. Those are PC figures with the plain code
   `XFileXctdCompressionInformation unimplemented`. The physical heap errors are the game sizing its pools by trying allocations.
 - `cache:` is not mounted, so match highlights will not work. When it is, refuse `CAR.cac` and `EditEx.cac`: Jarrodfeng's
   v0.2.17 had endless loading screens with them.
-- Renderer: Renut off. Its hooks are at SA2's addresses, and sources written for those addresses are out of the build
-  (`app/CMakeLists.txt`, as mk9-nx left them out).
+- Renderer: both are built. `--sa2_renderer=xenos` is the default, `--sa2_renderer=renut` the native path. See "Renut on the PC".
 - Codegen: the classic flavour. `app/perf_overrides.toml` has only keys that need no per-game audit.
 - `tools/post_codegen.py` has `FIRST_BOOT = True`, which keeps the steps holding other games' lists out of the build.
 - Hot lists are empty until a console profile of this game.
@@ -83,7 +82,7 @@ and hooks the same functions the MK9 route found (`82CB19E0`, `82CB1520`, `82CB4
 
 ## Renut's hooks at WWE's addresses
 
-Not applied yet. Found from `docs/mk9-renut-census.md` in mk9-nx: the MK9 function compared with WWE's by instruction shape, ignoring
+Applied. Found from `docs/mk9-renut-census.md` in mk9-nx: the MK9 function compared with WWE's by instruction shape, ignoring
 offsets and call targets. 1.00 means the same instructions. `app/src/renut_engine/gpu/d3d/hooks/state.cpp` is not built in sa2-nx
 or mk9-nx, so its setter addresses do not count.
 
@@ -135,9 +134,53 @@ in the attract loop.
 
 Indexed draws and resolves are where Renut's cost per draw and copy will show. The demo match is not a played one.
 
+## Renut on the PC
+
+Measured on 2026-11-05 on an RX 6600 desktop, with the same build under both renderers. These are not Switch figures.
+
+**What WWE needed beyond the hook table:**
+
+- Predicated tiling: the 3D scene is 1280x736 in four strips 320 wide. `D3DDevice_BeginTiling` `0x82CB78E0` and `EndTiling`
+  `0x82CB7C50` are hooked, and the window scissor writer `0x82CA8CD0`.
+- Type-0 fetch constants: WWE draws with fetch constants whose type bits are 0 and with no device texture, though base and format
+  are valid. It is why the emulated path needs `gpu_allow_invalid_fetch_constants`. Renut now finds the texture by its base
+  address (`gpu/render/draw.cpp`). Without this the crowd's light map was null and the far crowd, banners and lights were dark.
+- The record heap moved to the virtual heap, because 64 MiB at the top of the physical heap filled the window WWE's ranged 4 KB
+  allocations use, and the video decoder crashed. Not yet checked against the Switch's memory model.
+- Runtime shader captures are compiled into the next build (`out/pc/shader_capture`). DXC 1.8.2403.2 with SPIR-V codegen is needed
+  in `app/thirdparty/reblue-XenosRecomp/thirdparty/dxc-bin`, which is git-ignored.
+
+**A played match, by script** (no rebuild, no controller; `tools/win/wwe_play.sh <xenos|renut> <out folder> <seconds>`). Skips the
+save, takes the default match type (Cena v Undertaker, Raw), then strikes and walks. A whole match and the start of a rematch ran
+under Renut.
+
+| Settled fight, after the entrance | Emulated | Renut |
+|---|---|---|
+| Windows of 300 frames | 14 | 45 |
+| fps | 55.1 | 60.0 |
+| Swap thread CPU, ms a frame | 15.74 | 2.00 |
+| Whole process CPU, ms a frame | 41.17 | 19.10 |
+
+Both stay under about 1 ms in the game's indexed draw call. Per frame in the match: 1,049 indexed draws (peaks of 1,860), 24
+BeginVertices, 29.5 clears, 59 resolves.
+
+Fallback counts under Renut over 23,100 frames: dropped draws 0, new shaders 0, crashes 0. Type-0 fetches bound by base about 10,200
+per 300 frames (34 a frame). 488 had no known texture, all in the two windows when the match loads (frames 6900-7200), and none after.
+
+Slow windows under Renut: 30-36 fps through the entrance (7200-8100) and at the two transitions (15000, 20100), with process CPU
+no higher than in the fight. The emulated path also drops through the entrance (16-35 fps); its shorter run did not reach the
+transitions. The cause wasn't looked at.
+
+Picture: legal frames are identical between the renderers (mean difference 0.0). The title differs by 1.2-4.1 from its animated
+logo. Demo and played frames were compared by eye at 640x360 at similar moments of the same match, not pixel by pixel, because
+they are not the same frames: crowd, lights, banners, mat shadows and wrestlers agree.
+
+Limits: the fight is not on identical frames under the two renderers, and Renut has sa2-nx's other optimisations on, so the CPU
+gap is not Renut's alone. None of this predicts the console's CPU or GPU cost.
+
 ## Which graphics route
 
-Renut is the route to the first picture. It is not yet the chosen final route. WWE already has its own direct path on the PC,
+Renut draws WWE correctly on the PC. It is not yet the chosen final route. WWE already has its own direct path on the PC,
 which has to be weighed before spending on Renut's speed.
 
 **What Jarrodfeng's D3D stack is** (v0.2.18, BSD-3, `src/d3d_*.h` plus `patches/rexglue-sdk`). One switch, `wwe2k14_d3d_owned`,
@@ -175,10 +218,12 @@ console as it stands, and the diffs target their own SDK tree, not ours.
   `native_bpe.h`, `native_lzx.h`, `native_zlib.h`, `native_skin.h`. These need no renderer.
 - Check its own-shader work once Renut draws. It is the part most likely to move GPU time on the console.
 
-**What decides the final route:** Renut's cost per draw on real WWE frames, on the PC first and on the console when the user
-agrees to a run. UFC 3's Renut trial lost about 10 CPU-ms a frame. If WWE does the same, the next step is a direct consumer on
-deko3d: WWE's records from the device, drawn by plume, with UFC 3's direct path as the design reference. If it does not, Renut
-stays and only the knowledge above comes across.
+**What decides the final route:** Renut's cost per draw on real WWE frames on the console. The PC half is answered: it draws a
+played match correctly with no sign of added CPU (see "Renut on the PC"), so Renut goes to the Switch next as the measurement, when
+the user agrees to a run. It already reaches deko3d through plume, so that is the cheapest way to a console number. UFC 3's Renut
+trial lost about 10 CPU-ms a frame on the console, which a PC run cannot rule out here. If WWE does the same, the next step is a
+direct consumer on deko3d: WWE's records from the device, drawn by plume, with UFC 3's direct path as the design reference. If it
+does not, Renut stays and only the knowledge above comes across.
 
 ## Game constants still written inside tools
 
