@@ -23,10 +23,6 @@
 
 #if REX_PLATFORM_SWITCH
 #include <switch.h>
-extern "C" {
-extern u32 __nx_applet_exit_mode;
-NX_NORETURN void __libnx_exit(int rc);
-}
 #endif
 
 REXCVAR_DEFINE_INT32(wwe2k14_watch_exit_s, 0, "WWE2K14", "Close the game this many seconds after start (0 = never)");
@@ -39,6 +35,7 @@ namespace wwe2k14::debug {
 namespace {
 
 constexpr int kBeatSeconds = 5;
+constexpr int kCloseAfterDumpSeconds = 5;
 constexpr int kForceAfterCloseSeconds = 30;
 constexpr int kMaxDumps = 8;
 
@@ -64,12 +61,24 @@ void DumpThreads(const char* why) {
   REXLOG_ERROR("[watch] the normal close did not finish; ending the process");
   rex::FlushLogging();
 #if REX_PLATFORM_SWITCH
+  // From this thread, not __libnx_exit: that switches to the main thread's stack while the main thread may be running.
+  // The system reports this end as "closed because an error occurred", which is the price of a last resort.
   std::fflush(nullptr);
-  __nx_applet_exit_mode = 1;
-  __libnx_exit(0);
+  svcExitProcess();
 #else
   std::_Exit(0);
 #endif
+}
+
+// On its own thread, so a thread dump that blocks on a lock held by a stuck thread cannot stop the game closing.
+void CloseSoon(rex::ui::WindowedAppContext* context, rex::ui::Window* window) {
+  std::this_thread::sleep_for(std::chrono::seconds(kCloseAfterDumpSeconds));
+  REXLOG_WARN("[watch] closing the game");
+  rex::FlushLogging();
+  // Ends where HOME ends: the window's listeners stop the title, then the process exits. On the UI thread.
+  context->CallInUIThreadDeferred([window] { window->RequestClose(); });
+  std::this_thread::sleep_for(std::chrono::seconds(kForceAfterCloseSeconds));
+  ForceExit();
 }
 
 void Run(rex::ui::WindowedAppContext* context, rex::ui::Window* window) {
@@ -105,13 +114,11 @@ void Run(rex::ui::WindowedAppContext* context, rex::ui::Window* window) {
     const bool stuck = no_draw_exit_s > 0 && since_draw >= no_draw_exit_s;
     if (!time_up && !stuck) continue;
 
-    DumpThreads(stuck ? "no draws, closing" : "time limit, closing");
-    REXLOG_WARN("[watch] closing the game at {} s", elapsed);
+    REXLOG_WARN("[watch] {} at {} s", stuck ? "no draws" : "time limit", elapsed);
     rex::FlushLogging();
-    // What HOME does: the window's close request, on the UI thread.
-    context->CallInUIThreadDeferred([window] { window->RequestClose(); });
-    std::this_thread::sleep_for(std::chrono::seconds(kForceAfterCloseSeconds));
-    ForceExit();
+    new std::thread(CloseSoon, context, window);  // Never detached: the Switch cannot.
+    DumpThreads("closing");
+    return;
   }
 }
 
@@ -122,7 +129,8 @@ void StartWatch(rex::ui::WindowedAppContext& context, rex::ui::Window* window) {
                   REXCVAR_GET(wwe2k14_watch_dump_s) <= 0)) {
     return;
   }
-  std::thread(Run, &context, window).detach();
+  // Lives until the process ends. Never detached: pthread_detach is not implemented on the Switch and throws.
+  new std::thread(Run, &context, window);
 }
 
 }  // namespace wwe2k14::debug
