@@ -1,16 +1,23 @@
-# kameo-nx (Kameo: Elements of Power, title 4D5307D2, title update 2: base XDK 2.0.2099) - ReXGlue codegen configuration.
-# The project keeps banjo-nx's internal name "renut" (generated/renut_*.h, the renut / renut_recomp targets,
-# out/renut_image.bin) so banjo-nx's CMake, post-codegen passes and renderer glue work unchanged; the NRO and the SD
-# folder are kameo-nx (docs/kameo-notes.md, "Decisions").
+# WWE 2K14 (title 545408B2, version 0.0.0.2, XDK 2.0.16202, entry 0x82262638) - ReXGlue codegen configuration.
+# The project keeps the base's internal name "renut" (generated/renut_*.h, the renut / renut_recomp targets,
+# out/renut_image.bin) so its CMake, post-codegen passes and renderer glue work unchanged; the NRO and the SD folder are
+# wwe2k14-nx.
 
 includes = [
+"../games/wwe2k14/config/hints_scan_001.toml",
+"../games/wwe2k14/config/hints_scan_002.toml",
+"../games/wwe2k14/config/hints_scan_003.toml",
+"../games/wwe2k14/config/hints_scan_004.toml",
+"../games/wwe2k14/config/hints_live.toml",
+"../games/wwe2k14/config/switch_tables.toml",
+"../games/wwe2k14/config/hints_disasm_verified.toml",
+"../games/wwe2k14/config/manifest_functions.toml",
 "config/renut_funcs.toml",
 "config/renut_hooks.toml",
 "overrides.toml",
 ]
 
-# banjo-nx's optimised codegen keys that need no per-game audit (they change how the C++ is written, not what the
-# guest sees; banjo-nx's renut_config.toml carries the reasoning and the console measurements for each):
+# The optimised codegen keys that need no per-game audit (they change how the C++ is written, not what the guest sees):
 cr_as_local = true
 ctr_as_local = true
 xer_as_local = true
@@ -29,60 +36,14 @@ fp_copy_forwarding = true
 div_inline = true
 fp_moves_modeless = true
 
+# Not on yet, each needs this game's audit first (tools/read_before_write.py --noreturn=83438A50, tools/non_argument_audit.py,
+# tools/diet_keep_list.py): non_volatile_as_local, elide_lr_stores, non_argument_as_local. Jarrodfeng's non_argument_as_local
+# run hung at boot with a black screen, with no keep list.
 
-# The register "diet" keys (every codegen option banjo-nx uses), audited for this game (docs/kameo-notes.md, "Codegen options"):
-#   - non_volatile_as_local (r14-r31, f14-f31, v14-v31 / v64-v127 as C++ locals, no __savegprlr / __restgprlr traffic):
-#     tools/read_before_write.py --noreturn=82703F40 on code generated WITH the option; split pieces get share_registers.
-#   - elide_lr_stores: the link register is read by prologue saves and setjmp / longjmp only (handled at their call sites).
-#   - non_argument_as_local (r0, r2, r11, r12, f0, v32-v63 as C++ locals): tools/non_argument_audit.py; ENTRY and RET
-#     functions below keep them in ctx, their callers hand them over.
-non_volatile_as_local = true
-# v64-v127 stay in ctx in every function (katamari-nx's finding, rc3: the XDK's video decoder keeps constants in VMX128
-# registers across its calls; only functions that name a register above v31 pay for it).
-non_volatile_as_local_keep = ["v64-v127"]
-elide_lr_stores = true
-non_argument_as_local = true
-# 239 ENTRY and 2 RET functions (tools/diet_keep_list.py, from tools/non_argument_audit.py).
-non_argument_as_local_keep = [
-    0x822B3644, 0x822B378C, 0x822B3884, 0x822B3D20, 0x822B3E08, 0x822B3EEC, 0x822B524C, 0x822B5274,
-    0x822C474C, 0x822C4934, 0x822C4A1C, 0x822C4C18, 0x822C4D04, 0x822C4FD0, 0x822C51AC, 0x822C5948,
-    0x822C914C, 0x822C9234, 0x822CA4F4, 0x822CAB64, 0x822CAB8C, 0x822CAD20, 0x822CAD48, 0x822CAFAC,
-    0x822CAFD4, 0x822CB1A8, 0x822CB1D0, 0x822CB1F8, 0x822CB3C8, 0x822CB3F0, 0x822CB418, 0x822CB934,
-    0x822CBB54, 0x822CBC84, 0x822CBF6C, 0x822CC184, 0x822CC2CC, 0x822CC9BC, 0x822CEE44, 0x822CF164,
-    0x822CF5A8, 0x822CFBA4, 0x822CFE04, 0x822D00FC, 0x822D0210, 0x822D0A8C, 0x822D0C84, 0x822D0E14,
-    0x822D13AC, 0x822D1680, 0x822D211C, 0x822D231C, 0x822D26C4, 0x822D2C80, 0x822D3110, 0x822D3138,
-    0x822D3160, 0x822D3248, 0x822D3668, 0x822D390C, 0x822D3B24, 0x822D3ED4, 0x822D4444, 0x822D45B8,
-    0x822D4914, 0x822D4A3C, 0x822D4BB4, 0x822D4E4C, 0x822D5170, 0x822D5700, 0x822D59FC, 0x822D5D1C,
-    0x822D603C, 0x822D616C, 0x822D6254, 0x822D6354, 0x822D6494, 0x822D6818, 0x822D6BDC, 0x822D6E14,
-    0x822D727C, 0x822D7610, 0x822D79DC, 0x822D7C74, 0x822D83B4, 0x822D84D4, 0x822D8634, 0x822D8A64,
-    0x822D8F84, 0x822D9624, 0x822D9800, 0x822D9BEC, 0x822D9EB4, 0x822DA01C, 0x822DA31C, 0x822DA7DC,
-    0x822DA954, 0x822DAAEC, 0x822DAFC4, 0x822DB174, 0x822DB2BC, 0x822DB414, 0x822DB574, 0x822DBAFC,
-    0x822DBF64, 0x822DC0A4, 0x822DC324, 0x822DC46C, 0x822DC724, 0x822DCA7C, 0x822DCEF0, 0x822DD2D4,
-    0x822DD7A4, 0x822DD904, 0x822DDEE8, 0x822DE6E8, 0x822DEAEC, 0x822DF3D4, 0x822DF7BC, 0x822DFB28,
-    0x822E00CC, 0x822E061C, 0x822E078C, 0x822E096C, 0x822E129C, 0x822E1D18, 0x822E233C, 0x822E2664,
-    0x822E2C4C, 0x822E34FC, 0x822E3958, 0x822E3CEC, 0x822E4048, 0x822E4594, 0x822E4C7C, 0x822E52A4,
-    0x822E540C, 0x822E5AA8, 0x822E5F34, 0x822E6154, 0x822E66EC, 0x822E6B08, 0x822E6D80, 0x822E70F8,
-    0x822E73C4, 0x822E772C, 0x822E7A54, 0x822E7E9C, 0x822E8430, 0x822E892C, 0x822E8F44, 0x822E8F6C,
-    0x822E9048, 0x822E9070, 0x822E9098, 0x822E9130, 0x822E9158, 0x822E9180, 0x822E9DC4, 0x822E9E48,
-    0x822EA168, 0x822EA2E4, 0x822EA30C, 0x822EA5FC, 0x822EA624, 0x822EAD3C, 0x822EB420, 0x822EBCB4,
-    0x8251F320, 0x825582E0, 0x82558308, 0x825585C4, 0x825585EC, 0x82558E5C, 0x82558E7C, 0x82559FEC,
-    0x8255A0FC, 0x8255A1BC, 0x8255A58C, 0x8255A748, 0x8255A7DC, 0x8255A804, 0x8255A93C, 0x8255A964,
-    0x8255E144, 0x8255E164, 0x8255E47C, 0x8255E49C, 0x8255E72C, 0x8255E74C, 0x8255E9CC, 0x8255E9EC,
-    0x8255EB68, 0x8255EB88, 0x8255F24C, 0x8255F26C, 0x8255FDE4, 0x8255FE04, 0x825600C4, 0x825600E4,
-    0x82560400, 0x8256042C, 0x82560534, 0x82560554, 0x82560774, 0x82560794, 0x825609A0, 0x82560CA4,
-    0x82560CC4, 0x82560F68, 0x82561060, 0x82561090, 0x82561608, 0x82561628, 0x82561B84, 0x82567978,
-    0x82567998, 0x82567DB4, 0x82567DD4, 0x825687D4, 0x825687F4, 0x8256A244, 0x8256A264, 0x8256A5A4,
-    0x8256A5C4, 0x8256A99C, 0x8256A9BC, 0x8256AB30, 0x8256AB50, 0x8256ACCC, 0x8256ACEC, 0x8256C7EC,
-    0x8256F688, 0x8256F750, 0x8256FC1C, 0x8256FC3C, 0x82570180, 0x825701A0, 0x82704134, 0x82705110,
-    0x8270513C,
-]
-
-# From Kameo: RePowered's config/tu/functions.toml, checked against the patched image (docs/kameo-notes.md).
-setjmp_address = 0x82704060
-longjmp_address = 0x82703F40
+# Disc code, read from the image; Jarrodfeng's Create a Logo crash shows what happens without them.
+setjmp_address = 0x83438D70
+longjmp_address = 0x83438A50
 
 project_name = "renut"
 file_path = "assets/default.xex"
 out_directory_path = "generated"
-
-[functions]

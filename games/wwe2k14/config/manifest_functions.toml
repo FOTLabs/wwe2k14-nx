@@ -1,0 +1,15 @@
+# From Jarrodfeng/wwe2k14-recomp's wwe2k14_manifest.toml ([entrypoint.functions]).
+
+[functions]
+# Function-entry hints fixing the 4 "UnresolvedCall ... target not in any function" errors from codegen run 001
+# (2026-10-06). Full evidence in PLAYBOOK.md, "M1: scaffold + codegen".
+#
+# Verified tail-call targets (address copied from the codegen error output):
+0x827688B0 = {} # 2-instr thunk; tail-called by `b` at 0x82693634. Preceding fn ends in unconditional `b`.
+0x82EE1A78 = {} # 18-instr fn, returns 0 on its fall-through path; tail-called at 0x82EE9F24. Preceding fn ends in an indirect branch.
+#
+# True starts of functions whose internal block was the unresolved target. Address = end of the preceding
+# function per codegen_002.log instruction counts; verified by ReXGlue disassembly being instruction-identical
+# (except struct offsets) to a neighbouring twin, and by tiling exactly up to the next function:
+0x82F54510 = {} # 30 instr, twin of sub_82F559E0; unresolved target 0x82F54550 is its internal remove block
+0x82F55A58 = {} # 28 instr, twin of sub_82F544A0; unresolved target 0x82F55A94 is its internal remove block

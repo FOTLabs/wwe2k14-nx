@@ -75,9 +75,7 @@ endif()
 set(RENUT_SOURCES
     src/main.cpp
     src/kameo_keys.cpp
-    # kameo-nx (2026-11-03): Kameo: RePowered's cheat codes.
-    src/kameo_codes.cpp
-    src/kameo_fp_guard.cpp
+    src/guest_fp_guard.cpp
     # katamari-nx (2026-10-31): DLC packages in the "dlc" folder next to the NRO installed at start (reNut upstream's).
     src/renut_engine/dlc_install.cpp
     # kameo-nx: the code is title update 2's: its update folder and the check that default.xexp is there.
@@ -193,7 +191,7 @@ rexglue_setup_target(renut GPU_PLUGINS xenos)
 # banjo-nx (2026-10-17): Ryujinx starts NROs without argv[0]; the SDK then takes the NRO's usual place on the SD
 # (sdk/src/core/filesystem_posix.cpp). A console's hbloader always passes the path, so nothing changes there.
 if(REXGLUE_PLATFORM_SWITCH AND TARGET rexcore)
-    target_compile_definitions(rexcore PRIVATE REX_SWITCH_FALLBACK_EXE="/switch/kameo-nx/kameo-nx.nro")
+    target_compile_definitions(rexcore PRIVATE REX_SWITCH_FALLBACK_EXE="/switch/wwe2k14-nx/wwe2k14-nx.nro")
 endif()
 
 # banjo-nx (2026-10-16): Renut's Direct3D-level renderer as a second renderer, chosen at boot (banjo_renderer = "renut";
@@ -655,30 +653,30 @@ if(REXGLUE_PLATFORM_SWITCH)
     # (tools/switch-cpu-profile.py). It must come from the same build as the NRO that was profiled.
     target_link_options(renut PRIVATE "LINKER:-Map=${CMAKE_BINARY_DIR}/renut.map")
     # katamari-nx (2026-11-02, the user: only these settings in the toml, the rest hardcoded; sa2-nx's design): the fixed
-    # settings compiled in (src/renut_app.h BuiltInConfig), and the player's kameo.toml, written next to the NRO when
-    # it is missing (DefaultConfigFile). KAMEO_BUILTIN_CONFIG=OFF: test builds that read a full renut.toml.
-    option(KAMEO_BUILTIN_CONFIG "Switch: the fixed settings compiled in, the player's options in kameo.toml" ON)
-    if(KAMEO_BUILTIN_CONFIG)
-        file(READ "${CMAKE_CURRENT_SOURCE_DIR}/kameo_switch_defaults.toml" KAMEO_BUILTIN_TEXT)
-        file(READ "${CMAKE_CURRENT_SOURCE_DIR}/kameo_switch.toml" KAMEO_PLAYER_TEXT)
-        configure_file("${CMAKE_CURRENT_SOURCE_DIR}/src/kameo_builtin_config.h.in"
-                       "${CMAKE_CURRENT_BINARY_DIR}/builtin_config/kameo_builtin_config.h" @ONLY)
+    # settings compiled in (src/renut_app.h BuiltInConfig), and the player's wwe2k14.toml, written next to the NRO when
+    # it is missing (DefaultConfigFile). GAME_BUILTIN_CONFIG=OFF: test builds that read a full renut.toml.
+    option(GAME_BUILTIN_CONFIG "Switch: the fixed settings compiled in, the player's options in wwe2k14.toml" ON)
+    if(GAME_BUILTIN_CONFIG)
+        file(READ "${CMAKE_CURRENT_SOURCE_DIR}/wwe2k14_switch_defaults.toml" GAME_BUILTIN_TEXT)
+        file(READ "${CMAKE_CURRENT_SOURCE_DIR}/wwe2k14_switch.toml" GAME_PLAYER_TEXT)
+        configure_file("${CMAKE_CURRENT_SOURCE_DIR}/src/game_builtin_config.h.in"
+                       "${CMAKE_CURRENT_BINARY_DIR}/builtin_config/game_builtin_config.h" @ONLY)
         target_include_directories(renut PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/builtin_config")
-        target_compile_definitions(renut PRIVATE KAMEO_BUILTIN_CONFIG=1)
+        target_compile_definitions(renut PRIVATE GAME_BUILTIN_CONFIG=1)
         set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
-                     "${CMAKE_CURRENT_SOURCE_DIR}/kameo_switch_defaults.toml"
-                     "${CMAKE_CURRENT_SOURCE_DIR}/kameo_switch.toml")
+                     "${CMAKE_CURRENT_SOURCE_DIR}/wwe2k14_switch_defaults.toml"
+                     "${CMAKE_CURRENT_SOURCE_DIR}/wwe2k14_switch.toml")
     endif()
-    set(RENUT_ICON "${CMAKE_CURRENT_SOURCE_DIR}/../tools/switch/icon/kameo_icon.jpg")
+    set(RENUT_ICON "${CMAKE_CURRENT_SOURCE_DIR}/../tools/switch/icon/wwe2k14_icon.jpg")
     set(RENUT_ICON_ARG)
     if(EXISTS "${RENUT_ICON}")
         set(RENUT_ICON_ARG ICON "${RENUT_ICON}")
     endif()
     # katamari-nx (2026-11-02, the user's request): version 1.0.0, author ChanseyIsTheBest, the user's icon (the cover art).
     rexglue_switch_add_nro(renut
-        NAME "Kameo: Elements of Power"
-        AUTHOR "ChanseyIsTheBest"
-        VERSION "1.0.1"
+        NAME "WWE 2K14"
+        AUTHOR "x360-switch"
+        VERSION "0.0.1"
         ${RENUT_ICON_ARG})
 endif()
 

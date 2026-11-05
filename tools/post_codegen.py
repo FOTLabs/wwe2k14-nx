@@ -49,6 +49,9 @@ import re
 import subprocess
 import sys
 
+# WWE 2K14: leaves out what assumes the guest ABI until tools/non_argument_audit.py has run on this game (Jarrodfeng's
+# non_argument_as_local hung at boot) and what names Banjo's addresses.
+FIRST_BOOT = True
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 APP = os.path.join(ROOT, 'app')
 GEN = os.path.join(APP, 'generated')
@@ -127,9 +130,13 @@ def main():
     # fp_sign_ops: exact while the game never selects round-up / round-down (banjo_diag_runtime_census, 2026-10-14:
     # 24 guest FPSCR writes to nearest, 10 toward zero, 0 up or down in 345 s to the level).
     run(tool('fp_sign_ops.py'), '--gen', gen)
-    run(tool('leaf_dead_stores.py'), '--gen', gen, '--image', IMAGE)
+    if not FIRST_BOOT:
+        run(tool('leaf_dead_stores.py'), '--gen', gen, '--image', IMAGE)
     run(tool('single_floats.py'), '--gen', gen)
-    run(tool('inline_memcalls.py'), '--gen', gen)
+    # WWE 2K14: its defaults are Banjo's memcpy and memset. Needs this game's addresses, checked: off until then, because
+    # a wrong address would turn calls of an unrelated function into copies.
+    if not FIRST_BOOT:
+        run(tool('inline_memcalls.py'), '--gen', gen)
     run(tool('vec_unaligned_stores.py'), '--gen', gen)
     # banjo-nx (2026-10-16, CPU codegen agent): the read-only constants ro_constants.py could not see because a label
     # stood between the base register's constant and the load (loop heads): followed over the control-flow graph.
@@ -145,7 +152,7 @@ def main():
         run(tool('dead_ctx_defs.py'), '--gen', gen, '--restore-only')
     else:
         run(tool('dead_ctx_defs.py'), '--gen', gen, '--image', IMAGE,
-            *([] if os.environ.get('BANJO_DEAD_DEFS_NO_ABI') else ['--abi-indirect']))
+            *([] if FIRST_BOOT or os.environ.get('BANJO_DEAD_DEFS_NO_ABI') else ['--abi-indirect']))
     # cpu_aggressive A: a loop header's flush-mode check in front of the loop (178 loops; the copies below get it too).
     # Switch back: BANJO_GEN_FLUSH_HOIST=OFF (REX_FLUSH_HOIST_OFF: the original check in the loop again).
     run(tool('flush_hoist.py'), '--gen', gen)
@@ -161,8 +168,7 @@ def main():
         run(tool('limiter_lazy_log10.py'), '--hot', os.path.join(gen, 'hot'))
     # cpu_aggressive C: the script interpreters' jump-table dispatch threaded into each handler (computed gotos, GCC
     # cross-jumping off for these functions only). Switch back: REX_SWITCH_THREAD_OFF / REX_SWITCH_GOTO_OFF.
-    run(tool('switch_goto.py'), '--gen', gen, '--thread', '--only',
-        'sub_8299D480,sub_829A75E8,sub_8299E2E8,sub_82C3D4E8,sub_829AA068')
+    # Threaded dispatch needs this game's interpreters, from a console profile: none listed yet.
     # cpu_aggressive D: proven link-register write-backs (the value ctx.lr already holds) compile to nothing on the
     # Switch; REX_LR_WRITE_SAME_CHECK (PC verify) tests every one. Before r1_local.py (its patterns name ctx.r1).
     proofs = os.path.join(ROOT, 'out', 'cpu_aggressive_proofs')

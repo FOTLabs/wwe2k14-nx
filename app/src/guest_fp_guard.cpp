@@ -31,16 +31,16 @@ LONG WINAPI GuestFpExceptionHandler(EXCEPTION_POINTERS *ep) {
 
 }  // namespace
 
-void KameoInstallFpGuard() {
+void InstallGuestFpGuard() {
   AddVectoredExceptionHandler(1, GuestFpExceptionHandler);
 }
-uint64_t KameoFpExceptionCount() {
+uint64_t GuestFpExceptionCount() {
   return g_fp_exceptions.load(std::memory_order_relaxed);
 }
 #else
 #include <cstdint>
-void KameoInstallFpGuard() {}
-uint64_t KameoFpExceptionCount() {
+void InstallGuestFpGuard() {}
+uint64_t GuestFpExceptionCount() {
   return 0;
 }
 #endif

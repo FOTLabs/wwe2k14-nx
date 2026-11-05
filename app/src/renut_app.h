@@ -30,8 +30,8 @@
 #include "renut_engine/gpu/banjo_renut_capture.h"
 #endif
 #include "cpu/banjo_enhancements.h"
-#if defined(KAMEO_BUILTIN_CONFIG)
-#include "kameo_builtin_config.h"  // generated from app/kameo_switch_defaults.toml and kameo_switch.toml (CMake)
+#if defined(GAME_BUILTIN_CONFIG)
+#include "game_builtin_config.h"  // generated from app/wwe2k14_switch_defaults.toml and wwe2k14_switch.toml (CMake)
 #endif
 #include "native/nfsmw_nativo_captura.h"
 #if !REX_PLATFORM_SWITCH
@@ -60,7 +60,7 @@ void RexSwitchApmApply(void);
 }
 #endif
 
-void KameoInstallFpGuard();  // src/kameo_fp_guard.cpp
+void InstallGuestFpGuard();  // src/guest_fp_guard.cpp
 namespace banjo::renderdoc {
 void StartTimed();  // me/banjo_renderdoc.cpp
 }
@@ -77,18 +77,18 @@ public:
     }
 
     // katamari-nx (2026-11-02, sa2-nx's design): the Switch build's fixed settings, compiled in and applied before
-    // kameo.toml, which holds only the player's options (a key added there still overrides these: test runs).
+    // wwe2k14.toml, which holds only the player's options (a key added there still overrides these: test runs).
     std::string_view BuiltInConfig() const override {
-#if defined(KAMEO_BUILTIN_CONFIG)
-        return kKameoBuiltInConfig;
+#if defined(GAME_BUILTIN_CONFIG)
+        return kGameBuiltInConfig;
 #else
         return {};
 #endif
     }
-    // Without a kameo.toml next to the NRO, the player's default one is written there.
+    // Without a wwe2k14.toml next to the NRO, the player's default one is written there.
     std::string_view DefaultConfigFile() const override {
-#if defined(KAMEO_BUILTIN_CONFIG)
-        return kKameoPlayerConfig;
+#if defined(GAME_BUILTIN_CONFIG)
+        return kGamePlayerConfig;
 #else
         return {};
 #endif
@@ -141,7 +141,7 @@ public:
     // (src/me, from masseffect-nx) and the emulated Xenos GPU plugin is not loaded (ReXApp only loads it
     // when config.graphics is empty).
     void OnPreSetup(rex::RuntimeConfig& config) override {
-        KameoInstallFpGuard();
+        InstallGuestFpGuard();
         banjo::ApplyMasterSwitches();
 #if REX_PLATFORM_SWITCH
         // Before the Vulkan device exists (the graphics system creates it after this). Mesa's own disk cache
@@ -217,7 +217,6 @@ public:
         // katamari-nx (2026-10-31): DLC packages in the "dlc" folder next to the NRO / exe installed before the game
         // starts (reNut upstream's installer, renut_engine/dlc_install.cpp, as banjo-nx does).
         renut::dlc::InstallPackages(runtime());
-        renut::dlc::SeedSignInState(runtime());
         banjo::title_update::ApplyLanguage();  // kameo-nx (2026-11-04): the language key
         // One log line with every enhancement and whether it is active (src/cpu/banjo_enhancements.h).
         banjo::LogEnhancements();
@@ -270,12 +269,12 @@ public:
     }
 
     // A game_root folder next to the executable is used when no path was given.
-    // On the Switch that is sdmc:/switch/kameo-nx/game_root (the extracted disc).
+    // On the Switch that is sdmc:/switch/wwe2k14-nx/game_root (the extracted disc).
     void OnConfigurePaths(rex::PathConfig& paths) override {
-#if defined(KAMEO_BUILTIN_CONFIG)
+#if defined(GAME_BUILTIN_CONFIG)
         // The player's settings file. Not renut.toml: the test builds' full one, left on an SD card, would override
         // every built-in setting.
-        paths.config_path = rex::filesystem::GetExecutableFolder() / "kameo.toml";
+        paths.config_path = rex::filesystem::GetExecutableFolder() / "wwe2k14.toml";
 #endif
         if (paths.game_data_root.empty()) {
             const auto folder = rex::filesystem::GetExecutableFolder();

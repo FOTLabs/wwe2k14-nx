@@ -8,6 +8,8 @@ folder it is in (see below).
 
 | Project | Used for | License |
 |---|---|---|
+| [kameo-nx](https://github.com/ChanseyIsTheBest/kameo-nx) by ChanseyIsTheBest | The base of this repository, imported whole | GPL-3.0 |
+| [wwe2k14-recomp](https://github.com/Jarrodfeng/wwe2k14-recomp) by Jarrodfeng | WWE 2K14's function boundaries and jump tables (`games/wwe2k14/config`) | BSD-3-Clause (`games/wwe2k14/LICENSE.jarrodfeng`) |
 | [renut-nx](https://github.com/ChanseyIsTheBest/renut-nx) (banjo-nx: Banjo-Kazooie: Nuts & Bolts) by ChanseyIsTheBest | The tree this port started from: the SDK fork, the app, the tools, the renderer's adaptation, plume's deko3d back end, the shader passes | GPL-3.0 |
 | [sa2-nx](https://github.com/ChanseyIsTheBest/sa2-nx), [futari-nx](https://github.com/ChanseyIsTheBest/futari-nx), Peggle 2's and Sonic & All-Stars Racing Transformed's ports by ChanseyIsTheBest | CPU rounds, built-in settings, release shader files, fixes | GPL-3.0 |
 | [masseffect-nx](https://github.com/nebadasSwifty/masseffect-nx) by NebadasSwifty | The structure of `app/`, `app/src/me` | GPL-3.0 |
