@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# sa2-nx: copied from banjo-nx on 2026-10-19 (its codegen round), adapted to sa2-nx's tree.
 """cpu_aggressive: which guest functions of Banjo's executable provably return with r1 (the guest stack pointer) equal
 to its value at entry, from the instruction comments of a generated tree.
 
@@ -27,15 +28,13 @@ import os
 import re
 import sys
 
-sys.path.insert(0, 'D:/Banjo kazooie port/banjo-nx/tools')
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import leaf_dead_stores as lds  # noqa: E402
 import dead_ctx_defs as dcd  # noqa: E402
 
 DFORM = re.compile(r'^(-?\d+)\((r\d+)\)$')
 # no-return functions (tools/non_argument_audit.py's list in docs/codegen-enhancements.md)
-NORETURN = ['82BB59B0', '822B27A0', '822B8648', '82BAEAB8', '82BB1130', '82BB4AE0', '82BB4D00', '82BB9B78', '82BCDC10',
-            'rex_longjmp', 'rex_exit', 'rex_j_std___Throw', 'rex_std___Throw', 'rex_abort', 'rex_amsg_exit',
-            'rex_exit_1', 'rex_ExitThread']
+NORETURN = ['827F2E48']  # sa2-nx: the C++ throw
 
 
 def instructions(lines):

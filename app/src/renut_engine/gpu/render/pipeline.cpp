@@ -28,23 +28,11 @@
 // banjo-nx (2026-10-17, deko3d renderer): every graphics pipeline's shaders and specialization constants, one line each,
 // for tools/deko3d_variant_cache.py (the DKSH cache of the deko3d back end, compiled on the PC). Any back end: the
 // constants are the renderer's. Written next to the executable.
-// kameo-nx (2026-11-04, the audit against Kameo: RePowered, by MaxDeadBear and BiRabittoh: MIT, THIRD_PARTY_NOTICES.md).
-REXCVAR_DEFINE_BOOL(banjo_renut_cull_both, true, "Banjo/Enhancements",
-                    "PA_SU_SC_MODE_CNTL with both cull bits set culls every face, as on the console; off draws both faces. "
-                    "Changes the picture, towards the original")
-    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
-REXCVAR_DEFINE_BOOL(banjo_renut_poly_offset, true, "Banjo/Enhancements",
-                    "The game's polygon offset (decals over the surface they sit on), read from nowhere before; off leaves "
-                    "them to z-fight. Deko3D only. Changes the picture, towards the original")
-    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 REXCVAR_DEFINE_BOOL(banjo_deko3d_variant_log, false, "Banjo/Renut",
                     "Write deko3d_variants.txt next to the executable: each graphics pipeline's vertex and pixel shader "
                     "and specialization constants (tools/deko3d_variant_cache.py builds the deko3d DKSH cache from it)");
 #include <xxhash.h>
 #include <cstdio>  // banjo-nx (2026-10-20): the pipeline list file
-#if defined(__SWITCH__)
-extern "C" char *fake_heap_end;  // banjo-nx (2026-10-28): libnx: the end of the malloc heap (ReleaseIdlePrebuiltPipelines)
-#endif
 #if defined(_WIN32)
 #include <io.h>  // _commit
 #else
@@ -67,23 +55,12 @@ extern "C" char *fake_heap_end;  // banjo-nx (2026-10-28): libnx: the end of the
 #include "renut_engine/gpu/guest/resources.h"
 #include "renut_engine/gpu/render/shader_library.h"
 #include "renut_engine/gpu/banjo_renut_tuning.h"
-#if defined(PLUME_DEKO3D)
-#include <plume_deko3d.h>  // banjo-nx (2026-10-21): Deko3DSetBackgroundThread
-#if defined(__aarch64__)
-#include <arm_neon.h>
-#endif
-#endif
 
 REXCVAR_DEFINE_STRING(renut_pipeline_list, "pipeline_list.bin", "Nuts&Bolts/Graphics",
                       "The pipelines the renderer has built, which it builds ahead of use at the "
                       "next start (delete it to start over)");
 
 namespace renut::gpu {
-
-bool PolyOffsetOn() {
-  static const bool on = REXCVAR_GET(banjo_renut_poly_offset) && IsDeko3D();
-  return on;
-}
 
 namespace {
 
@@ -114,11 +91,7 @@ struct PipelineMemo {
 constexpr uint32_t kPipelineMemoSets = 512;
 PipelineMemo g_pipeline_memo[kPipelineMemoSets][2];
 
-// banjo-nx (2026-10-23, render-thread round): each way's key hash, apart from the ways: a lookup reads this line and
-// then only the way whose hash matches (the two keys were six lines read for a miss).
-uint64_t g_pipeline_memo_tags[kPipelineMemoSets][2];
-
-inline uint64_t PipelineMemoHash(const PipelineKey &key) {
+inline uint32_t PipelineMemoIndex(const PipelineKey &key) {
   uint64_t w[8];
   std::memcpy(w, &key, sizeof(w));  // the shaders, the layout hash, topology, formats
   uint64_t h = w[0] * 0x9E3779B97F4A7C15ull ^ w[1] * 0xC2B2AE3D27D4EB4Full ^ w[2] ^ (w[3] << 17) ^ (w[4] >> 3) ^
@@ -127,10 +100,8 @@ inline uint64_t PipelineMemoHash(const PipelineKey &key) {
   std::memcpy(&b, reinterpret_cast<const char *>(&key) + offsetof(PipelineKey, bool_values), sizeof(b));
   h ^= uint64_t(b) * 0xFF51AFD7ED558CCDull ^ uint64_t(key.alpha_func) << 40 ^ uint64_t(key.blend_control[0]) << 7 ^
        uint64_t(key.depth_control) << 23;
-  return h;
+  return uint32_t((h ^ (h >> 31) ^ (h >> 47)) & (kPipelineMemoSets - 1));
 }
-
-inline uint32_t PipelineMemoSet(uint64_t h) { return uint32_t((h ^ (h >> 31) ^ (h >> 47)) & (kPipelineMemoSets - 1)); }
 // banjo-nx (2026-10-18): bumped each time a prebuild job is done (any thread).
 std::atomic<uint64_t> g_prebuild_epoch{0};
 // banjo-nx (2026-10-18), render thread: specialised keys a worker is building, with the generic pipeline their draws
@@ -327,10 +298,7 @@ std::unique_ptr<plume::RenderPipeline> Build(const PipelineKey &key, const Pipel
   const bool cull_back = !key.point_sprite && (key.mode_control & 2);
   desc.cullMode = cull_front && !cull_back   ? plume::RenderCullMode::FRONT
                   : cull_back && !cull_front ? plume::RenderCullMode::BACK
-                  : cull_front && REXCVAR_GET(banjo_renut_cull_both) ? plume::RenderCullMode::FRONT_AND_BACK
                                              : plume::RenderCullMode::NONE;
-  // kameo-nx (2026-11-04): set per draw (draw.cpp ApplyPolyOffsetLocked), so a pipeline need not exist per offset.
-  desc.dynamicDepthBiasEnabled = PolyOffsetOn();
   desc.frontFace = (key.mode_control & 4) ? plume::RenderFrontFace::CLOCKWISE
                                           : plume::RenderFrontFace::COUNTER_CLOCKWISE;
   desc.depthClipEnabled = true;
@@ -431,11 +399,6 @@ std::unique_ptr<plume::RenderPipeline> Build(const PipelineKey &key, const Pipel
   // banjo-nx (2026-10-20, diagnostic): the fur family without its pixel work (constant 912, pass nullps).
   if (key.pixel_shader && banjo::renut_gpu::NullPsOn())
     spec[spec_count++] = plume::RenderSpecConstant(912, 1);
-  // banjo-nx (2026-10-20, GPU A/B): the fur's vertex shaders skin once a frame (constant 913, pass skinonce; the draw's
-  // shared word v[84].z picks write or read, render/draw.cpp FurSkinLocked). Only the listed vertex shaders declare it.
-  // (key.reserved bit 2: the off half of the in-run A/B, banjo_renut_ab_target 17.)
-  if (banjo::renut_gpu::SkinOnceOn() && !(key.reserved & 4u))
-    spec[spec_count++] = plume::RenderSpecConstant(913, 1);
   desc.specConstants = spec_count ? spec : nullptr;
   desc.specConstantsCount = spec_count;
   if (REXCVAR_GET(banjo_deko3d_variant_log)) {
@@ -448,9 +411,9 @@ std::unique_ptr<plume::RenderPipeline> Build(const PipelineKey &key, const Pipel
     for (uint32_t i = 0; i < spec_count; ++i)
       line += fmt::format(" {}={}", spec[i].index, spec[i].value);
     // The state the blend skip and the output trim are decided from (tools/deko3d_variant_cache.py skips these).
-    line += fmt::format(" | targets {} format0 {} blend0 {:08X} mask {:04X} depth {:08X} a2c {} gs {}", key.color_count,
+    line += fmt::format(" | targets {} format0 {} blend0 {:08X} mask {:04X} depth {:08X} a2c {}", key.color_count,
                         int(key.color_formats[0]), key.blend_control[0], key.color_mask, key.depth_control,
-                        key.alpha_to_coverage, key.point_sprite | key.rectangle_list);  // banjo-nx (2026-10-20): gs
+                        key.alpha_to_coverage);
     std::lock_guard<std::mutex> lock(log_mutex);
     if (log_file && logged.insert(line).second) {
       log_file << line << '\n';
@@ -586,36 +549,16 @@ std::vector<char> EncodeRecord(const PipelineKey &key, const HostVertexLayout &l
 }
 
 // A listed pipeline, as the worker threads build it.
-// banjo-nx (2026-10-28, the heap): a decoded vertex layout and the names its elements point at, one per distinct layout,
-// shared by the jobs that have it (JobLayoutFor).
-struct JobLayout {
-  HostVertexLayout layout;
-  std::deque<std::string> names;  // the elements' semantic names point here
-};
 struct Job {
   PipelineKey key{};
   uint64_t hash = 0;
-  std::shared_ptr<const JobLayout> layout;
+  HostVertexLayout layout;
+  std::deque<std::string> names;  // the elements' semantic names point here
   enum class Stage { Pending, Building, Done } stage = Stage::Pending;
   std::unique_ptr<plume::RenderPipeline> pipeline;  // Done: nullptr if taken or failed
-  // banjo-nx (2026-10-28, the heap): when its build was done (steady clock, ms), and whether its pipeline was given back
-  // unused (Pending again, in no queue: TakePrebuilt claims it, SpecialisedPipeline queues it again).
-  int64_t done_ms = 0;
-  bool released = false;
   // Its shaders the game has not made yet (PipelineShaderLoaded); queued at 0.
   u32 shaders_missing = 0;
 };
-
-// banjo-nx (2026-10-28, the heap): the shared block for a layout, by its fields as the record has them.
-std::shared_ptr<const JobLayout> JobLayoutFor(const std::string &bytes, std::unique_ptr<JobLayout> fresh) {
-  static std::mutex mutex;
-  static std::unordered_map<std::string, std::shared_ptr<const JobLayout>> layouts;
-  std::lock_guard lock(mutex);
-  auto [it, made] = layouts.try_emplace(bytes);
-  if (made)
-    it->second = std::move(fresh);
-  return it->second;
-}
 
 bool DecodeRecord(const char *data, size_t size, Job &job) {
   ByteReader r(data, size);
@@ -647,24 +590,17 @@ bool DecodeRecord(const char *data, size_t size, Job &job) {
   }
   job.key.reserved = 0;
   job.hash = HashKey(job.key);
-  // banjo-nx (2026-10-28, the heap): decoded into a fresh block, then the shared one for the same fields (JobLayoutFor).
-  auto fresh = std::make_unique<JobLayout>();
-  std::string bytes;
-  const auto put = [&bytes](const void *p, size_t n) { bytes.append(static_cast<const char *>(p), n); };
   for (u32 s = 0; s < kMaxVertexStreams; ++s) {
     u8 used;
     u32 stride;
     if (!r.Get(used) || !r.Get(stride))
       return false;
-    fresh->layout.streams[s].used = used != 0;
-    fresh->layout.streams[s].host_stride = stride;
-    put(&used, sizeof(used));
-    put(&stride, sizeof(stride));
+    job.layout.streams[s].used = used != 0;
+    job.layout.streams[s].host_stride = stride;
   }
   u32 count;
   if (!r.Get(count) || count > 64)
     return false;
-  put(&count, sizeof(count));
   for (u32 i = 0; i < count; ++i) {
     u8 length;
     std::string name;
@@ -676,15 +612,10 @@ bool DecodeRecord(const char *data, size_t size, Job &job) {
         !r.Get(slot) || !r.Get(offset)) {
       return false;
     }
-    put(&length, sizeof(length));
-    put(name.data(), length);
-    for (const u32 v : {index, location, format, slot, offset})
-      put(&v, sizeof(v));
-    fresh->names.push_back(std::move(name));
-    fresh->layout.input_elements.emplace_back(fresh->names.back().c_str(), index, location,
-                                              plume::RenderFormat(format), slot, offset);
+    job.names.push_back(std::move(name));
+    job.layout.input_elements.emplace_back(job.names.back().c_str(), index, location,
+                                           plume::RenderFormat(format), slot, offset);
   }
-  job.layout = JobLayoutFor(bytes, std::move(fresh));
   return true;
 }
 
@@ -695,88 +626,70 @@ bool DecodeRecord(const char *data, size_t size, Job &job) {
 // same pipelines (and their shader variants) were built again at every start. The file is synced to the card at most
 // once a second (kListSyncNs: the records of the last second may still be lost), not per record (a new area appends
 // hundreds).
-// banjo-nx (2026-10-28, per-draw night): written by a thread of its own (WriterLoop); the render thread only appends
-// the encoded records to 'pending'. Before, the render thread wrote and flushed each record (a call into the file
-// system service a pipeline) and synced the card (milliseconds) at most once a second while records came.
-void PipelineListWriterMain();
 struct PipelineList {
-  std::FILE *out = nullptr;  // the writer's
-  std::atomic<bool> failed{false};
-  std::unordered_set<uint64_t> listed;  // key hashes in the file (render thread; the load at the start)
+  std::FILE *out = nullptr;
+  bool failed = false;
+  std::unordered_set<uint64_t> listed;  // key hashes in the file
+  std::chrono::steady_clock::time_point last_sync{};
+  bool unsynced = false;
   static constexpr auto kListSync = std::chrono::seconds(1);
-  std::mutex pending_mutex;
-  std::vector<char> pending;  // records (size word, then the record) not yet written, in order
-  bool writer_started = false;  // render thread
 
-  void Append(const PipelineKey &key, uint64_t hash, const HostVertexLayout &layout) {
-    if (failed.load(std::memory_order_relaxed) || !listed.insert(hash).second)
+  void Sync() {
+    if (!out || !unsynced)
       return;
-    const std::vector<char> record = EncodeRecord(key, layout);
-    const u32 size = u32(record.size());
-    {
-      std::lock_guard lock(pending_mutex);
-      const size_t at = pending.size();
-      pending.resize(at + sizeof(size) + record.size());
-      std::memcpy(pending.data() + at, &size, sizeof(size));
-      std::memcpy(pending.data() + at + sizeof(size), record.data(), record.size());
-    }
-    if (!writer_started) {
-      writer_started = true;
-      banjo::renut_gpu::StartLongLivedThread(PipelineListWriterMain, 128 * 1024);
-    }
+    std::fflush(out);
+#if defined(_WIN32)
+    _commit(_fileno(out));
+#else
+    fsync(fileno(out));
+#endif
+    unsynced = false;
+    last_sync = std::chrono::steady_clock::now();
   }
 
-  // Every kListSync, what came since: written, flushed and synced (the file opened, with its header if new, first).
-  void WriterLoop() {
-    banjo::renut_gpu::OnBackgroundThreadStart("pipeline list writer");
-    std::vector<char> batch;
-    for (;;) {
-      std::this_thread::sleep_for(kListSync);
-      {
-        std::lock_guard lock(pending_mutex);
-        batch.swap(pending);
-      }
-      if (batch.empty())
-        continue;
+  void Append(const PipelineKey &key, uint64_t hash, const HostVertexLayout &layout) {
+    if (failed || !listed.insert(hash).second)
+      return;
+    if (!out) {
+      const std::filesystem::path path = banjo::renut_gpu::NextToExecutable(REXCVAR_GET(renut_pipeline_list));
+      std::error_code ec;
+      const bool fresh = !std::filesystem::exists(path, ec) || std::filesystem::file_size(path, ec) == 0;
+      out = std::fopen(path.string().c_str(), "ab");
       if (!out) {
-        const std::filesystem::path path = banjo::renut_gpu::NextToExecutable(REXCVAR_GET(renut_pipeline_list));
-        std::error_code ec;
-        const bool fresh = !std::filesystem::exists(path, ec) || std::filesystem::file_size(path, ec) == 0;
-        out = std::fopen(path.string().c_str(), "ab");
-        if (!out) {
-          failed.store(true, std::memory_order_relaxed);
-          RGPU_WARN("Pipeline list {} cannot be written; pipelines are not built ahead next time",
-                    path.string());
-          return;
-        }
-        if (fresh) {
-          ListHeader header{};
-          std::memcpy(header.magic, kListMagic, 4);
-          header.version = kListVersion;
-          header.key_size = sizeof(PipelineKey);
-          header.streams = kMaxVertexStreams;
-          std::fwrite(&header, sizeof(header), 1, out);
-        }
+        failed = true;
+        RGPU_WARN("Pipeline list {} cannot be written; pipelines are not built ahead next time",
+                  path.string());
+        return;
       }
-      std::fwrite(batch.data(), 1, batch.size(), out);
-      std::fflush(out);
-#if defined(_WIN32)
-      _commit(_fileno(out));
-#else
-      fsync(fileno(out));
-#endif
-      batch.clear();
+      if (fresh) {
+        ListHeader header{};
+        std::memcpy(header.magic, kListMagic, 4);
+        header.version = kListVersion;
+        header.key_size = sizeof(PipelineKey);
+        header.streams = kMaxVertexStreams;
+        std::fwrite(&header, sizeof(header), 1, out);
+      }
     }
+    const std::vector<char> record = EncodeRecord(key, layout);
+    const u32 size = u32(record.size());
+    std::fwrite(&size, sizeof(size), 1, out);
+    std::fwrite(record.data(), 1, record.size(), out);
+    std::fflush(out);
+    unsynced = true;
+    if (std::chrono::steady_clock::now() - last_sync >= kListSync)
+      Sync();
   }
 };
 PipelineList g_list;
-void PipelineListWriterMain() { g_list.WriterLoop(); }
 
 }  // namespace
 
 // banjo-nx (2026-10-20): the list's last records synced to the card a second after they were written, if no record
-// came after them (the render thread, once a frame). banjo-nx (2026-10-28, per-draw night): the writer thread's now.
-void SyncPipelineListLocked() {}
+// came after them (the render thread, once a frame).
+void SyncPipelineListLocked() {
+  if (g_list.unsynced && std::chrono::steady_clock::now() - g_list.last_sync >= PipelineList::kListSync)
+    g_list.Sync();
+}
 
 namespace {
 
@@ -899,11 +812,6 @@ void PrebuildWorker() {
   SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
 #endif
   banjo::renut_gpu::OnPrebuildWorkerStart();  // banjo-nx: its core and priority on the Switch
-#if defined(PLUME_DEKO3D)
-  // banjo-nx (2026-10-21, banjo_deko3d_async_variants): its pipelines' missing variants are compiled after the draws'
-  // ones, a few at a time (the rest when a draw needs them).
-  plume::Deko3DSetBackgroundThread(true);
-#endif
   std::unique_lock lock(g_prebuild.mutex);
   for (;;) {
     g_prebuild.work.wait(lock, [] { return g_prebuild.stop || !g_prebuild.queue.empty(); });
@@ -918,16 +826,13 @@ void PrebuildWorker() {
     PipelineInputs inputs;
     inputs.vertex_shader = PrebuildShader(static_cast<const ShaderCacheEntry *>(job.key.vertex_shader));
     inputs.pixel_shader = PrebuildShader(static_cast<const ShaderCacheEntry *>(job.key.pixel_shader));
-    inputs.layout = &job.layout->layout;
+    inputs.layout = &job.layout;
     const bool shaders = inputs.vertex_shader && (!job.key.pixel_shader || inputs.pixel_shader);
     lock.unlock();
     std::unique_ptr<plume::RenderPipeline> pipeline = shaders ? Build(job.key, inputs) : nullptr;
     lock.lock();
     job.pipeline = std::move(pipeline);
     job.stage = Job::Stage::Done;
-    job.done_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                      std::chrono::steady_clock::now().time_since_epoch())
-                      .count();  // banjo-nx (2026-10-28)
     g_prebuild_epoch.fetch_add(1, std::memory_order_release);  // banjo-nx: g_spec_pending asks again
     if (--g_prebuild.building == 0 && g_prebuild.queue.empty())
       g_prebuild.shaders.clear();
@@ -980,15 +885,8 @@ SpecState SpecialisedPipeline(const PipelineKey &key, uint64_t hash, const HostV
   for (Job *j : jobs) {
     if (std::memcmp(&j->key, &key, sizeof(key)) != 0)
       continue;
-    if (j->stage != Job::Stage::Done) {
-      if (j->released) {  // banjo-nx (2026-10-28): given back unused before; built again (generic meanwhile)
-        j->released = false;
-        g_prebuild.queue.push_back(j);
-        StartWorkersLocked();
-        g_prebuild.work.notify_one();
-      }
+    if (j->stage != Job::Stage::Done)
       return SpecState::Pending;
-    }
     if (!j->pipeline)
       return SpecState::Failed;
     out = std::move(j->pipeline);
@@ -1040,7 +938,6 @@ plume::RenderPipeline *TakePrebuilt(const PipelineKey &key, uint64_t hash,
     return nullptr;
   if (job->stage == Job::Stage::Pending) {
     job->stage = Job::Stage::Done;  // the render thread's now
-    job->released = false;          // banjo-nx (2026-10-28): (a given-back one is built here too)
     claimed = true;
     return nullptr;
   }
@@ -1101,73 +998,31 @@ bool BuildDrawLayout(VideoState &s) {
 static plume::RenderPipeline *GetPipelineSlow(const PipelineKey &key, const PipelineInputs &inputs, uint8_t &kind,
                                               uint64_t &memo_epoch);
 
-// banjo-nx (2026-10-23, batch 5): two keys' bytes equal, inline (16 bytes at a time, one OR tree, one test), instead
-// of a C library memcmp call at every draw's lookup (the last key, the memo's ways). The same answer as memcmp == 0.
-static_assert(sizeof(PipelineKey) % 8 == 0, "PipelineKey compared in words");
-inline bool KeyEqual(const PipelineKey &a, const PipelineKey &b) {
-  const auto *x = reinterpret_cast<const uint8_t *>(&a);
-  const auto *y = reinterpret_cast<const uint8_t *>(&b);
-  constexpr size_t kSize = sizeof(PipelineKey);
-#if defined(__aarch64__)
-  uint8x16_t acc = vdupq_n_u8(0);
-  size_t i = 0;
-  for (; i + 16 <= kSize; i += 16)
-    acc = vorrq_u8(acc, veorq_u8(vld1q_u8(x + i), vld1q_u8(y + i)));
-  uint64_t rest = 0;
-  for (; i < kSize; i += 8) {
-    uint64_t u, v;
-    std::memcpy(&u, x + i, 8);
-    std::memcpy(&v, y + i, 8);
-    rest |= u ^ v;
-  }
-  const uint64x2_t o = vreinterpretq_u64_u8(acc);
-  return (vgetq_lane_u64(o, 0) | vgetq_lane_u64(o, 1) | rest) == 0;
-#else
-  return std::memcmp(x, y, kSize) == 0;
-#endif
-}
-
-
-// banjo-nx (2026-10-20, from sa2-nx, banjo_renut_chain_reuse): GetPipelineLocked's calls counted, and the prebuild epoch: a draw whose key
+// sa2-nx (2026-10-20, sa2_renut_chain_reuse): GetPipelineLocked's calls counted, and the prebuild epoch: a draw whose key
 // is the previous draw's takes that draw's answer when no lookup was made since and no prebuilt pipeline came in
 // (DrawStateLocked). The answer depends on nothing else: the last key and the memo change only in the lookups, and a
 // memo entry of a generic pipeline is held only for its prebuild epoch.
 uint64_t g_pipeline_lookups = 0;
 uint64_t PipelineLookupsLocked() { return g_pipeline_lookups; }
-// banjo-nx (2026-10-27, render thread night): relaxed, not acquire: read at every fast draw (an LDAR each), and a late
-// view of a new epoch only keeps a draw on the pipeline it had (the generic one) a little longer; GetPipelineLocked's own
-// lock orders the cache it reads once the epoch is seen.
-uint64_t PrebuildEpochLocked() { return g_prebuild_epoch.load(std::memory_order_relaxed); }
-
-// banjo-nx (2026-10-28, per-draw night): see render/pipeline.h.
-bool g_last_lookup_provisional = false;
-bool LastPipelineProvisionalLocked() { return g_last_lookup_provisional; }
+uint64_t PrebuildEpochLocked() { return g_prebuild_epoch.load(std::memory_order_acquire); }
 
 plume::RenderPipeline *GetPipelineLocked(const PipelineKey &key, const PipelineInputs &inputs) {
-  ++g_pipeline_lookups;  // banjo-nx (from sa2-nx, banjo_renut_chain_reuse)
-  g_last_lookup_provisional = false;
-  if (g_last_pipeline && KeyEqual(g_last_key, key))
-    return g_last_pipeline;  // (a built one: g_last_* name built pipelines only)
+  ++g_pipeline_lookups;  // sa2-nx
+  if (g_last_pipeline && std::memcmp(&g_last_key, &key, sizeof(key)) == 0)
+    return g_last_pipeline;
   const bool memo_on = banjo::renut_gpu::PipelineMemoOn();
-  const uint64_t key_hash = PipelineMemoHash(key);
-  const uint32_t set = PipelineMemoSet(key_hash);
+  const uint32_t set = PipelineMemoIndex(key);
   PipelineMemo *ways = g_pipeline_memo[set];
-  uint64_t *tags = g_pipeline_memo_tags[set];
   if (memo_on) {
     for (uint32_t w = 0; w < 2; ++w) {
-      if (tags[w] != key_hash)
-        continue;
       PipelineMemo &m = ways[w];
-      if (m.pipeline && KeyEqual(m.key, key) &&
+      if (m.pipeline && std::memcmp(&m.key, &key, sizeof(key)) == 0 &&
           (m.kind != 1 || m.epoch == g_prebuild_epoch.load(std::memory_order_acquire))) {
         if (m.kind)
           banjo::renut_gpu::CountBoolSpec(banjo::renut_gpu::BoolSpecEvent::kGeneric);
-        g_last_lookup_provisional = m.kind == 1;  // banjo-nx (2026-10-28)
         plume::RenderPipeline *hit = m.pipeline;
-        if (w) {
+        if (w)
           std::swap(ways[0], ways[1]);  // the most recent in way 0
-          std::swap(tags[0], tags[1]);
-        }
         return hit;
       }
     }
@@ -1175,14 +1030,11 @@ plume::RenderPipeline *GetPipelineLocked(const PipelineKey &key, const PipelineI
   uint8_t kind = 0;
   uint64_t memo_epoch = 0;
   plume::RenderPipeline *result = GetPipelineSlow(key, inputs, kind, memo_epoch);
-  g_last_lookup_provisional = kind == 1;  // banjo-nx (2026-10-28)
   if (memo_on && result) {
     // The least recent (way 1) goes; the new one takes way 0. (GetPipelineSlow may have filled this set for a generic
     // key: both are kept.)
     ways = g_pipeline_memo[set];
     ways[1] = ways[0];
-    tags[1] = tags[0];
-    tags[0] = key_hash;
     ways[0].key = key;
     ways[0].pipeline = result;
     ways[0].kind = kind;
@@ -1196,7 +1048,7 @@ static plume::RenderPipeline *GetPipelineSlow(const PipelineKey &key, const Pipe
   const uint64_t hash = HashKey(key);
   auto &bucket = g_pipelines[hash];
   for (auto &cached : bucket) {
-    if (KeyEqual(cached.key, key)) {
+    if (std::memcmp(&cached.key, &key, sizeof(key)) == 0) {
       if (cached.pipeline) {
         g_last_key = key;
         g_last_pipeline = cached.pipeline.get();
@@ -1323,50 +1175,8 @@ void PipelineShaderLoaded(const ShaderCacheEntry *entry) {
     g_prebuild.work.notify_all();
 }
 
-// banjo-nx (2026-10-28, the heap): see render/pipeline.h.
-std::atomic<uint64_t> g_prebuilt_released{0};
-void ReleaseIdlePrebuiltPipelines() {
-  static int64_t next_ms = 0;
-  const uint32_t limit_s = banjo::renut_gpu::PrebuildReleaseSeconds();
-  if (!limit_s)
-    return;
-  const int64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(
-                          std::chrono::steady_clock::now().time_since_epoch())
-                          .count();
-  if (now < next_ms)
-    return;
-  next_ms = now + 20000;
-  // banjo-nx (2026-10-28, f7b): only when the heap is short: its room (what sbrk has not handed out yet, as
-  // QueryGpuMemory's budget) below 256 MB. Given back with room to spare, a scene visited again rebuilt hundreds of them
-  // at once. Off the Switch: never (no fixed heap).
-#if defined(__SWITCH__)
-  {
-    const char *top = static_cast<const char *>(sbrk(0));
-    const uint64_t room = (top && fake_heap_end > top) ? uint64_t(fake_heap_end - top) : 0;
-    if (room >= (uint64_t(256) << 20))
-      return;
-  }
-#else
-  return;
-#endif
-  std::vector<std::unique_ptr<plume::RenderPipeline>> gone;
-  {
-    std::lock_guard lock(g_prebuild.mutex);
-    for (const auto &job : g_prebuild.jobs) {
-      if (job->stage != Job::Stage::Done || !job->pipeline || now - job->done_ms < int64_t(limit_s) * 1000)
-        continue;
-      gone.push_back(std::move(job->pipeline));
-      job->stage = Job::Stage::Pending;
-      job->released = true;
-    }
-  }
-  g_prebuilt_released.fetch_add(gone.size(), std::memory_order_relaxed);
-  // (destroyed here, outside the prebuild lock: no draw ever bound them)
-}
-
 PipelineCounts PipelineCountsLocked() {
   PipelineCounts counts;
-  counts.released = size_t(g_prebuilt_released.load(std::memory_order_relaxed));  // banjo-nx (2026-10-28)
   for (const auto &[hash, bucket] : g_pipelines) {
     for (const CachedPipeline &cached : bucket)
       counts.built += cached.pipeline ? 1 : 0;

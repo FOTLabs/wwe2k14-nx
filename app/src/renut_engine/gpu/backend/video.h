@@ -273,10 +273,6 @@ public:
   // Guest D3DDevice_Swap: scan out 'image' (nullptr = no guest image this
   // frame) plus the overlay, submit and present.
   static void Present(const PresentImage *image);
-  // banjo-nx (2026-10-20, banjo_renut_game_gamma): the device's corrected gamma ramp at a Swap (768 big-endian words,
-  // red, green, blue: the 10-bit entry << 6, d3d/hooks/device.cpp StoreGamma); the present applies it when the key is
-  // on. Any thread.
-  static void NoteGameGamma(const uint8_t *ramp);
   // banjo-nx (2026-10-20, input latency): the guest Swap the next present ends (the render thread, right before it),
   // and banjo_deko3d_latency_trim's 10 s report line (empty when off).
   static void NotePresentingSwap(uint64_t swap);
@@ -292,6 +288,11 @@ public:
   // overlay stays usable. Skips the tick instead of waiting when the renderer
   // is busy.
   static void PresentOverlayOnly();
+
+  // sa2-nx (2026-10-20, sa2_renut_gamma_ramp): the game's display gamma ramp, as its Direct3D keeps it in the device
+  // (768 big-endian words: red, green, blue, 256 each, the 10-bit value << 6), for the scan-out to apply as the Xbox
+  // 360's display controller does. Any thread; a copy that has not changed costs a compare.
+  static void SetGammaRamp(const uint8_t *big_endian_words);
 
   // The guest D3DDevice (guest VA) created by the Direct3D_CreateDevice hook.
   static void SetGuestDevice(uint32_t device_va);

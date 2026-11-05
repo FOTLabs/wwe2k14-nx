@@ -18,7 +18,7 @@ namespace rex::kernel::crt {
 // Standard memory operations
 // ---------------------------------------------------------------------------
 
-// banjo-nx (2026-10-19): every write of guest memory here marks its store cards (rex/system/xmemory.h), as the guest
+// sa2-nx (2026-10-20, from banjo-nx): every write of guest memory here marks its store cards (rex/system/xmemory.h), as the guest
 // routines' stores would have.
 using rex::memory::MarkStoreCardsHost;
 

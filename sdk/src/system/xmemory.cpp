@@ -158,17 +158,7 @@ bool UnwatchHotReadPage(uint64_t host_address) {
 }  // namespace
 #endif
 
-u8* g_store_cards = nullptr;  // banjo-nx (2026-10-19): the store cards (xmemory.h)
-
-#if !REX_PLATFORM_SWITCH
-namespace {
-std::atomic<uint64_t> g_host_card_bytes[3];
-}
-void NoteHostStoreCards(u32 guest_address, u32 length) noexcept {
-  g_host_card_bytes[guest_address >= 0x7F000000u ? 0 : 1].fetch_add(length, std::memory_order_relaxed);
-  g_host_card_bytes[2].fetch_add(1, std::memory_order_relaxed);
-}
-#endif
+u8* g_store_cards = nullptr;  // sa2-nx (2026-10-20, banjo-nx): the store cards (xmemory.h)
 
 bool Memory::Initialize() {
   file_name_ = fmt::format("xenia_memory_{}", chrono::Clock::QueryHostTickCount());
@@ -254,9 +244,9 @@ bool Memory::Initialize() {
                               0x1FD00000, 4096, &heaps_.physical);
 
   // Protect the first and last 64kb of memory.
-  // banjo-nx (2026-10-19): the first MB holds the store cards (xmemory.h: g_store_cards), which every guest store
-  // outside the stack writes: readable and writable whatever protect_zero says (a guest access there would have faulted
-  // before, so the game makes none).
+  // sa2-nx (2026-10-20, banjo-nx): the first MB holds the store cards (xmemory.h: g_store_cards), which every guest
+  // store outside the stack writes: readable and writable whatever protect_zero says (a guest access there would have
+  // faulted before, so the game makes none).
   heaps_.v00000000.AllocFixed(0x00000000, 0x100000, 0x10000,
                               memory::kMemoryAllocationReserve | memory::kMemoryAllocationCommit,
                               memory::kMemoryProtectRead | memory::kMemoryProtectWrite);
@@ -1028,33 +1018,6 @@ bool Memory::SetFunction(uint32_t guest_address, PPCFunc* host_function) {
 bool Memory::HasAnyFunctionTable() const {
   std::lock_guard lock(function_tables_mutex_);
   return !function_tables_.empty();
-}
-
-uint32_t Memory::FunctionTableBaseIn(uint32_t address, uint32_t size) const {
-  std::lock_guard lock(function_tables_mutex_);
-  uint32_t lowest = 0;
-  for (const auto& entry : function_tables_) {
-    if (entry.table_base >= address && uint64_t(entry.table_base) < uint64_t(address) + size &&
-        (!lowest || entry.table_base < lowest)) {
-      lowest = entry.table_base;
-    }
-  }
-  return lowest;
-}
-
-PPCFunc* Memory::TableFunction(uint32_t guest_address) const {
-  uint32_t table_address = 0;
-  {
-    std::lock_guard lock(function_tables_mutex_);
-    for (const auto& entry : function_tables_) {
-      uint32_t range_end = entry.code_base + entry.code_size + entry.thunk_reserve;
-      if (guest_address >= entry.code_base && guest_address < range_end) {
-        table_address = entry.table_base + uint32_t((uint64_t(guest_address) - entry.code_base) * 2);
-        break;
-      }
-    }
-  }
-  return table_address ? *TranslateVirtual<PPCFunc**>(table_address) : nullptr;
 }
 
 rex::memory::PageAccess ToPageAccess(uint32_t protect) {
@@ -2419,8 +2382,8 @@ bool PhysicalHeap::TriggerCallbacks(std::unique_lock<std::recursive_mutex> globa
     return false;
   }
   length = std::min(length, heap_size_ - heap_relative_address);
-  // banjo-nx (2026-10-19): a host write of physical memory (a file read into it, a decommit or release) marks its
-  // store cards as a guest store would.
+  // sa2-nx (2026-10-20, banjo-nx): a host write of physical memory (a file read into it, a decommit or release) marks
+  // its store cards as a guest store would.
   MarkStoreCards(virtual_address, length);
   if (length == 0) {
     return false;
@@ -2587,11 +2550,3 @@ uint32_t PhysicalHeap::GetPhysicalAddress(uint32_t address) const {
 }
 
 }  // namespace rex::memory
-
-#if !REX_PLATFORM_SWITCH
-// banjo-nx (2026-10-19): the PC diagnostics of the store cards, read and reset (which: 0 physical bytes, 1 other
-// bytes, 2 calls).
-extern "C" uint64_t RexStoreCardsHostBytes(int which) {
-  return rex::memory::g_host_card_bytes[which].exchange(0, std::memory_order_relaxed);
-}
-#endif

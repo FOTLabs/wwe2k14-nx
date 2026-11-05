@@ -48,6 +48,9 @@ struct DepthImage {
   plume::RenderFormat format = plume::RenderFormat::UNKNOWN;
   plume::RenderSampleCounts samples = plume::RenderSampleCount::COUNT_1;
   u32 format_word = 0;
+  // sa2-nx (2026-10-28, sa2_renut_colour_handover): a colour target's image the same way (render/draw.cpp, "Colour
+  // hand-over"), shared by every destination that took it at one clear; the destinations whose content it is now.
+  uint32_t current_holders = 0;
 };
 
 struct HostSurface {
@@ -86,16 +89,15 @@ struct HostSurface {
   // only when nothing has. A stencil nothing writes is undefined either way (a depth resolve's words read it as is).
   std::vector<DepthImage::View> handover_views;
   uint32_t handed = 0;
-  bool stencil_used = false;
-  // banjo-nx (2026-10-28, banjo_renut_clear_repeat; from sa2-nx's sa2_renut_clear_repeat, credit sa2-nx; render/draw.cpp
-  // ClearTargets): the last whole clear's values and the image (generation) and writes it left; a whole clear of the same
-  // values while these still hold writes nothing new.
+  // sa2-nx (2026-10-28, sa2_renut_clear_repeat; render/draw.cpp ClearTargets): the last whole clear's values and the
+  // image (generation) and writes it left; a whole clear of the same values while these still hold writes nothing new.
   bool clear_known = false;
   uint64_t clear_generation = 0, clear_writes = 0;
   float clear_color[4] = {};
   bool clear_depth_known = false, clear_stencil_known = false;
   float clear_depth = 0.0f;
   uint32_t clear_stencil = 0;
+  bool stencil_used = false;
 
   // gpu_profile labels of draws with it as the first target: color only,
   // color with depth, depth only. Made on first use.
@@ -113,45 +115,14 @@ struct HostSurface {
 // and resolve destinations of another scale are rebuilt on their next use.
 RenderScale ResolutionScale();
 void LatchResolutionScaleLocked();
-// banjo-nx (2026-10-28, GPU block, banjo_renut_dynamic_height_handheld): a frame's GPU time (render thread), which
-// decides the handheld height the next LatchResolutionScaleLocked takes.
-void NoteGpuFrameForDynamicResolution(double gpu_ms);
-
-// banjo-nx (2026-10-21, internal resolution, the user's request: banjo_renut_render_height_handheld / _docked): on
-// deko3d the 3D image is drawn at the internal resolution (ResolutionScale: 648p handheld, 900p docked with the tomls'
-// keys) and the HUD at the display's (UiScale: 720p, 1080p docked with banjo_renut_display_height_docked). Right after
-// the frame's final composite (and SMAA) render/ui_scale.cpp scales the composite's target into its UI target
-// (UiSurfaceLocked) and redirects the rest of the frame there: from then until the Swap, every lookup of the
-// composite's target (any surface over its EDRAM view) answers the UI target, so the HUD's draws, clears and the resolve
-// to the front buffer use it. Frames without that composite for a while (menus, loading screens) are drawn at the
-// display's resolution whole (ResolutionScale = UiScale).
-RenderScale UiScale();
-// The composite's target at the display's resolution: made (or made again) for 'scene', colour only, same format and
-// samples, not among the targets of the EDRAM views (it is no view's); nullptr when it cannot be made.
-HostSurface *UiSurfaceLocked(HostSurface *scene);
-// From now to the Swap, lookups of the target UiSurfaceLocked was last given answer its UI target.
-void RedirectToUiSurfaceLocked();
-// The same for the depth target bound with the composite's: a draw after the composite that tests depth (the menus' 3D
-// icons on their item bars) gets a depth target at the display's resolution, filled from the scene's
-// (render/ui_scale.cpp, UiDepthAfterCompositeLocked) the first time in the frame.
-HostSurface *UiDepthSurfaceLocked(HostSurface *scene_depth);
-void RedirectDepthToUiLocked();
-bool UiRedirectedLocked();
-// The frame's final composite was drawn (gameplay: the 3D image is at the internal resolution next frame).
-void NoteCompositeLocked();
-// The console's mode on the Switch (Reverse-NX obeyed); false elsewhere.
-bool ConsoleDocked();
-// banjo-nx (2026-10-21): the internal heights of handheld and docked mode as the shaders read them (SharedConstants
-// pad_1352[1], v[84].w: handheld | docked << 16; render_scale.h codes 4 and 6).
-uint32_t InternalHeightsWord();
 
 // The host target for the D3DSurface at 'surface_va', created or rebuilt as
 // needed. nullptr for 0 or when the target cannot be created.
 HostSurface *GetHostSurfaceLocked(u32 surface_va);
-// banjo-nx (2026-10-20, from sa2-nx, banjo_renut_chain_reuse): banjo-nx's surface epoch (bumped by every target built, retired,
+// sa2-nx (2026-10-20, sa2_renut_chain_reuse): banjo-nx's surface epoch (bumped by every target built, retired,
 // unused or rebound, the resolution scale latched and the tiling extent set).
 uint64_t SurfaceEpochLocked();
-// banjo-nx (2026-10-20, from sa2-nx): banjo-nx's framebuffer epoch (bumped when a framebuffer is retired).
+// sa2-nx (2026-10-20): banjo-nx's framebuffer epoch (bumped when a framebuffer is retired).
 uint64_t FramebufferEpochLocked();
 
 // Only if one exists already.
@@ -206,6 +177,13 @@ uint32_t DepthImageViewSlotLocked(plume::RenderTexture *texture, plume::RenderFo
                                   std::vector<DepthImage::View> &views, const plume::RenderComponentMapping &mapping);
 // render/draw.cpp: a depth target is about to go; the destinations that still hold its content get it first.
 void DepthHandOverBeforeRetireLocked(HostSurface *surface);
+// sa2-nx (2026-10-28, sa2_renut_colour_handover): the same for colour targets and their images (a colour target's
+// image of the surface's size, format and samples; retired with the framebuffers made over it).
+bool MakeColourImageLocked(const HostSurface &surface, DepthImage &image);
+void RetireColourImageLocked(DepthImage &image);
+void ColourHandOverBeforeRetireLocked(HostSurface *surface);
+// Before a colour target is bound for draws (take = false) or for a clear of its whole colour (take = true).
+void ColourHandOverBeforeBindLocked(HostSurface *surface, bool take);
 
 // Framebuffer over up to 4 color targets plus depth; cached per target set.
 plume::RenderFramebuffer *GetFramebufferLocked(HostSurface *const *colors, uint32_t color_count,

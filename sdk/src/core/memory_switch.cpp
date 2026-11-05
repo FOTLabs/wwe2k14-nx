@@ -44,10 +44,11 @@
 #include <rex/cvar.h>
 #include <rex/logging.h>
 
-// kameo-nx (2026-11-05): defined at the end of this file.
+// sa2-nx (2026-11-05, from kameo-nx): defined at the end of this file.
 bool RexWindowBlocksOn();
-// kameo-nx (2026-11-05): what ui/switch_code_blocks.cpp did, before there was a log.
+// sa2-nx (2026-11-05, from kameo-nx): what ui/switch_code_blocks.cpp did, before there was a log.
 extern "C" const char* RexCodeBlocksStatus(void);
+
 #include <rex/memory/utils.h>
 
 #include "guest_memory_switch.h"
@@ -316,13 +317,13 @@ bool UnmapFileView(FileMappingHandle handle, void* base_address, size_t length) 
 
 }  // namespace rex::memory
 
-// kameo-nx (2026-11-05): at the end of the file, so that the other functions keep their PGO profile.
+// sa2-nx (2026-11-05, from kameo-nx): at the end of the file, so that the other functions keep their PGO profile.
 REXCVAR_DEFINE_BOOL(banjo_window_blocks, true, "Banjo/Switch",
                     "The guest window on a 2 MB boundary, so that the kernel can use 2 MB blocks for the game's memory. "
-                    "false: anywhere, on 4 KB pages, as in version 1.0.0");
+                    "false: anywhere, on 4 KB pages, as up to version 1.0.5");
 REXCVAR_DEFINE_BOOL(banjo_code_blocks, true, "Banjo/Switch",
                     "The NRO's code and read-only data on 2 MB blocks (ui/switch_code_blocks.cpp, which reads this key "
-                    "from kameo.toml itself, because it runs before the cvars). false: on 4 KB pages, as in version 1.0.0");
+                    "from sa2.toml itself, because it runs before the cvars). false: on 4 KB pages, as up to version 1.0.5");
 
 bool RexWindowBlocksOn() { return REXCVAR_GET(banjo_window_blocks); }
 

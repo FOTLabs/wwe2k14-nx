@@ -31,7 +31,6 @@ struct HostSurface;
 
 struct HostTexture {
   u32 guest_va = 0;
-  u32 base_page = 0;  // banjo-nx (2026-10-27): its fetch constant's base page as made (BumpTextureBindings)
   u32 desc[6] = {};  // the header fetch constant bits that define the data
 
   TextureDimension dimension = TextureDimension::Tex2D;
@@ -51,11 +50,6 @@ struct HostTexture {
   // downsamples to quarter size and below) average what the guest texels
   // cover, as one guest bilinear tap does. Sampled up to LOD log2(scale).
   uint32_t extra_levels = 0;
-  // banjo-nx (2026-10-28, banjo_renut_lazy_resolve_mips; from sa2-nx's sa2_renut_lazy_resolve_mips): the region of the
-  // host levels still to be made from level 0. The resolves since they were last made widen it; the first read of the
-  // levels (a bind) or other write of level 0 (an upload, a words copy) makes them (FlushResolveMipsLocked).
-  bool mips_pending = false;
-  plume::RenderRect mips_rect;
   // Level 0 without the fetch swizzle, which the levels are made from.
   std::unique_ptr<plume::RenderTextureView> level0_view;
   uint32_t level0_slot = UINT32_MAX;
@@ -154,8 +148,27 @@ struct HostTexture {
   uint64_t handed_writes = 0;
   std::shared_ptr<DepthImage> held;
   bool held_current = false;
-  // kameo-nx (2026-11-03, banjo_deko3d_color_handover): the resolve left in that image is a colour resolve.
-  bool handed_color = false;
+  // sa2-nx (2026-10-28, sa2_renut_lazy_resolve_mips; render/draw.cpp FlushResolveMipsLocked): the region of the host
+  // levels (extra_levels) still to be made from level 0: the resolves since they were last made leave it, the first
+  // read of the levels (a bind) or other write of level 0 (an upload, a words copy) makes it.
+  bool mips_pending = false;
+  plume::RenderRect mips_rect;
+  // sa2-nx (2026-10-28, sa2_renut_direct_resolve_mips; textures.cpp UpdateResolveMipsLocked): the host levels drawn in
+  // place on deko3d: per level k >= 1 a view of it as a target and the framebuffer over that, and per level k >= 1
+  // that a deeper one is made from, a view to sample it (made on first use; [k - 1]).
+  std::vector<std::unique_ptr<plume::RenderTextureView>> level_target_views;
+  std::vector<std::unique_ptr<plume::RenderFramebuffer>> level_framebuffers;
+  std::vector<std::unique_ptr<plume::RenderTextureView>> level_sample_views;
+  std::vector<uint32_t> level_sample_slots;
+  // sa2-nx (2026-10-28, sa2_renut_colour_handover; render/draw.cpp, "Colour hand-over"): a colour resolve
+  // destination whose content is the image of the target it was resolved from (colour_from, with that target's
+  // generation and writes then), or colour_held (that image, taken at the target's next whole clear and shared with
+  // every destination that took it there; colour_current). colour_held stays as an image to swap in at a later take.
+  HostSurface *colour_from = nullptr;
+  uint64_t colour_generation = 0;
+  uint64_t colour_writes = 0;
+  std::shared_ptr<DepthImage> colour_held;
+  bool colour_current = false;
 };
 
 struct TextureBinding {
@@ -211,48 +224,10 @@ struct BindEffects {
   // banjo-nx (2026-10-19, render-thread proposal 3): the bind went through a depth resolve's words (a view of them, or
   // a copy; EnsureDepthWordsLocked), which every depth resolve can change: such a memo entry also holds g_depth_epoch.
   bool depth_source = false;
-  // banjo-nx (2026-10-27, render thread night): transition[0] is the fetch's own texture (TextureSlot), not a resolve's
-  // alias or depth words: the one the frame's content check is for (RefreshBindingLocked).
-  bool slot_texture = false;
 };
-// banjo-nx (2026-10-27, render thread night): BindTextureLocked's work for a binding a memo kept from an earlier frame of
-// the same texture epoch, with the same header and fetch words: its texture used this frame and, filled from guest
-// memory, the frame's content check (an upload if it changed). False for bindings it does not cover (the caller binds).
-bool RefreshBindingLocked(u32 texture_va, const TextureFetch &device_fetch, const BindEffects &fx);
-// banjo-nx (2026-10-27, render thread night, A/B 35): what g_texture_epoch counts, by the fetch's base page and by the
-// header's address (hashed into 4,096 buckets each): a texture made or retired, a resolve destination or depth words
-// entry of a page, a depth hand-over's state. A memo entry of a binding that went through no depth words and no
-// hand-over is valid while its page's and address's counts are (TextureBindingEpoch), not only while nothing changed
-// anywhere: a hand-over or a new resolve destination each frame made every binding of the next frame bind again.
-constexpr u32 kTextureEpochBuckets = 4096;
-extern uint32_t g_texture_page_epochs[kTextureEpochBuckets];
-extern uint32_t g_texture_va_epochs[kTextureEpochBuckets];
-inline u32 TextureEpochBucket(u32 key) { return (key * 0x9E3779B1u) >> 20; }
-// banjo-nx (2026-10-27, Phase A: texture objects): raised with every bucket either count raises, so an answer whose
-// epoch was checked at this generation still holds without reading the buckets (render/draw.cpp TextureObject).
-extern uint64_t g_texture_bind_gen;
-inline void BumpTexturePage(u32 page) {
-  ++g_texture_page_epochs[TextureEpochBucket(page)];
-  ++g_texture_bind_gen;
-}
-inline void BumpTextureVa(u32 va) {
-  ++g_texture_va_epochs[TextureEpochBucket(va)];
-  ++g_texture_bind_gen;
-}
-inline void BumpTextureBindings(const HostTexture &t) {
-  BumpTexturePage(t.base_page);
-  BumpTextureVa(t.guest_va);
-}
-inline uint64_t TextureBindingEpoch(u32 page, u32 va) {
-  return uint64_t(g_texture_page_epochs[TextureEpochBucket(page)]) << 32 | g_texture_va_epochs[TextureEpochBucket(va)];
-}
 // Bumped by everything BindTextureLocked reads besides its arguments and the guest header: a texture created, retired
 // or uploaded, a resolve destination set (every resolve), depth words copied or a view of them made.
 extern uint64_t g_texture_epoch;
-// banjo-nx (2026-10-26, the record-time draw path's round 4): raised by every layout change TransitionTextureLocked,
-// TransitionSurfaceLocked and TransitionDepthImageLocked make (render/textures.cpp, render/surfaces.cpp): while it, the
-// texture frame and epochs and the surface epoch stay the same, a bound texture's or target's layout is the one it was.
-extern uint64_t g_layout_epoch;
 // banjo-nx (2026-10-19, render-thread proposal 3): bumped by every depth resolve (GetDepthResolveTextureLocked).
 // g_texture_epoch is now bumped only by what changes a binding: a texture made or retired, a view or slot made, a
 // resolve destination or depth words entry that changes, depth words copied, a depth hand-over's state; no longer by
@@ -265,13 +240,21 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
 // (its own texture); and a destination that goes stops holding anything.
 uint32_t DepthHandOverSlotLocked(HostTexture &dest, const plume::RenderComponentMapping &mapping, BindEffects *fx);
 void DepthHandOverForgetLocked(HostTexture &dest);
+// sa2-nx (2026-10-28, sa2_renut_lazy_resolve_mips; render/draw.cpp): makes a resolve destination's pending host
+// levels (before a read of them or another write of its level 0; outside a draw's framebuffer).
+void FlushResolveMipsLocked(HostTexture &t);
+// sa2-nx (2026-10-28, sa2_renut_colour_handover; render/draw.cpp): before a bind samples 'dest' (its content drawn
+// into its own texture first where the image cannot be sampled for it); the slot it is then sampled through while its
+// content is a target's image ('mapping' as for DepthHandOverSlotLocked), or UINT32_MAX (its own texture); its
+// content overwritten (an upload) or the texture going.
+void ColourHandOverBeforeReadLocked(HostTexture &dest);
+uint32_t ColourHandOverSlotLocked(HostTexture &dest, const plume::RenderComponentMapping &mapping, BindEffects *fx);
+void ColourHandOverForgetLocked(HostTexture &dest);
 
 // The guest memory a texture's data spans: pages[0]/sizes[0] its base level,
 // pages[1]/sizes[1] its mip chain (a page is 4 KiB of physical memory; a zero
 // page or size is absent).
 void TextureGuestExtent(const TextureFetch &fetch, uint32_t pages[2], uint32_t sizes[2]);
-// banjo-nx (2026-10-23, render-thread round): the memo line TextureGuestExtent will read for this fetch constant.
-void PrefetchTextureGuestExtent(const TextureFetch &fetch);
 
 // Host texture for a resolve into the guest texture, created as a color
 // target in 'format' when there is none yet (or the existing one does not
@@ -296,8 +279,8 @@ void ReleaseHostTextureLocked(u32 texture_va);
 
 // The game freed the guest memory at physical address 'physical' ('size'
 // bytes): the host textures whose data was there go. N&B's level textures are
-// headers it sets up itself (XGSetTextureHeader, sub_822E8660 and the
-// streaming's sub_822DAB48) over data in its section pools; D3D never destroys
+// headers it sets up itself (XGSetTextureHeader, sub_823191B8 and the
+// streaming's sub_8230B360) over data in its section pools; D3D never destroys
 // them, and the game drops them by destroying the pool at a section change
 // (game/level_pools.cpp).
 void ReleaseHostTexturesInMemoryLocked(u32 physical, u32 size);
@@ -311,9 +294,6 @@ bool ReadOnlyLayout(plume::RenderTextureLayout layout);
 // texture in SHADER_READ and the command list's framebuffer, pipeline and
 // viewport changed.
 void UpdateResolveMipsLocked(HostTexture *texture, const plume::RenderRect &rect);
-// banjo-nx (2026-10-28, banjo_renut_lazy_resolve_mips; from sa2-nx; render/draw.cpp): makes a resolve destination's
-// pending host levels (before a read of them or another write of its level 0; outside a draw's framebuffer).
-void FlushResolveMipsLocked(HostTexture &t);
 
 // A single-level color target of a resolve destination's format and host
 // size, which a multisampled resolve into one with host levels goes through

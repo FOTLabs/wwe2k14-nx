@@ -52,12 +52,12 @@
  *
  * A monotonic clock read per call is a few nanoseconds next to a trip to the SD. It is on.
  */
-REXCVAR_DEFINE_INT32(masseffect_io_warning_ms, 8, "Filesystem",
+REXCVAR_DEFINE_INT32(sa2_io_warning_ms, 8, "Filesystem",
                      "Logs a warning for every open or read that takes more than this many ms (0 = never).");
-REXCVAR_DEFINE_INT32(masseffect_io_us_per_kb, 0, "Filesystem",
+REXCVAR_DEFINE_INT32(sa2_io_us_per_kb, 0, "Filesystem",
                      "Diagnostic (Mac): every NtReadFile sleeps this many microseconds per KiB read after the read, to "
                      "emulate the Switch SD card (~100 = 13 ms per 128 KiB); 0 = off.");
-REXCVAR_DEFINE_INT32(masseffect_io_summary_s, 15, "Filesystem",
+REXCVAR_DEFINE_INT32(sa2_io_summary_s, 15, "Filesystem",
                      "How many seconds between [io] summaries (0 = never).");
 
 namespace rex::kernel::xboxkrnl {
@@ -193,7 +193,7 @@ inline void MaxAtomic(std::atomic<uint64_t>& target, uint64_t value) {
 
 // A single thread writes the summary: whichever wins the exchange of the next deadline.
 void MaybeSummaryIo(uint64_t now_us) {
-  const int32_t period_s = REXCVAR_GET(masseffect_io_summary_s);
+  const int32_t period_s = REXCVAR_GET(sa2_io_summary_s);
   if (period_s <= 0) {
     return;
   }
@@ -306,7 +306,7 @@ void MaybeSummaryIo(uint64_t now_us) {
       evictions);
 
   /*
-   * The cache of large reads by exact range (masseffect_io_ranges_mb).
+   * The cache of large reads by exact range (sa2_io_ranges_mb).
    *
    * It is accumulated since startup, not per interval: there are few events and what matters is
    * the session total. And it is always printed, whether it is on or not and whether there was
@@ -344,7 +344,7 @@ inline void NoteOpening(uint64_t us, bool ok, const std::string_view path) {
   g_io.us_opens.fetch_add(us, std::memory_order_relaxed);
   MaxAtomic(g_io.us_opening_worst, us);
 
-  const int32_t warning_ms = REXCVAR_GET(masseffect_io_warning_ms);
+  const int32_t warning_ms = REXCVAR_GET(sa2_io_warning_ms);
   if (warning_ms > 0 && us >= static_cast<uint64_t>(warning_ms) * 1000ull &&
       g_io_warnings.fetch_add(1, std::memory_order_relaxed) < 300) {
     REXKRNL_WARN("[io] SLOW: open '{}' took {:.1f} ms ({})", path, us / 1000.0,
@@ -361,7 +361,7 @@ inline void NoteRead(uint64_t us, uint32_t bytes, const std::string_view path,
 
   const bool reread = NoteRange(path, displacement, bytes);
 
-  const int32_t warning_ms = REXCVAR_GET(masseffect_io_warning_ms);
+  const int32_t warning_ms = REXCVAR_GET(sa2_io_warning_ms);
   if (warning_ms > 0 && us >= static_cast<uint64_t>(warning_ms) * 1000ull &&
       g_io_warnings.fetch_add(1, std::memory_order_relaxed) < 300) {
     // The offset is included. Without it a sequential sweep cannot be told apart from a reread.
@@ -589,7 +589,7 @@ u32 NtReadFile_entry(u32 file_handle, u32 event_handle, mapped_void apc_routine_
       result = file->Read(buffer.guest_address(), buffer_length,
                           byte_offset_ptr ? static_cast<uint64_t>(*byte_offset_ptr) : -1,
                           &bytes_read, apc_context.guest_address());
-      if (const int32_t us_kb = REXCVAR_GET(masseffect_io_us_per_kb); us_kb > 0 && bytes_read) {
+      if (const int32_t us_kb = REXCVAR_GET(sa2_io_us_per_kb); us_kb > 0 && bytes_read) {
         std::this_thread::sleep_for(std::chrono::microseconds(uint64_t(us_kb) * bytes_read / 1024));
       }
       const uint64_t io_us_end = NowUs();
@@ -652,16 +652,6 @@ u32 NtReadFile_entry(u32 file_handle, u32 event_handle, mapped_void apc_routine_
   if (XFAILED(result) && io_status_block) {
     io_status_block->status = result;
     io_status_block->information = 0;
-  }
-
-  // Kameo sends a failed read to its bad-disc message, and nothing else reports one.
-  if (XFAILED(result)) {
-    static std::atomic<int> left{200};
-    if (left.fetch_sub(1, std::memory_order_relaxed) > 0) {
-      REXKRNL_WARN("[NtReadFile] FAILED: handle {:08X} '{}' at {} asked {} -> {:08X}",
-                   uint32_t(file_handle), file ? std::string(file->path()) : std::string("no such handle"),
-                   byte_offset, uint32_t(buffer_length), uint32_t(result));
-    }
   }
 
   if (ev && signal_event) {

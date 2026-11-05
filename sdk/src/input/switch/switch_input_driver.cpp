@@ -27,11 +27,6 @@
 
 #include <switch.h>
 
-// banjo-nx (2026-10-21, the user's request "copy SA2"): this file is sa2-nx's driver as of 2026-10-20 (credit:
-// sa2-nx): per-player button maps (input_p1_* / input_p2_*), the Xbox 360 layout by position by default, the
-// handheld and players No1-No4 as separate controllers, single Joy-Cons held sideways and the controller applet
-// (L+R+ZR). Banjo's previous driver merged the handheld with No1 and went by letter.
-
 // Face buttons. By position (the default since 2026-10-07, the user's choice): as on the Xbox 360 pad the game was
 // made for, the bottom button (B on Switch controllers) acts as A, the right one (A) as B, the left one (Y) as X and
 // the top one (X) as Y. false = by letter (the Switch's A acts as A), as in other Switch games. It applies at once;
@@ -40,7 +35,7 @@ REXCVAR_DEFINE_BOOL(input_xbox_layout, true, "Input",
                     "Face buttons by position, as on an Xbox 360 pad (the bottom button, B, acts as A). "
                     "false = by letter: the Switch's A acts as A");
 
-// Remapping, per player: which Switch buttons press each Xbox 360 button, read at start (renut.toml sections
+// Remapping, per player: which Switch buttons press each Xbox 360 button, read at start (sa2.toml sections
 // [input_p1] and [input_p2]: a = "B, ZR" there is input_p1_a). Empty = the default (the layout above for A/B/X/Y; for
 // the rest, the button in the same place). A comma-separated list of: A B X Y L R ZL ZR PLUS MINUS LSTICK RSTICK UP
 // DOWN LEFT RIGHT SL SR, or NONE. Player 1's map also serves players 3 and 4. Single Joy-Cons held sideways name their
@@ -67,17 +62,18 @@ REX_INPUT_MAP_CVARS(p1, "Player 1");
 REX_INPUT_MAP_CVARS(p2, "Player 2");
 #undef REX_INPUT_MAP_CVARS
 
-// Single Joy-Cons (one per player, for multiplayer) are held sideways: the system is told so (it then turns the
-// stick for that grip), and the four buttons under the player's right thumb become the face buttons. SL and SR are
-// the triggers (ZL / ZR), the minus or plus button is Start, the stick is the left
-// stick. false = held upright (the system's default; no remapping).
+// Single Joy-Cons (one per player, for multiplayer) are held sideways: the system is told so (for its own menus,
+// the applets), the four buttons under the player's right thumb become the face buttons and the stick is turned for
+// the grip (input_joycon_sideways_stick). SL and SR are the triggers (ZL / ZR: the camera in Sonic Adventure 2), the
+// minus or plus button is Start, the stick is the left stick. false = held upright (the system's default; no
+// remapping).
 REXCVAR_DEFINE_BOOL(input_joycon_sideways, true, "Input",
                     "Single Joy-Cons are held sideways, one per player (face buttons, stick and SL/SR turned "
                     "accordingly)")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
-// futari-nx (2026-10-22, guwange-nx's fix): the horizontal hold type turns the buttons' meaning for the system's own
-// menus, but padGetStickPos still gives the stick as the Joy-Con is built (up = towards its L / R button). The stick
-// is turned a quarter here.
+// sa2-nx (2026-10-28, peggle2-nx 1.0.2's fix, from guwange-nx): the horizontal hold type turns the buttons' meaning
+// for the system's own menus, but padGetStickPos still gives the stick as the Joy-Con is built (up = towards its L /
+// R button): held sideways a push to the right read as up. The stick is turned a quarter here.
 REXCVAR_DEFINE_BOOL(input_joycon_sideways_stick, true, "Input",
                     "With input_joycon_sideways: a single Joy-Con's stick turned a quarter for the sideways grip (left "
                     "Joy-Con: its top points left; right Joy-Con: its top points right); false = as the Joy-Con "
@@ -88,7 +84,7 @@ REXCVAR_DEFINE_BOOL(input_joycon_sideways_stick, true, "Input",
 // MINUS on pad 1 marks the start (and, while recording, the end), so the load time before the route does not
 // matter; the game does not see MINUS while either is set. Lines: "ms<TAB>npad buttons (hex)<TAB>lx ly rx ry".
 REXCVAR_DEFINE_STRING(input_record, "", "Input",
-                      "Record pad 1 to this file (e.g. sdmc:/switch/banjo-nx/route.tsv) between two MINUS presses");
+                      "Record pad 1 to this file (e.g. sdmc:/switch/masseffect-nx/route.tsv) between two MINUS presses");
 REXCVAR_DEFINE_STRING(input_play, "", "Input",
                       "Play this recorded file (input_record) back as pad 1, starting at the next MINUS press");
 
@@ -240,8 +236,8 @@ void BuildButtonTables() {
 // The presses of a single Joy-Con held sideways, as a two-handed controller reports the same places (the right face
 // button is A, the bottom one B, the top one X, the left one Y). The system names a single Joy-Con's buttons as they
 // are printed; held sideways the left Joy-Con's arrow buttons and the right Joy-Con's letters turn a quarter: same
-// table as devkitPro's SDL (pad_mapping_left_joy / pad_mapping_right_joy). SL / SR are the triggers (ZL / ZR) and stay
-// readable as SL / SR for input_p1_* / input_p2_*; minus or plus is Start; the stick
+// table as devkitPro's SDL (pad_mapping_left_joy / pad_mapping_right_joy). SL / SR are the triggers (the camera in
+// Sonic Adventure 2) and stay readable as SL / SR for input_p1_* / input_p2_*; minus or plus is Start; the stick
 // click is LSTICK.
 uint64_t SidewaysLeftJoyCon(uint64_t p) {
   uint64_t v = 0;
@@ -807,19 +803,12 @@ void SwitchInputDriver::EnumerateDevices(std::vector<DeviceInfo>& out) {
 
 void SwitchInputDriver::OnDevicesAssigned(const std::vector<DeviceInfo>& devices) {
   std::lock_guard<std::mutex> lock(mutex_);
-  for (size_t i = 0; i < kSlotCount; ++i) {
-    auto& slot = slots_[i];
+  for (auto& slot : slots_) {
     if (!slot) continue;
     uint32_t ordinal = 0;
-    const DeviceInfo* assigned = nullptr;
     for (const DeviceInfo& device : devices)
-      if (device.id == slot->id) ordinal = device.ordinal, assigned = &device;
+      if (device.id == slot->id) ordinal = device.ordinal;
     slot->ordinal = ordinal;
-    // banjo-nx (2026-10-21): which controller is which player, in the log (two-player checks).
-    if (assigned) {
-      REXLOG_INFO("controller: {} ({}) is player {}", assigned->name,
-                  i == 0 ? std::string("handheld") : "No" + std::to_string(i), ordinal + 1);
-    }
   }
 }
 

@@ -9,7 +9,6 @@
  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
  */
 
-#include <rex/cvar.h>
 #include <rex/kernel/xam/module.h>
 #include <rex/kernel/xam/private.h>
 #include <rex/logging.h>
@@ -29,7 +28,9 @@
 #include <fmt/format.h>
 #include <fmt/xchar.h>
 
-REXCVAR_DECLARE(uint32_t, user_language);  // xam_user.cpp
+#include <rex/cvar.h>
+
+REXCVAR_DECLARE(uint32_t, user_language);  // defined in xam_user.cpp
 
 namespace rex {
 namespace kernel {
@@ -185,10 +186,13 @@ u32 XGetGameRegion_entry() {
   return xeXGetGameRegion();
 }
 
+// sa2-nx: the system language is user_language (the app sets it from its "language" setting; on the Switch "auto"
+// follows the console's language). It was always English, whatever user_language said.
 u32 XGetLanguage_entry() {
-  // katamari-nx (2026-11-02): the player's language (user_language, as the console's system setting), which this call
-  // used to ignore: it always answered English, and this is the only language query Beautiful Katamari makes.
-  return REXCVAR_GET(user_language);
+  const uint32_t language = REXCVAR_GET(user_language);
+  return language > uint32_t(XLanguage::kInvalid) && language < uint32_t(XLanguage::kMaxLanguages)
+             ? language
+             : uint32_t(XLanguage::kEnglish);
 }
 
 u32 XamGetCurrentTitleId_entry() {

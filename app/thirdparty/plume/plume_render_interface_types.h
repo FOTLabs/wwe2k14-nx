@@ -208,9 +208,7 @@ namespace plume {
         UNKNOWN,
         NONE,
         FRONT,
-        BACK,
-        // kameo-nx (2026-11-04): both faces, as PA_SU_SC_MODE_CNTL can ask. The vertex shader still runs. D3D12 has none.
-        FRONT_AND_BACK
+        BACK
     };
 
     enum class RenderFrontFace {

@@ -6,20 +6,17 @@
 #include <cstdio>
 #include <cstring>
 #include <mutex>
-#include <string_view>
 #include <unordered_map>
 #include <vector>
 
 #include <unistd.h>  // ftruncate (LoadCache)
 
 #include <fmt/format.h>
-#include <rex/cvar.h>
 #include <rex/logging.h>
 #include <zstd.h>
 
 #include "renut_engine/gpu/banjo_renut_tuning.h"
-#include "renut_engine/gpu/guest/command_buffers.h"  // banjo-nx (2026-10-28): ReleaseSpareBuffersNow
-#include "renut_engine/gpu/shaders/shader_cache.h"  // banjo-nx (2026-10-22): the installed package's shader table
+#include "renut_engine/gpu/shaders/shader_cache.h"  // peggle2-nx: MissingGameShaders
 
 #if defined(PLUME_DEKO3D)
 #include <plume_deko3d.h>
@@ -29,8 +26,6 @@
 // one, hence weak.
 extern const uint8_t g_deko3dGlslPackage[] __attribute__((weak));
 extern const size_t g_deko3dGlslPackageSize __attribute__((weak));
-
-REXCVAR_DECLARE(std::string, log_level);  // sdk/src/core/logging.cpp
 
 namespace banjo::renut_gpu::deko3d {
 
@@ -49,211 +44,103 @@ struct PackageEntry {
 #pragma pack(pop)
 static_assert(sizeof(PackageEntry) == 56, "tools/deko3d_shader_package.py's entry");
 
+// One GLSL package: the one built into the NRO, or (peggle2-nx, 2026-10-20; sa2-nx 1.0.3) deko3d_glsl.bin beside it,
+// which the web installer makes from the player's own game files (a build for distribution carries no translated
+// game shader: SA2_RENUT_RELEASE_SHADERS).
 struct Package {
-  std::once_flag once;
   bool ok = false;
+  std::vector<uint8_t> file;  // the file's bytes (the built-in package is used in place)
+  const uint8_t *base = nullptr;
+  size_t size = 0;
   const PackageHeader *header = nullptr;
   const PackageEntry *entries = nullptr;
   const uint8_t *data = nullptr;
-  ZSTD_DDict *dict = nullptr;
-  std::mutex mutex;  // the decompression context
+  ZSTD_DDict *dict = nullptr;  // none when the package has no dictionary (the installer's: raw zstd frames)
+  std::mutex mutex;            // the decompression context
   ZSTD_DCtx *dctx = nullptr;
 };
-Package g_package;
 
-Package &Open() {
-  std::call_once(g_package.once, [] {
-    Package &p = g_package;
-    // katamari-nx (2026-11-02, futari-nx's design): deko3d_glsl.bin beside the NRO first, read whole: a release NRO
-    // carries no game shader (BANJO_RENUT_RELEASE_SHADERS) and its shader table is built in, so this file is version 1,
-    // which the web installer makes from the player's game files. Held in memory: no card access while the game runs.
-    static std::vector<uint8_t> beside;
-    const uint8_t *base = nullptr;
-    size_t size = 0;
-    if (FILE *f = std::fopen(NextToExecutable("deko3d_glsl.bin").string().c_str(), "rb")) {
-      PackageHeader h{};
+// Index 0: beside the NRO (looked up first), 1: built in.
+struct Packages {
+  std::once_flag once;
+  Package source[2];
+};
+Packages g_packages;
+
+bool Attach(Package &p, const uint8_t *base, size_t size, const char *what) {
+  if (size < sizeof(PackageHeader))
+    return false;
+  const auto *h = reinterpret_cast<const PackageHeader *>(base);
+  const uint64_t table_end = uint64_t(h->tableOffset) + uint64_t(h->count) * sizeof(PackageEntry);
+  if (std::memcmp(h->magic, "BDKG", 4) != 0 || h->version != 1 || sizeof(PackageHeader) + uint64_t(h->dictSize) > size ||
+      table_end > size || h->dataOffset > size) {
+    REXLOG_ERROR("[deko3d] {}: not a GLSL package this build reads", what);
+    return false;
+  }
+  const auto *entries = reinterpret_cast<const PackageEntry *>(base + h->tableOffset);
+  for (uint32_t i = 0; i < h->count; ++i) {
+    if (uint64_t(h->dataOffset) + entries[i].offset + entries[i].compressedSize > size ||
+        (i && entries[i - 1].hash >= entries[i].hash)) {
+      REXLOG_ERROR("[deko3d] {}: entry {} out of bounds or out of order", what, i);
+      return false;
+    }
+  }
+  p.base = base;
+  p.size = size;
+  p.header = h;
+  p.entries = entries;
+  p.data = base + h->dataOffset;
+  p.dict = h->dictSize ? ZSTD_createDDict(base + sizeof(PackageHeader), h->dictSize) : nullptr;
+  p.dctx = ZSTD_createDCtx();
+  p.ok = p.dctx && (p.dict || !h->dictSize);
+  return p.ok;
+}
+
+Packages &Open() {
+  std::call_once(g_packages.once, [] {
+    Packages &all = g_packages;
+    // peggle2-nx: deko3d_glsl.bin beside the NRO first.
+    const std::string path = NextToExecutable("deko3d_glsl.bin").string();
+    if (FILE *f = std::fopen(path.c_str(), "rb")) {
+      Package &p = all.source[0];
       std::fseek(f, 0, SEEK_END);
-      const long length = std::ftell(f);
+      const long n = std::ftell(f);
       std::fseek(f, 0, SEEK_SET);
-      if (length >= long(sizeof(h)) && std::fread(&h, sizeof(h), 1, f) == 1 && h.version == 1) {
-        beside.resize(size_t(length));
-        std::fseek(f, 0, SEEK_SET);
-        if (std::fread(beside.data(), 1, beside.size(), f) == beside.size()) {
-          base = beside.data();
-          size = beside.size();
-        }
+      if (n > 0) {
+        p.file.resize(size_t(n));
+        if (std::fread(p.file.data(), 1, p.file.size(), f) != p.file.size())
+          p.file.clear();
       }
       std::fclose(f);
+      if (Attach(p, p.file.data(), p.file.size(), path.c_str()))
+        REXLOG_INFO("[deko3d] GLSL package {}: {} shaders, {} KB", path, p.header->count, p.size >> 10);
     }
-    if (!base && &g_deko3dGlslPackageSize != nullptr && g_deko3dGlslPackageSize >= sizeof(PackageHeader)) {
-      base = g_deko3dGlslPackage;
-      size = g_deko3dGlslPackageSize;
-    }
-    if (!base) {
+    if (&g_deko3dGlslPackageSize != nullptr && g_deko3dGlslPackageSize >= sizeof(PackageHeader) &&
+        Attach(all.source[1], g_deko3dGlslPackage, g_deko3dGlslPackageSize, "the NRO's GLSL package"))
+      REXLOG_INFO("[deko3d] GLSL package: {} shaders, {} KB in the NRO", all.source[1].header->count,
+                  g_deko3dGlslPackageSize >> 10);
+    if (!all.source[0].ok && !all.source[1].ok)
       REXLOG_ERROR("[deko3d] no GLSL package (deko3d_glsl.bin beside the NRO, or built in): no game shaders");
-      return;
-    }
-    p.header = reinterpret_cast<const PackageHeader *>(base);
-    if (std::memcmp(p.header->magic, "BDKG", 4) != 0 || p.header->version != 1) {
-      REXLOG_ERROR("[deko3d] the GLSL package is not one this build reads");
-      return;
-    }
-    p.entries = reinterpret_cast<const PackageEntry *>(base + p.header->tableOffset);
-    p.data = base + p.header->dataOffset;
-    // banjo-nx (2026-10-22): no dictionary in a distribution build's package (deko3d_shader_package.py --raw): its
-    // frames are raw blocks, which the installer's page reads out of the NRO.
-    p.dict = p.header->dictSize ? ZSTD_createDDict(base + sizeof(PackageHeader), p.header->dictSize) : nullptr;
-    p.dctx = ZSTD_createDCtx();
-    p.ok = (p.dict || !p.header->dictSize) && p.dctx;
-    REXLOG_INFO("[deko3d] GLSL package: {} shaders, {} KB", p.header->count, size >> 10);
   });
-  return g_package;
+  return g_packages;
 }
 
-const PackageEntry *FindIn(const PackageEntry *begin, const PackageEntry *end, uint64_t hash) {
-  const PackageEntry *it = std::lower_bound(begin, end, hash, [](const PackageEntry &e, uint64_t h) { return e.hash < h; });
-  return (it != end && it->hash == hash) ? it : nullptr;
-}
-
-const PackageEntry *Find(Package &p, uint64_t hash) {
-  if (!p.ok)
-    return nullptr;
-  return FindIn(p.entries, p.entries + p.header->count, hash);
-}
-
-// ---- banjo-nx (2026-10-22): the installer's package (banjo-nx-installer, its lib/package.js), deko3d_glsl.bin next
-// to the NRO. A distribution NRO carries no game shaders but the few the game makes at runtime: the installer makes
-// the rest from the player's game files. Version 2: version 1 without a dictionary, each shader's GLSL one zstd frame
-// (raw blocks), plus the numbers of the shader table (shader_cache.h) for the shaders it holds:
-//   header: "BDKG", 2, count, 0, table offset, data offset, info offset, info size
-//   info: tag (16 bytes, kInstalledTag), u32 vertex input count, u32 literal count, then per table entry (same order)
-//         24 u32: specConstantsMask, vertexFetchMemoryMask, textureFetchMask, memExportConstants[8],
-//         floatConstants[8], vertexInputOffset, vertexInputCount, literalOffset, literalCount, shaderFlags; then the
-//         vertex inputs (ShaderVertexInput, 8 bytes each), then the literals (ShaderLiteral, 20 bytes each)
-// The table and the numbers are read at start; a shader's GLSL from the card when the shader is made (the GLSL of every
-// shader is 175 MB).
-// banjo-nx (2026-10-23, the console's stutters: the render thread waited on this file's fseek / fread for each new
-// shader, and on the pipeline prebuild's reads under the same lock): version 2 with a dictionary (dictionary size not 0,
-// the dictionary at offset 32; tools/deko3d_glsl_compress.py makes it from the installer's package, about 13 MB) is
-// read whole into memory at start, and a shader's GLSL is unpacked from there: no card access while the game runs.
-// The translator and GLSL chain the installer must have run for this NRO: a change to either changes the tag (and the
-// installer's release with it), and a package with another tag is not read.
-constexpr char kInstalledTag[16] = "renut7-bnxglsl1";
-
-struct InstalledInfo {
-  uint32_t specConstantsMask, vertexFetchMemoryMask, textureFetchMask;
-  uint32_t memExportConstants[8], floatConstants[8];
-  uint32_t vertexInputOffset, vertexInputCount, literalOffset, literalCount, shaderFlags;
+struct Found {
+  Package *package = nullptr;
+  const PackageEntry *entry = nullptr;
 };
-static_assert(sizeof(InstalledInfo) == 96, "banjo-nx-installer's lib/package.js");
-static_assert(sizeof(ShaderVertexInput) == 8 && sizeof(ShaderLiteral) == 20, "banjo-nx-installer's lib/package.js");
 
-struct InstalledPackage {
-  std::once_flag once;
-  bool ok = false;
-  FILE *file = nullptr;
-  uint32_t data_offset = 0;
-  std::vector<PackageEntry> entries;
-  std::vector<InstalledInfo> info;
-  std::vector<ShaderVertexInput> inputs;
-  std::vector<ShaderLiteral> literals;
-  std::mutex mutex;  // the file and the decompression context
-  ZSTD_DCtx *dctx = nullptr;
-  // banjo-nx (2026-10-23): a package with a dictionary, held in memory (its data section and the dictionary).
-  std::vector<uint8_t> data;
-  ZSTD_DDict *ddict = nullptr;
-};
-InstalledPackage g_installed;
-
-template <typename T>
-bool ReadAt(FILE *f, long at, std::vector<T> &out, size_t count) {
-  out.resize(count);
-  return std::fseek(f, at, SEEK_SET) == 0 && (count == 0 || std::fread(out.data(), sizeof(T), count, f) == count);
-}
-
-InstalledPackage &OpenInstalled() {
-  std::call_once(g_installed.once, [] {
-    InstalledPackage &p = g_installed;
-    const std::string path = NextToExecutable("deko3d_glsl.bin").string();
-    FILE *f = std::fopen(path.c_str(), "rb");
-    if (!f) {
-      REXLOG_INFO("[deko3d] no installed GLSL package ({}): the NRO's own shaders only", path);
-      return;
-    }
-    std::fseek(f, 0, SEEK_END);
-    const long length = std::ftell(f);
-    PackageHeader h{};
-    char tag[16] = {};
-    uint32_t counts[2] = {};
-    const auto fail = [&](const char *why) {
-      REXLOG_ERROR("[deko3d] installed GLSL package {}: {}; not used (run the installer of this release again)", path, why);
-      std::fclose(f);
-      p.entries.clear();
-      p.info.clear();
-      p.inputs.clear();
-      p.literals.clear();
-    };
-    if (std::fseek(f, 0, SEEK_SET) != 0 || std::fread(&h, sizeof(h), 1, f) != 1 || std::memcmp(h.magic, "BDKG", 4) != 0)
-      return fail("not a package");
-    if (h.version == 1) {  // katamari-nx (2026-11-02): the shaders alone, the table in the NRO: Open() reads it
-      std::fclose(f);
-      return;
-    }
-    if (h.version != 2)
-      return fail("not a version 2 package");
-    if (h.dictSize && (32ull + h.dictSize > h.tableOffset || h.dictSize > (4u << 20)))
-      return fail("its dictionary is not sound");
-    const uint64_t info_offset = h.reserved[0], info_size = h.reserved[1];
-    if (uint64_t(h.tableOffset) + 56ull * h.count > uint64_t(length) || h.dataOffset > uint64_t(length) ||
-        info_offset + info_size > uint64_t(length) || info_size < 24 + 96ull * h.count)
-      return fail("cut short");
-    if (std::fseek(f, long(info_offset), SEEK_SET) != 0 || std::fread(tag, 1, sizeof(tag), f) != sizeof(tag) ||
-        std::fread(counts, sizeof(uint32_t), 2, f) != 2)
-      return fail("unreadable");
-    if (std::memcmp(tag, kInstalledTag, sizeof(tag)) != 0)
-      return fail(fmt::format("made for another build (\"{}\", this NRO reads \"{}\")",
-                              std::string_view(tag, strnlen(tag, sizeof(tag))), kInstalledTag).c_str());
-    if (24 + 96ull * h.count + 8ull * counts[0] + 20ull * counts[1] != info_size)
-      return fail("its sizes disagree");
-    const long info_at = long(info_offset) + 24;
-    if (!ReadAt(f, long(h.tableOffset), p.entries, h.count) || !ReadAt(f, info_at, p.info, h.count) ||
-        !ReadAt(f, info_at + long(96 * h.count), p.inputs, counts[0]) ||
-        !ReadAt(f, info_at + long(96 * h.count + 8ull * counts[0]), p.literals, counts[1]))
-      return fail("unreadable");
-    for (size_t i = 0; i < p.entries.size(); ++i) {
-      const PackageEntry &e = p.entries[i];
-      const InstalledInfo &n = p.info[i];
-      if ((i && p.entries[i - 1].hash >= e.hash) || uint64_t(h.dataOffset) + e.offset + e.compressedSize > uint64_t(length) ||
-          e.size > (16u << 20) || uint64_t(n.vertexInputOffset) + n.vertexInputCount > counts[0] ||
-          uint64_t(n.literalOffset) + n.literalCount > counts[1])
-        return fail(fmt::format("entry {} is not sound", i).c_str());
-    }
-    p.data_offset = h.dataOffset;
-    p.dctx = ZSTD_createDCtx();
-    if (h.dictSize) {
-      // banjo-nx (2026-10-23): the dictionary and the whole data section into memory; the file is closed.
-      std::vector<uint8_t> dictionary;
-      if (!ReadAt(f, 32, dictionary, h.dictSize) || !ReadAt(f, long(h.dataOffset), p.data, size_t(length - h.dataOffset)))
-        return fail("unreadable");
-      p.ddict = ZSTD_createDDict(dictionary.data(), dictionary.size());
-      std::fclose(f);
-      p.ok = p.dctx != nullptr && p.ddict != nullptr;
-      REXLOG_INFO("[deko3d] installed GLSL package {}: {} shaders, {} MB in memory (compressed with a dictionary: no "
-                  "card reads while the game runs)", path, h.count, p.data.size() >> 20);
-      return;
-    }
-    p.file = f;
-    p.ok = p.dctx != nullptr;
-    REXLOG_INFO("[deko3d] installed GLSL package {}: {} shaders, {} MB (raw frames: each shader read from the card when "
-                "it is made; tools/deko3d_glsl_compress.py makes the in-memory form)", path, h.count, length >> 20);
-  });
-  return g_installed;
-}
-
-const PackageEntry *Find(InstalledPackage &p, uint64_t hash) {
-  if (!p.ok)
-    return nullptr;
-  return FindIn(p.entries.data(), p.entries.data() + p.entries.size(), hash);
+Found Find(Packages &all, uint64_t hash) {
+  for (Package &p : all.source) {
+    if (!p.ok)
+      continue;
+    const PackageEntry *begin = p.entries, *end = p.entries + p.header->count;
+    const PackageEntry *it =
+        std::lower_bound(begin, end, hash, [](const PackageEntry &e, uint64_t h) { return e.hash < h; });
+    if (it != end && it->hash == hash)
+      return {&p, it};
+  }
+  return {};
 }
 
 // ---- the DKSH cache next to the NRO: "BDKC", version, the compiler's tag, then records (u64 key, u32 size, DKSH)
@@ -274,59 +161,6 @@ struct DkshCache {
   std::string path;
 };
 DkshCache g_cache;
-
-// kameo-nx (2026-11-03): deko3d_shaders.idx, next to a cache tools/deko3d_variant_cache.py made: "BDKI", version, the tag, the
-// cache's length it covers, the count, the last record's offset and key, then (u64 key, u32 offset of the DKSH, u32 size).
-// With every shader's generic variant the cache has thousands of records, and LoadCache's walk seeks and reads each one's
-// head at every start (about 0.3 ms a record on the console's card). The walk still takes whatever lies after the part the
-// index covers, which is what the console itself appended. Returns where that starts: after the header when the index is
-// missing, or does not fit this file.
-long LoadCacheIndex(DkshCache &c, long length, long header) {
-  struct Head {
-    char magic[4];
-    uint32_t version;
-    char tag[16];
-    uint64_t covered;
-    uint64_t count;
-    uint64_t last_offset;
-    uint64_t last_key;
-  } h;
-  struct Entry {
-    uint64_t key;
-    uint32_t offset, size;
-  };
-  std::string path = c.path;
-  const size_t dot = path.rfind('.');
-  path = path.substr(0, dot) + ".idx";
-  FILE *f = std::fopen(path.c_str(), "rb");
-  if (!f)
-    return header;
-  std::vector<Entry> entries;
-  bool ok = std::fread(&h, sizeof(h), 1, f) == 1 && std::memcmp(h.magic, "BDKI", 4) == 0 && h.version == 1 &&
-            std::memcmp(h.tag, kCacheTag, sizeof(kCacheTag)) == 0 && h.covered <= uint64_t(length) &&
-            h.count && h.count <= (1u << 20);
-  if (ok) {
-    entries.resize(h.count);
-    ok = std::fread(entries.data(), sizeof(Entry), entries.size(), f) == entries.size();
-  }
-  std::fclose(f);
-  if (ok) {
-    // The last record it names is in the cache where it says: the same key, and a DKSH.
-    uint64_t key = 0;
-    uint32_t size = 0, magic = 0;
-    ok = std::fseek(c.file, long(h.last_offset) - 12, SEEK_SET) == 0 && std::fread(&key, sizeof(key), 1, c.file) == 1 &&
-         std::fread(&size, sizeof(size), 1, c.file) == 1 && std::fread(&magic, sizeof(magic), 1, c.file) == 1 &&
-         key == h.last_key && magic == kDkshMagic && h.last_offset + size == h.covered;
-  }
-  if (!ok) {
-    REXLOG_WARN("[deko3d] DKSH cache index {} does not fit the cache: reading the cache's records instead", path);
-    return header;
-  }
-  c.index.reserve(entries.size() * 2);
-  for (const Entry &e : entries)
-    c.index[e.key] = {long(e.offset), e.size};
-  return long(h.covered);
-}
 
 void LoadCache() {
   DkshCache &c = g_cache;
@@ -353,7 +187,7 @@ void LoadCache() {
       // the process did not finish). The file is cut there and new records follow the good ones. Before, appends
       // went after such a record, where the next start's walk never found them: Ryujinx runs 20-22 compiled the same
       // ~30 shaders on every start.
-      long at = LoadCacheIndex(c, length, sizeof(head));
+      long at = sizeof(head);
       for (;;) {
         uint64_t key;
         uint32_t size, magic;
@@ -390,78 +224,70 @@ void LoadCache() {
 
 }  // namespace
 
-bool PackageAvailable() { return OpenInstalled().ok || Open().ok; }
+bool PackageAvailable() {
+  Packages &all = Open();
+  return all.source[0].ok || all.source[1].ok;
+}
 
-bool InstalledShaderTable(std::vector<ShaderCacheEntry> &entries, std::vector<ShaderVertexInput> &inputs,
-                          std::vector<ShaderLiteral> &literals) {
-  InstalledPackage &p = OpenInstalled();
-  if (!p.ok)
-    return false;
-  entries.resize(p.entries.size());
-  for (size_t i = 0; i < p.entries.size(); ++i) {
-    const InstalledInfo &n = p.info[i];
-    ShaderCacheEntry &e = entries[i];
-    e = {};
-    e.hash = p.entries[i].hash;
-    e.specConstantsMask = n.specConstantsMask;
-    e.vertexFetchMemoryMask = n.vertexFetchMemoryMask;
-    e.textureFetchMask = n.textureFetchMask;
-    std::memcpy(e.memExportConstants, n.memExportConstants, sizeof(e.memExportConstants));
-    std::memcpy(e.floatConstants, n.floatConstants, sizeof(e.floatConstants));
-    e.vertexInputOffset = n.vertexInputOffset;
-    e.vertexInputCount = n.vertexInputCount;
-    e.literalOffset = n.literalOffset;
-    e.literalCount = n.literalCount;
-    e.shaderFlags = n.shaderFlags;
-  }
-  inputs = p.inputs;
-  literals = p.literals;
-  return true;
+bool PackageScales() {
+  // sa2-nx (2026-10-20, 1.0.3.1): a package made with tools/deko3d_glsl_opt.py's pass scale1 (1.0.3's, from an older
+  // installer page) has every texture's scale code folded to 0: drawn above 1x, its shaders would take host texel
+  // sizes for guest ones. The passes leave the code's read, "(... >> 26u) & 7u", in every shader that has one (SA2:
+  // 5 pixel shaders without scale1, none with it), so a package scales when each package in use has it somewhere.
+  static const bool scales = [] {
+    Packages &all = Open();
+    static constexpr char kScaleCode[] = ">> 26u) & 7u";
+    bool any = false;
+    for (Package &p : all.source) {
+      if (!p.ok)
+        continue;
+      any = true;
+      bool found = false;
+      std::vector<char> text;
+      std::lock_guard<std::mutex> lock(p.mutex);
+      for (uint32_t i = 0; i < p.header->count && !found; ++i) {
+        const PackageEntry &e = p.entries[i];
+        text.resize(e.size);
+        const size_t n = p.dict ? ZSTD_decompress_usingDDict(p.dctx, text.data(), e.size, p.data + e.offset,
+                                                             e.compressedSize, p.dict)
+                                : ZSTD_decompressDCtx(p.dctx, text.data(), e.size, p.data + e.offset, e.compressedSize);
+        if (ZSTD_isError(n) || n != e.size)
+          continue;
+        found = std::search(text.begin(), text.end(), kScaleCode, kScaleCode + sizeof(kScaleCode) - 1) != text.end();
+      }
+      if (!found) {
+        REXLOG_WARN("[deko3d] the {} GLSL package was made for 1280x720 only (pass scale1): the game draws at "
+                    "1280x720; make deko3d_glsl.bin again with the installer page for 1920x1080 when docked",
+                    &p == &all.source[0] ? "deko3d_glsl.bin" : "built-in");
+        return false;
+      }
+    }
+    return any;
+  }();
+  return scales;
 }
 
 #if defined(PLUME_DEKO3D)
 
 std::unique_ptr<plume::RenderShader> CreateGameShader(plume::RenderDevice *device, uint64_t hash) {
-  // The installer's package first (made from the player's files), then the NRO's own.
-  InstalledPackage &f = OpenInstalled();
-  Package &p = Open();
-  const PackageEntry *installed = Find(f, hash);
-  const PackageEntry *e = installed ? installed : Find(p, hash);
-  if (!e || !device) {
+  Packages &all = Open();
+  const Found found = Find(all, hash);
+  if (!found.entry || !device) {
     static int logged = 0;
-    if ((f.ok || p.ok) && logged++ < 16)
-      REXLOG_ERROR("[deko3d] shader {:016X} is in no GLSL package", hash);
+    if ((all.source[0].ok || all.source[1].ok) && logged++ < 16)
+      REXLOG_ERROR("[deko3d] shader {:016X} is not in the GLSL package (deko3d_glsl.bin beside the NRO: made by the "
+                   "installer from your game files?)", hash);
     return nullptr;
   }
+  Package &p = *found.package;
+  const PackageEntry *e = found.entry;
   std::vector<uint8_t> blob(sizeof(plume::Deko3DShaderBlob) + e->size);
   plume::Deko3DShaderBlob header;
   header.stage = e->stage;
   header.glslSize = e->size;
   header.dkshSize = 0;
   std::memcpy(blob.data(), &header, sizeof(header));
-  if (installed && f.ddict) {
-    // banjo-nx (2026-10-23): from memory (a package with a dictionary).
-    std::lock_guard<std::mutex> lock(f.mutex);
-    const size_t n = ZSTD_decompress_usingDDict(f.dctx, blob.data() + sizeof(header), e->size, f.data.data() + e->offset,
-                                                e->compressedSize, f.ddict);
-    if (ZSTD_isError(n) || n != e->size) {
-      REXLOG_ERROR("[deko3d] shader {:016X}: the installed GLSL did not unpack ({})", hash,
-                   ZSTD_isError(n) ? ZSTD_getErrorName(n) : "short");
-      return nullptr;
-    }
-  } else if (installed) {
-    std::lock_guard<std::mutex> lock(f.mutex);
-    std::vector<uint8_t> frame(e->compressedSize);
-    const bool read = std::fseek(f.file, long(f.data_offset + e->offset), SEEK_SET) == 0 &&
-                      std::fread(frame.data(), 1, frame.size(), f.file) == frame.size();
-    const size_t n = read ? ZSTD_decompressDCtx(f.dctx, blob.data() + sizeof(header), e->size, frame.data(), frame.size())
-                          : 0;
-    if (!read || ZSTD_isError(n) || n != e->size) {
-      REXLOG_ERROR("[deko3d] shader {:016X}: the installed GLSL did not read ({})", hash,
-                   !read ? "card" : ZSTD_isError(n) ? ZSTD_getErrorName(n) : "short");
-      return nullptr;
-    }
-  } else {
+  {
     std::lock_guard<std::mutex> lock(p.mutex);
     const size_t n = p.dict ? ZSTD_decompress_usingDDict(p.dctx, blob.data() + sizeof(header), e->size,
                                                          p.data + e->offset, e->compressedSize, p.dict)
@@ -481,11 +307,8 @@ std::unique_ptr<plume::RenderShader> CreateGameShader(plume::RenderDevice *devic
 
 void InstallShaderCache() {
   // The back end's messages into this log (plume writes them to stderr otherwise), and into deko3d.log next to the NRO,
-  // flushed at each line: the log's buffer is lost when the process dies. katamari-nx (2026-11-02): not with
-  // log_level "off" (the user's PGO build: only the crash logs).
-  static FILE *diag = REXCVAR_GET(log_level) == "off"
-                          ? nullptr
-                          : std::fopen(NextToExecutable("deko3d.log").string().c_str(), "w");
+  // flushed at each line: the log's buffer is lost when the process dies.
+  static FILE *diag = std::fopen(NextToExecutable("deko3d.log").string().c_str(), "w");
   static std::mutex diag_mutex;
   plume::SetDeko3DLogCallback([](const char *message) {
     REXLOG_INFO("[deko3d] {}", message);
@@ -499,34 +322,15 @@ void InstallShaderCache() {
   plume::Deko3DOptions options;
   options.depthCompression = Deko3DDepthCompressionOn();
   options.zcull = Deko3DZcullOn();
-  options.msaaPositions = Deko3DMsaaPositionsOn();  // 2026-10-30, from sasrt-nx
-  options.alphaToCoverageDither = Deko3DA2cDitherOn();
-  options.stripRestart = Deko3DStripRestartOn();
   options.vsOutputs = Deko3DVsOutputsOn();
   options.uamFlags = Deko3DUamFlags();
   options.mergeBarriers = Deko3DBarrierMergeOn();  // banjo-nx (2026-10-19, GPU)
   options.leanBarriers = Deko3DBarrierLeanOn();
-  options.asyncVariants = Deko3DAsyncVariantsOn();  // banjo-nx (2026-10-21)
   // The uam thread on the background compile core, below the game's threads (2026-10-18).
   options.compileCore = Deko3DCompileCore();
   options.compilePriority = Deko3DCompilePriority();
-  options.backgroundCompileShare = Deko3DBackgroundCompileShare();  // 2026-10-23
-  options.compileWaitBoost = Deko3DCompileWaitBoostOn();  // 2026-10-23
-  options.asyncCacheReads = Deko3DAsyncCacheReadsOn();     // 2026-10-23
   plume::Deko3DSetOptions(options);
-  // banjo-nx (2026-10-28, the console's OOM): a block that finds no room in the heap gets the spare command buffers'.
-  plume::Deko3DSetMemoryPressureCallback(+[] { ::renut::gpu::ReleaseSpareBuffersNow(); });
-  plume::Deko3DSetGpuRegion(Deko3DGpuRegionOn());  // banjo-nx (2026-10-28, h10)
-  plume::Deko3DSetVertexBufferDedupe(Deko3DVtxDedupeOn());  // banjo-nx (2026-10-26, Unleashed-style step 2)
-  plume::Deko3DSetTextureSkip(Deko3DTextureSkipOn());       // banjo-nx (2026-10-27, render thread night)
-  plume::Deko3DSetProvisionalCount(Deko3DProvisionalCountOn());  // banjo-nx (2026-10-28, render-thread round)
   LoadCache();
-  // banjo-nx (2026-10-23): the index only (asyncCacheReads).
-  plume::SetDeko3DShaderCacheContains([](uint64_t key) {
-    DkshCache &c = g_cache;
-    std::lock_guard<std::mutex> lock(c.mutex);
-    return c.file != nullptr && c.index.count(key) != 0;
-  });
   plume::SetDeko3DShaderCache(
       [](uint64_t key, std::vector<uint8_t> &dksh) {
         DkshCache &c = g_cache;
@@ -562,13 +366,13 @@ void InstallShaderCache() {
         std::memcpy(record.data() + 12, dksh.data(), dksh.size());
         if (std::fseek(c.file, c.end, SEEK_SET) == 0 &&
             std::fwrite(record.data(), 1, record.size(), c.file) == record.size() && std::fflush(c.file) == 0) {
+          // peggle2-nx (2026-10-20): fflush only hands the record to the FS service; fsync (libnx: fsFileFlush) has it
+          // written out. Without it the last records stayed in Ryujinx's file buffer and were lost when the process was
+          // closed (every run compiled the same variant again: 8 of 9 records in the file). Once per new record.
+          fsync(fileno(c.file));
           c.index[key] = {c.end + 12, size};
           c.end += long(record.size());
           c.added++;
-          // banjo-nx (2026-10-20, Peggle 2's report): fflush only hands the record to the file system service, which
-          // may keep it buffered; a process closed with HOME (or stopped in the emulator) lost the last records and
-          // compiled them again at every start. fsync writes it to the card (libnx: fsFileFlush), once per compile.
-          fsync(fileno(c.file));
         }
         else {
           // The SD card full or failing: the records so far keep being read; no more are written (a part of this
@@ -582,28 +386,17 @@ void InstallShaderCache() {
 std::string Report() {
   const plume::Deko3DStats &st = plume::GetDeko3DStats();
   const uint64_t compiles = st.shaderCompiles;
-  return fmt::format("deko3d: {} draws ({} through the address window), {} pipeline binds ({} state binds), bound "
-                     "textures {} read, {} skipped (A/B 39); uam {} compiles (avg {:.0f} ms, {} failed; "
-                     "{} stages given the generic variant meanwhile, {} compiled and {} read from the cache in the background, {} "
-                     "swapped in; blocking: {} a draw "
-                     "waited for ({:.0f} ms in all, boost mode {} times for {:.0f} ms), {} the prebuild waited for; "
-                     "background rests {:.1f} s), "
+  return fmt::format("deko3d: {} draws ({} through the address window), {} pipeline binds ({} state binds); uam {} compiles (avg {:.0f} ms, {} failed), "
                      "DKSH cache {} hits, {} added; memory: images {} MB, buffers {} MB, code {} KB, commands {} KB; "
                      "barriers: {} primitives, {} fragments, {} full ({} invalidating textures); copy and 2D engines: {} "
-                     "buffer copies, {} texture uploads, {} readbacks, {} image copies, {} resolves, {} blits; multisampled pipelines {} ({} with alpha to coverage, {} given the standard sample positions: banjo_deko3d_msaa_positions); indexed strips drawn with primitive restart {} (banjo_deko3d_strip_restart)",
-                     st.draws.load(), st.windowDraws.load(), st.pipelineBinds.load(), st.stateBinds.load(),
-                     st.textureRuns.load(), st.textureSkips.load(), compiles,
+                     "buffer copies, {} texture uploads, {} readbacks, {} image copies, {} resolves, {} blits",
+                     st.draws.load(), st.windowDraws.load(), st.pipelineBinds.load(), st.stateBinds.load(), compiles,
                      compiles ? double(st.shaderCompileNs.load()) / 1e6 / double(compiles) : 0.0,
-                     st.shaderCompileFailures.load(), st.variantFallbacks.load(), st.variantBackground.load() - st.variantCacheReadsBackground.load(),
-                     st.variantCacheReadsBackground.load(),
-                     st.variantUpgrades.load(), st.compileWaits.load(), double(st.compileWaitNs.load()) / 1e6,
-                     st.compileBoosts.load(), double(st.compileBoostNs.load()) / 1e6, st.compileBackgroundWaits.load(),
-                     double(st.backgroundRestNs.load()) / 1e9, g_cache.hits, g_cache.added, st.imageBytes.load() >> 20,
+                     st.shaderCompileFailures.load(), g_cache.hits, g_cache.added, st.imageBytes.load() >> 20,
                      st.bufferBytes.load() >> 20, st.codeBytes.load() >> 10, st.commandBytes.load() >> 10,
                      st.barriersPrimitives.load(), st.barriersFragments.load(), st.barriersFull.load(),
                      st.barriersImageInvalidate.load(), st.copyBuffer.load(), st.copyUpload.load(), st.copyReadback.load(),
-                     st.copyImage.load(), st.copyResolve.load(), st.copyBlit.load(), st.msaaPipelines.load(),
-                     st.msaaAlphaToCoverage.load(), st.msaaPositioned.load(), st.stripRestartDraws.load());
+                     st.copyImage.load(), st.copyResolve.load(), st.copyBlit.load());
 }
 
 #else
@@ -614,13 +407,19 @@ std::string Report() { return {}; }
 
 #endif
 
+size_t MissingGameShaders() {
+  Packages &all = Open();
+  size_t missing = 0;
+  for (size_t i = 0; i < g_shaderCacheEntryCount; ++i)
+    missing += Find(all, g_shaderCacheEntries[i].hash).entry ? 0 : 1;
+  return missing;
+}
+
 bool BoolSpecMask(uint64_t hash, uint32_t mask[8]) {
-  const PackageEntry *e = Find(OpenInstalled(), hash);
-  if (!e)
-    e = Find(Open(), hash);
-  if (!e)
+  const Found found = Find(Open(), hash);
+  if (!found.entry)
     return false;
-  std::memcpy(mask, e->boolMask, sizeof(e->boolMask));
+  std::memcpy(mask, found.entry->boolMask, sizeof(found.entry->boolMask));
   return true;
 }
 

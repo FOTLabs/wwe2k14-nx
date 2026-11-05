@@ -9,21 +9,21 @@
  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
  */
 
-#include <rex/frame_latency.h>  // banjo-nx (2026-10-19)
-#include <chrono>
 #include <atomic>
-#include <algorithm>
-#include <cmath>
+#include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <string>
 #include <vector>
+#include <algorithm>
+#include <cmath>
 
 #include <rex/dbg.h>
 #include <rex/input/device_assignment.h>
 #include <rex/input/flags.h>
 #include <rex/input/input_driver.h>
 #include <rex/input/input_system.h>
+#include <rex/input/read_hook.h>  // sa2-nx (2026-10-20)
 #include <rex/input/mnk/mnk_input_driver.h>
 #include <rex/input/nop/nop_input_driver.h>
 #if REX_PLATFORM_SWITCH
@@ -44,25 +44,13 @@ REXCVAR_DEFINE_STRING(input_backend, "sdl", "Input", "Input backend: sdl, xinput
 #endif
 
 REXCVAR_DEFINE_BOOL(guide_button, false, "Input", "Enable guide button pass-through");
+// sa2-nx (2026-10-20, from banjo-nx's input_script, with the stick and hold times of SA2's PC SA2_AUTO_INPUT): scripted
+// pad input on any platform (the Switch's too: Ryujinx test runs), read from sa2.toml at boot.
 REXCVAR_DEFINE_STRING(input_script, "", "Input",
-                      "Test automation: button presses for user 0 as 'seconds:button,...' counted from the first input "
-                      "poll (buttons A B X Y START BACK UP DOWN LEFT RIGHT LB RB), each held 0.2 s, or as long as "
-                      "'@seconds' after the name says; the sticks pushed all the way with LSUP LSDOWN LSLEFT LSRIGHT "
-                      "and RSUP RSDOWN RSLEFT RSRIGHT (e.g. '30:LSUP@2.5'). While set, user 0 always has a pad "
-                      "connected (works minimized, with no controller). After a '|' the times count from the first "
-                      "time the game lists its saves, and the presses before the '|' stop then, so a title screen "
-                      "that takes longer on one boot can't shift the menu presses")
-    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
-// kameo-nx (2026-11-02): emu2 lost its START in a 46 s host stall, so every later press landed one screen off.
-REXCVAR_DEFINE_INT32(input_script_polls, 0, "Input",
-                     "Test automation with input_script: 0 the script's seconds are the wall clock; N each input poll of "
-                     "user 0 advances them by 1/N s, so the script stops whenever the game stops (a host stall, a long "
-                     "load) and no press falls where no poll can see it")
-    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
-REXCVAR_DEFINE_INT32(input_script_sticks, 0, "Input",
-                     "Test automation with input_script (banjo-nx 2026-10-23): from this many seconds after the first "
-                     "input poll, both analog sticks of user 0 wander at random (a new direction every 1.5 s, eased "
-                     "between them): the left stick moves the player, the right turns the camera. 0: off")
+                      "Test automation: pad input for user 0 as 'seconds:button[:hold seconds],...' counted from the "
+                      "first input poll (wall time). Buttons A B X Y START BACK UP DOWN LEFT RIGHT LB RB LT RT, sticks "
+                      "LX+ LX- LY+ LY- RX+ RX- RY+ RY-; held 0.2 s unless a hold is given. While set, user 0 always "
+                      "has a pad connected (works minimized, with no controller) and reads only the script")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 REXCVAR_DEFINE_BOOL(input_rumble, false, "Input",
                     "Controller vibration (off by default: controllers only get "
@@ -222,8 +210,7 @@ void InputSystem::RefreshDevices() {
   if (changed && assignment_) {
     assignment_->OnDevicesChanged(devices_);
   }
-  // sa2-nx (banjo-nx 2026-10-21): drivers with per-player settings (the Switch's per-player button maps) learn each
-  // device's player.
+  // sa2-nx: drivers with per-player settings (the Switch's per-player button maps) learn each device's player.
   if (changed) {
     for (auto& driver : drivers_) {
       driver->OnDevicesAssigned(devices_);
@@ -240,6 +227,79 @@ InputDriver* InputSystem::DriverForDevice(DeviceId id) {
   return nullptr;
 }
 
+namespace {
+// input_script: the presses, parsed once.
+struct ScriptedPress {
+  double at = 0.0, hold = 0.2;
+  uint16_t buttons = 0;
+  uint8_t lt = 0, rt = 0;
+  int16_t lx = 0, ly = 0, rx = 0, ry = 0;
+};
+const std::vector<ScriptedPress>& InputScript() {
+  static const std::vector<ScriptedPress> presses = [] {
+    std::vector<ScriptedPress> out;
+    const std::string text = REXCVAR_GET(input_script);
+    size_t at = 0;
+    while (at < text.size()) {
+      size_t end = text.find_first_of(",;", at);
+      if (end == std::string::npos) end = text.size();
+      const std::string item = text.substr(at, end - at);
+      at = end + 1;
+      const size_t c1 = item.find(':');
+      if (c1 == std::string::npos) continue;
+      const size_t c2 = item.find(':', c1 + 1);
+      ScriptedPress p;
+      p.at = std::atof(item.substr(0, c1).c_str());
+      const std::string name = item.substr(c1 + 1, c2 == std::string::npos ? std::string::npos : c2 - c1 - 1);
+      if (c2 != std::string::npos) p.hold = std::atof(item.substr(c2 + 1).c_str());
+      static const std::pair<const char*, uint16_t> kButtons[] = {
+          {"UP", 0x0001},   {"DOWN", 0x0002}, {"LEFT", 0x0004}, {"RIGHT", 0x0008}, {"START", 0x0010},
+          {"BACK", 0x0020}, {"LB", 0x0100},   {"RB", 0x0200},   {"A", 0x1000},     {"B", 0x2000},
+          {"X", 0x4000},    {"Y", 0x8000}};
+      bool known = false;
+      for (const auto& [button, bits] : kButtons)
+        if (name == button) p.buttons = bits, known = true;
+      if (name == "LT") p.lt = 0xFF, known = true;
+      if (name == "RT") p.rt = 0xFF, known = true;
+      if (name == "LX+") p.lx = INT16_MAX, known = true;
+      if (name == "LX-") p.lx = -INT16_MAX, known = true;
+      if (name == "LY+") p.ly = INT16_MAX, known = true;
+      if (name == "LY-") p.ly = -INT16_MAX, known = true;
+      if (name == "RX+") p.rx = INT16_MAX, known = true;
+      if (name == "RX-") p.rx = -INT16_MAX, known = true;
+      if (name == "RY+") p.ry = INT16_MAX, known = true;
+      if (name == "RY-") p.ry = -INT16_MAX, known = true;
+      if (known) out.push_back(p);
+    }
+    if (!out.empty()) REXLOG_INFO("input_script: {} presses scripted", out.size());
+    return out;
+  }();
+  return presses;
+}
+// What the script holds now for user 0 (the clock starts at the first poll).
+ScriptedPress ScriptedState() {
+  static const auto start = std::chrono::steady_clock::now();
+  const double now = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+  ScriptedPress s;
+  for (const ScriptedPress& p : InputScript()) {
+    if (now < p.at || now >= p.at + p.hold) continue;
+    s.buttons |= p.buttons;
+    s.lt = std::max(s.lt, p.lt);
+    s.rt = std::max(s.rt, p.rt);
+    if (p.lx) s.lx = p.lx;
+    if (p.ly) s.ly = p.ly;
+    if (p.rx) s.rx = p.rx;
+    if (p.ry) s.ry = p.ry;
+    static double logged = -1.0;
+    if (logged != p.at) {
+      logged = p.at;
+      REXLOG_INFO("input_script: input at {:.1f} s (scripted for {:.1f} s)", now, p.at);
+    }
+  }
+  return s;
+}
+}  // namespace
+
 const DeviceInfo* InputSystem::DeviceInfoFor(DeviceId id) const {
   for (const auto& device : devices_) {
     if (device.id == id) {
@@ -248,149 +308,6 @@ const DeviceInfo* InputSystem::DeviceInfoFor(DeviceId id) const {
   }
   return nullptr;
 }
-
-namespace {
-// input_script: (seconds, buttons) presses, parsed once.
-struct ScriptedPress {
-  double at;
-  uint16_t buttons;
-  double hold = 0.2;
-  // katamari-nx (2026-11-01): a stick pushed all the way (axis 0-3: left x, left y, right x, right y).
-  int axis = -1;
-  int16_t value = 0;
-  bool after_saves = false;  // kameo-nx (2026-11-04): after the '|'
-};
-// kameo-nx (2026-11-04): the game has listed its saves (ContentManager::ListContent, another thread), and the script's
-// clock when the poll thread first saw it.
-std::atomic<bool> g_script_saves_seen{false};
-double g_script_saves_at = -1.0;
-const std::vector<ScriptedPress>& InputScript() {
-  static const std::vector<ScriptedPress> presses = [] {
-    std::vector<ScriptedPress> out;
-    const std::string text = REXCVAR_GET(input_script);
-    const size_t gate = text.find('|');
-    size_t at = 0;
-    while (at < text.size()) {
-      size_t end = text.find_first_of(",|", at);
-      if (end == std::string::npos) end = text.size();
-      const std::string item = text.substr(at, end - at);
-      const bool after_saves = gate != std::string::npos && at > gate;
-      at = end + 1;
-      const size_t colon = item.find(':');
-      if (colon == std::string::npos) continue;
-      const double seconds = std::atof(item.substr(0, colon).c_str());
-      std::string name = item.substr(colon + 1);
-      double hold = 0.2;
-      if (const size_t hold_at = name.find('@'); hold_at != std::string::npos) {
-        hold = std::atof(name.substr(hold_at + 1).c_str());
-        name.resize(hold_at);
-      }
-      static const std::pair<const char*, uint16_t> kButtons[] = {
-          {"UP", 0x0001},    {"DOWN", 0x0002}, {"LEFT", 0x0004}, {"RIGHT", 0x0008}, {"START", 0x0010},
-          {"BACK", 0x0020},  {"LB", 0x0100},   {"RB", 0x0200},   {"A", 0x1000},     {"B", 0x2000},
-          {"X", 0x4000},     {"Y", 0x8000}};
-      for (const auto& [button, bits] : kButtons)
-        if (name == button) out.push_back({seconds, bits, hold, -1, 0, after_saves});
-      static const struct {
-        const char* name;
-        int axis;
-        int16_t value;
-      } kSticks[] = {{"LSLEFT", 0, -32767}, {"LSRIGHT", 0, 32767}, {"LSDOWN", 1, -32767}, {"LSUP", 1, 32767},
-                     {"RSLEFT", 2, -32767}, {"RSRIGHT", 2, 32767}, {"RSDOWN", 3, -32767}, {"RSUP", 3, 32767}};
-      for (const auto& stick : kSticks)
-        if (name == stick.name) out.push_back({seconds, 0, hold, stick.axis, stick.value, after_saves});
-    }
-    if (!out.empty()) REXLOG_INFO("input_script: {} presses scripted", out.size());
-    return out;
-  }();
-  return presses;
-}
-// Seconds since the first input poll (the script's clock), or the polls counted (input_script_polls).
-uint64_t g_script_polls = 0;
-double ScriptSeconds() {
-  static const int32_t polls = REXCVAR_GET(input_script_polls);
-  if (polls > 0) return double(g_script_polls) / double(polls);
-  static const auto start = std::chrono::steady_clock::now();
-  return std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
-}
-// banjo-nx (2026-10-23, input_script_sticks): the sticks' random wander: segment k of 1.5 s eases from target k to
-// target k + 1, each target four values in [-28000, 28000] from a hash of k.
-void ScriptedSticks(X_INPUT_GAMEPAD& pad) {
-  static const int32_t from = REXCVAR_GET(input_script_sticks);
-  if (from <= 0) return;
-  const double t = ScriptSeconds() - double(from);
-  if (t < 0.0) return;
-  static double logged = -1.0;
-  if (logged < 0.0) {
-    logged = t;
-    REXLOG_INFO("input_script: random stick movement from {:.1f} s", ScriptSeconds());
-  }
-  const uint64_t k = uint64_t(t / 1.5);
-  const double f = t / 1.5 - double(k);
-  const double ease = f * f * (3.0 - 2.0 * f);
-  auto target = [](uint64_t segment, uint32_t axis) {
-    uint64_t h = (segment * 4 + axis + 1) * 0x9E3779B97F4A7C15ull;
-    h ^= h >> 31;
-    h *= 0xBF58476D1CE4E5B9ull;
-    h ^= h >> 27;
-    return double(int64_t(h % 56001) - 28000);
-  };
-  int16_t axes[4];
-  for (uint32_t axis = 0; axis < 4; ++axis)
-    axes[axis] = int16_t(target(k, axis) + (target(k + 1, axis) - target(k, axis)) * ease);
-  pad.thumb_lx = axes[0];
-  pad.thumb_ly = axes[1];
-  pad.thumb_rx = axes[2];
-  pad.thumb_ry = axes[3];
-}
-// kameo-nx (2026-11-04): whether a press is held now, by its part of the script.
-bool ScriptPressHeld(const ScriptedPress& press, double now) {
-  if (g_script_saves_at < 0.0 && g_script_saves_seen.load(std::memory_order_relaxed)) {
-    g_script_saves_at = now;
-    REXLOG_INFO("input_script: the game listed its saves at {:.1f} s", now);
-  }
-  if (press.after_saves) {
-    if (g_script_saves_at < 0.0) return false;
-    const double at = g_script_saves_at + press.at;
-    return now >= at && now < at + press.hold;
-  }
-  if (g_script_saves_at >= 0.0 && press.at >= g_script_saves_at) return false;
-  return now >= press.at && now < press.at + press.hold;
-}
-// Buttons the script holds now for user 0 (the clock starts at the first poll).
-uint16_t ScriptedButtons() {
-  const double now = ScriptSeconds();
-  uint16_t buttons = 0;
-  for (const ScriptedPress& press : InputScript()) {
-    if (press.axis < 0 && ScriptPressHeld(press, now)) {
-      buttons |= press.buttons;
-      static double logged = -1.0;
-      if (logged != press.at) {
-        logged = press.at;
-        REXLOG_INFO("input_script: pressing {:04X} at {:.1f} s", press.buttons, now);
-      }
-    }
-  }
-  return buttons;
-}
-// The scripted stick pushes held now (katamari-nx, 2026-11-01); true when one is.
-bool ScriptedStickPushes(X_INPUT_GAMEPAD& pad) {
-  const double now = ScriptSeconds();
-  bool any = false;
-  for (const ScriptedPress& press : InputScript()) {
-    if (press.axis < 0 || !ScriptPressHeld(press, now)) continue;
-    switch (press.axis) {
-      case 0: pad.thumb_lx = press.value; break;
-      case 1: pad.thumb_ly = press.value; break;
-      case 2: pad.thumb_rx = press.value; break;
-      default: pad.thumb_ry = press.value; break;
-    }
-    any = true;
-  }
-  return any;
-}
-}  // namespace
-void InputScriptSavesListed() { g_script_saves_seen.store(true, std::memory_order_relaxed); }
 
 X_RESULT InputSystem::GetCapabilities(uint32_t user_index, uint32_t flags,
                                       X_INPUT_CAPABILITIES* out_caps) {
@@ -429,30 +346,37 @@ X_RESULT InputSystem::GetCapabilities(uint32_t user_index, uint32_t flags,
   return driver->GetDeviceCapabilities(chosen, flags, out_caps);
 }
 
+// sa2-nx (2026-10-20, rex/input/read_hook.h): the app's function called before every controller state read.
+namespace {
+std::atomic<ReadHook> g_read_hook{nullptr};
+}  // namespace
+
+void SetReadHook(ReadHook hook) { g_read_hook.store(hook, std::memory_order_release); }
+
 X_RESULT InputSystem::GetState(uint32_t user_index, X_INPUT_STATE* out_state) {
   SCOPE_profile_cpu_f("hid");
-  // banjo-nx (2026-10-19, input latency): the late input delay (first read after a Swap) and the latency probe.
-  rex::latency::BeforeInputRead();
-  rex::latency::NoteInputRead();
-  if (user_index == 0 && !InputScript().empty()) {  // input_script: only the scripted presses
-    ++g_script_polls;
-    const uint16_t buttons = ScriptedButtons();
+  if (const ReadHook hook = g_read_hook.load(std::memory_order_acquire))
+    hook();  // sa2-nx (2026-10-20): Renut's late input and latency probe (banjo-nx's input latency set)
+  if (user_index == 0 && !InputScript().empty()) {  // input_script: only the scripted input
+    const ScriptedPress s = ScriptedState();
     static uint32_t packet = 1;
-    static uint16_t last = 0;
-    if (buttons != last) {
-      last = buttons;
+    static uint64_t last = 0;
+    const uint64_t now = uint64_t(s.buttons) | uint64_t(s.lt) << 16 | uint64_t(s.rt) << 24 |
+                         uint64_t(uint16_t(s.lx)) << 32 | uint64_t(uint16_t(s.ly)) << 48;
+    if (now != last) {
+      last = now;
       ++packet;
     }
     if (out_state) {
       std::memset(out_state, 0, sizeof(*out_state));
       out_state->packet_number = packet;
-      out_state->gamepad.buttons = buttons;
-      ScriptedSticks(out_state->gamepad);  // banjo-nx (2026-10-23)
-      static bool was_pushed = false;
-      const bool pushed = ScriptedStickPushes(out_state->gamepad);
-      if (REXCVAR_GET(input_script_sticks) > 0 || pushed || was_pushed)
-        out_state->packet_number = ++packet;  // the sticks change at every read (and once more on release)
-      was_pushed = pushed;
+      out_state->gamepad.buttons = s.buttons;
+      out_state->gamepad.left_trigger = s.lt;
+      out_state->gamepad.right_trigger = s.rt;
+      out_state->gamepad.thumb_lx = s.lx;
+      out_state->gamepad.thumb_ly = s.ly;
+      out_state->gamepad.thumb_rx = s.rx;
+      out_state->gamepad.thumb_ry = s.ry;
     }
     return X_ERROR_SUCCESS;
   }
@@ -546,7 +470,7 @@ X_RESULT InputSystem::GetKeystroke(uint32_t user_index, uint32_t flags,
   if ((user_index == 0 || user_index == 0xFF) && !InputScript().empty()) {
     // input_script: menus read key events; one down / up event per change of the scripted buttons.
     static uint16_t reported = 0;
-    const uint16_t buttons = ScriptedButtons();
+    const uint16_t buttons = ScriptedState().buttons;
     const uint16_t changed = uint16_t(buttons ^ reported);
     if (!changed) return X_ERROR_EMPTY;
     static const std::pair<uint16_t, uint16_t> kKeys[] = {

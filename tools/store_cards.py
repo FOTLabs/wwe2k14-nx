@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
-"""banjo-nx (2026-10-19, CPU proposal 1 of docs/cpu-codegen-proposals-2026-10-19.md): the store cards.
+"""banjo-nx (2026-10-19, CPU proposal 1 of its docs/cpu-codegen-proposals-2026-10-19.md): the store cards. Taken into
+sa2-nx on 2026-10-20 (credit: banjo-nx), with --hot for SA2's layout: the localized copies are in app/generated/hot,
+next to the two trees (default, data_dll), each tree with its own sa2_pch.h.
 
 Renut keeps converted copies of the game's vertex and index data and, with banjo_renut_exact_streams, proves each copy
 by hashing its guest bytes again at its first use after every kick (16 MB a frame in gameplay, a quarter of the render
@@ -25,7 +27,7 @@ The inline memcpy / memset of tools/inline_memcalls.py need no cards: they never
 ranges themselves, as do the other host writers of guest memory.
 
 REX_STORE_CARDS_OFF (compile time) makes every card a no-op. Idempotent; --restore puts the plain forms back.
-  python tools/store_cards.py --gen app/generated [--restore] [--check]
+  python tools/store_cards.py --gen app/generated/default [--hot app/generated/hot | --hot -] [--restore] [--check]
 """
 import argparse
 import glob
@@ -168,21 +170,23 @@ def restore_text(text):
     return text
 
 
-def files(gen):
+def files(gen, hot):
+    hot = os.path.join(gen, 'hot') if hot is None else hot
     return (sorted(glob.glob(os.path.join(gen, '*_recomp.*.cpp'))) +
-            sorted(glob.glob(os.path.join(gen, 'hot', 'n_*.h'))))
+            ([] if hot == '-' else sorted(glob.glob(os.path.join(hot, 'n_*.h')))))
 
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--gen', required=True, help='generated folder (*_recomp.N.cpp, hot/ and *_pch.h)')
+    ap.add_argument('--hot', help="the localized copies' folder (default: <gen>/hot; '-': none)")
     ap.add_argument('--restore', action='store_true', help='put the plain stores back (and drop the macros)')
     ap.add_argument('--check', action='store_true', help='count only, write nothing')
     a = ap.parse_args()
     counts = {k: 0 for k in ('REX_STORE_D', 'REX_STORE', 'REX_STVLX', 'REX_STVRX', 'REX_MM_STORE', 'BANJO_HOT',
                              'vector', 'dcbz', 'cas', 'stack')}
     changed = 0
-    for path in files(a.gen):
+    for path in files(a.gen, a.hot):
         text = open(path, encoding='utf-8').read()
         base = restore_text(text)
         if a.restore:

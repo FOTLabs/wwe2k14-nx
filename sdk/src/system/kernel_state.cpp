@@ -9,10 +9,10 @@
  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
  */
 
-#include <atomic>
 #include <chrono>
 #include <cstring>
 #include <filesystem>
+#include <map>
 #include <string>
 
 #include <fmt/format.h>
@@ -28,6 +28,7 @@
 #include <rex/kernel/xboxkrnl/threading.h>
 #include <rex/system/kernel_module.h>
 #include <rex/system/kernel_state.h>
+#include <rex/system/static_modules.h>
 #include <rex/system/function_dispatcher.h>
 #include <chrono>
 #include <thread>
@@ -764,15 +765,19 @@ object_ref<UserModule> KernelState::LoadUserModule(const std::string_view raw_na
     }
 
     rex::platform::DynamicLibrary library_local;
-    if (!library_local.Load(std::filesystem::path(recomp->shared_lib_name),
-                            rex::platform::SymbolResolution::kImmediate)) {
+    // A module linked into the executable (no dynamic loading, e.g. an NRO) registered its entry points.
+    const StaticModuleEntry* static_module = FindStaticModule(recomp->shared_lib_name.c_str());
+    if (!static_module && !library_local.Load(std::filesystem::path(recomp->shared_lib_name),
+                                              rex::platform::SymbolResolution::kImmediate)) {
       REXSYS_ERROR("Failed to load shared library for module '{}'", recomp->pe_name);
     } else {
-      auto register_func = reinterpret_cast<runtime::FunctionDispatcher::RegisterFn>(
-          library_local.GetRawSymbol("ReXModule_Register"));
       using GetImageInfoFn = const rex::PPCImageInfo* (*)();
-      auto get_image_info =
-          reinterpret_cast<GetImageInfoFn>(library_local.GetRawSymbol("ReXModule_GetImageInfo"));
+      auto register_func = static_module ? static_module->register_fn
+                                         : reinterpret_cast<runtime::FunctionDispatcher::RegisterFn>(
+                                               library_local.GetRawSymbol("ReXModule_Register"));
+      auto get_image_info = static_module ? static_module->get_image_info
+                                          : reinterpret_cast<GetImageInfoFn>(
+                                                library_local.GetRawSymbol("ReXModule_GetImageInfo"));
       if (!register_func) {
         REXSYS_ERROR("ReXModule_Register not found in '{}'", recomp->shared_lib_name);
       } else if (!get_image_info) {
@@ -1143,16 +1148,10 @@ void KernelState::CompleteOverlapped(uint32_t overlapped_ptr, X_RESULT result) {
 void KernelState::CompleteOverlappedEx(uint32_t overlapped_ptr, X_RESULT result,
                                        uint32_t extended_error, uint32_t length) {
   auto ptr = memory()->TranslateVirtual(overlapped_ptr);
-  // The result is written last. A game polling it may read the length and free the structure as soon
-  // as it stops saying pending, so nothing of the structure is touched after that, and everything it
-  // reads next is already there. Kameo polls its content operations this way (sub_82106030).
-  const X_HANDLE event_handle = XOverlappedGetEvent(ptr);
-  const uint32_t routine = XOverlappedGetCompletionRoutine(ptr);
-  const X_HANDLE thread_handle = routine ? XOverlappedGetContext(ptr) : 0;
+  XOverlappedSetResult(ptr, result);
   XOverlappedSetExtendedError(ptr, extended_error);
   XOverlappedSetLength(ptr, length);
-  std::atomic_thread_fence(std::memory_order_release);
-  XOverlappedSetResult(ptr, result);
+  X_HANDLE event_handle = XOverlappedGetEvent(ptr);
   if (event_handle) {
     auto ev = object_table()->LookupObject<XEvent>(event_handle);
     assert_not_null(ev);
@@ -1160,10 +1159,12 @@ void KernelState::CompleteOverlappedEx(uint32_t overlapped_ptr, X_RESULT result,
       ev->Set(0, false);
     }
   }
-  if (routine) {
+  if (XOverlappedGetCompletionRoutine(ptr)) {
+    X_HANDLE thread_handle = XOverlappedGetContext(ptr);
     auto thread = object_table()->LookupObject<XThread>(thread_handle);
     if (thread) {
       // Queue APC on the thread that requested the overlapped operation.
+      uint32_t routine = XOverlappedGetCompletionRoutine(ptr);
       thread->EnqueueApc(routine, result, length, overlapped_ptr);
     }
   }
@@ -1406,6 +1407,26 @@ const char* KernelState::GetOrCreateFiberName(uint32_t guest_addr, const char* t
   const char* ptr = buf.get();
   fiber_name_pool_.emplace(guest_addr, std::move(buf));
   return ptr;
+}
+
+}  // namespace rex::system
+
+namespace rex::system {
+namespace {
+std::map<std::string, StaticModuleEntry>& StaticModules() {
+  static std::map<std::string, StaticModuleEntry> modules;
+  return modules;
+}
+}  // namespace
+
+void RegisterStaticModule(const char* shared_lib_name, runtime::FunctionDispatcher::RegisterFn register_fn,
+                          const PPCImageInfo* (*get_image_info)()) {
+  StaticModules()[shared_lib_name] = StaticModuleEntry{register_fn, get_image_info};
+}
+
+const StaticModuleEntry* FindStaticModule(const char* shared_lib_name) {
+  const auto it = StaticModules().find(shared_lib_name);
+  return it == StaticModules().end() ? nullptr : &it->second;
 }
 
 }  // namespace rex::system

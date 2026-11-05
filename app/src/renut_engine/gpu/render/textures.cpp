@@ -5,7 +5,6 @@
 
 #include <algorithm>
 #include <bit>
-#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <mutex>
@@ -21,19 +20,13 @@
 #include "renut_engine/gpu/d3d/d3d.h"
 #include "renut_engine/gpu/guest/guest_memory.h"
 #include "renut_engine/gpu/log.h"
-
-#include <atomic>
 #include "renut_engine/gpu/render/draw.h"
 #include "renut_engine/gpu/render/graphics_options.h"
 #include "renut_engine/gpu/backend/video.h"
+
 #include <rex/cvar.h>
 
-// kameo-nx (2026-11-04): ReadLevel.
-REXCVAR_DEFINE_BOOL(banjo_renut_dxn_swap, true, "Banjo/Enhancements",
-                    "Swap the two BC4 halves of each DXN block on upload, as RePowered does: Xenos orders them the other "
-                    "way round from BC5, which transposes X and Y of every normal map. Changes the lighting on normal-mapped "
-                    "surfaces. Off keeps them as they are")
-    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DECLARE(bool, sa2_renut_direct_resolve_mips);  // sa2-nx (2026-10-28): render/draw.cpp
 
 namespace renut::gpu {
 
@@ -82,11 +75,6 @@ std::unordered_map<u32, HostTexture *> g_depth_words;
 // textures are views of memory, and a game may resolve through one header and
 // sample the same memory through another.
 std::unordered_map<u32, HostTexture *> g_resolve_targets;
-// kameo-nx (2026-11-02): where each resolve destination lives, by the data it holds (fetch dwords 1 and 2: memory, format,
-// endianness, size). Kameo resolves depth and then colour into one page every frame (0FDED096 and 0FDED086), through a new
-// temporary header each time, so g_resolve_targets' one entry a page was never the one wanted and every resolve made a
-// target: 3,367 of them, 11.8 GB, in five minutes of the first level.
-std::unordered_map<uint64_t, u32> g_resolve_homes;
 std::unordered_map<uint64_t, uint32_t> g_samplers;  // sampler key -> slot
 std::vector<std::unique_ptr<plume::RenderSampler>> g_sampler_objects;
 uint64_t g_frame = 1;
@@ -287,7 +275,7 @@ uint64_t SampleHash(const TextureFetch &fetch, HostTexture &t) {
 
 // Fingerprint of every guest byte of a texture, for the CPU-written linear
 // ones, whose writes land anywhere: N&B's font cache (FontCache.cpp,
-// sub_82BEB798) inflates each new glyph into its cell of a 1920x1920 texture
+// sub_82B8F848) inflates each new glyph into its cell of a 1920x1920 texture
 // between D3DLineTexture_LockRect and D3DArrayTexture_UnlockRect.
 uint64_t ContentHash(const TextureFetch &fetch, HostTexture &t) {
   KnowGuestExtent(fetch, t);
@@ -372,10 +360,6 @@ void ReadLevel(const TextureFormatInfo &info, const TextureFetch &fetch, const L
   const u32 endian = fetch.Endian();
   const bool is_3d = fetch.Dimension() == TextureDimension::Tex3D;
   const uint32_t run = is_3d ? 1 : TiledRunBlocks(bpb_log2);
-  // kameo-nx (2026-11-04, from Kameo: RePowered's texture_upload.cpp: MIT, THIRD_PARTY_NOTICES.md): Xenos DXN orders the two
-  // BC4 halves of each block the other way round from BC5, which transposes X and Y of every normal map.
-  static const bool dxn_swap_on = REXCVAR_GET(banjo_renut_dxn_swap);
-  const bool dxn_swap = dxn_swap_on && fetch.Format() == GpuTextureFormat::FmtDXN && gbpb == 16;
 
   std::vector<uint8_t> row(size_t(blocks_w) * gbpb);
   for (uint32_t z = 0; z < depth; ++z) {
@@ -398,15 +382,6 @@ void ReadLevel(const TextureFormatInfo &info, const TextureFetch &fetch, const L
         std::memcpy(row.data(), src.base + offset, row.size());
       }
       SwapEndian(endian, row.data(), row.data(), row.size());
-      if (dxn_swap) [[unlikely]] {
-        for (size_t b = 0; b < size_t(blocks_w) * 16; b += 16) {
-          uint64_t first, second;
-          std::memcpy(&first, row.data() + b, 8);
-          std::memcpy(&second, row.data() + b + 8, 8);
-          std::memcpy(row.data() + b, &second, 8);
-          std::memcpy(row.data() + b + 8, &first, 8);
-        }
-      }
       uint8_t *out = dst + size_t(z) * dst_slice_pitch + size_t(y) * dst_row_pitch;
       if (info.conversion == TexelConversion::Copy)
         std::memcpy(out, row.data(), size_t(blocks_w) * hbpb);
@@ -433,7 +408,8 @@ std::vector<PendingFill> g_pending_fills;
 // Records the copies of every level into 't'. The guest data is read now, or
 // when the command list is submitted if 'defer_read'.
 bool Upload(HostTexture &t, const TextureFetch &fetch, bool defer_read) {
-  FlushResolveMipsLocked(t);  // banjo-nx (2026-10-28, banjo_renut_lazy_resolve_mips): from the level 0 the resolves left
+  FlushResolveMipsLocked(t);  // sa2-nx (2026-10-28, sa2_renut_lazy_resolve_mips): from the level 0 the resolves left
+  ColourHandOverForgetLocked(t);  // sa2-nx (2026-10-28, sa2_renut_colour_handover): its content is the upload's now
   // banjo-nx (2026-10-19, render-thread proposal 1): the interval the guest bytes are read in: now, or at the next
   // kick's flush (FlushTextureFillsLocked, right after FlushVertexFillsLocked starts a new interval; a later one is
   // only more cautious).
@@ -546,8 +522,6 @@ bool Create(HostTexture &t, const TextureFetch &fetch, bool render_target,
             plume::RenderFormat rt_format, bool swap_red_blue = false, RenderScale scale = {},
             bool host_levels = false) {
   ++g_texture_epoch;  // banjo-nx (CPU proposal 2)
-  t.base_page = fetch.BasePage();  // banjo-nx (2026-10-27)
-  BumpTextureBindings(t);
   u32 width, height, depth;
   fetch.Size(width, height, depth);
   t.dimension = HostDimension(fetch);
@@ -557,7 +531,7 @@ bool Create(HostTexture &t, const TextureFetch &fetch, bool render_target,
   t.height = height;
   t.depth = depth;
   t.scale = scale;
-  // No more levels than the size has (GetMaxMipLevels, 0x8263DC20).
+  // No more levels than the size has (GetMaxMipLevels, 0x826554B8).
   const u32 largest = std::max({width, height, fetch.Dimension() == TextureDimension::Tex3D ? depth : 1u});
   const u32 size_levels = 32 - u32(std::countl_zero(largest));
   t.mip_levels = render_target ? 1 : std::min(fetch.MaxMipLevel() + 1, size_levels);
@@ -573,9 +547,8 @@ bool Create(HostTexture &t, const TextureFetch &fetch, bool render_target,
   const uint32_t w = scale.Size((t.width + bs - 1) / bs * bs);
   const uint32_t h = scale.Size((t.height + bs - 1) / bs * bs);
   t.extra_levels = 0;
-  // banjo-nx (2026-10-21, banjo_renut_host_mips): off, no host levels at all (as at 1x and below).
   if (render_target && host_levels && t.dimension == TextureDimension::Tex2D &&
-      State().texture_mip_ps && banjo::renut_gpu::HostMipsOn()) {
+      State().texture_mip_ps) {
     // No more than the host size has.
     const uint32_t host_levels_max = 32 - uint32_t(std::countl_zero(std::max(w, h)));
     t.extra_levels = std::min(ExtraLevels(scale), host_levels_max - 1);
@@ -609,15 +582,6 @@ bool Create(HostTexture &t, const TextureFetch &fetch, bool render_target,
   }
   if (render_target)
     desc.flags |= plume::RenderTextureFlag::RENDER_TARGET;
-  // banjo-nx (2026-10-20): whether the game uses stacked (2D array) or volume textures at all, once each (SASRT's
-  // deko3d findings: plume's 2D view of a 2D array, and 3D images; docs/deko3d-port-faq.md).
-  if (t.dimension == TextureDimension::Tex3D) {
-    static std::atomic<bool> logged_stacked{false}, logged_volume{false};
-    std::atomic<bool> &logged = t.stacked ? logged_stacked : logged_volume;
-    if (!logged.exchange(true, std::memory_order_relaxed))
-      RGPU_INFO("[textures] first {} texture: {}x{}x{}, {} levels, host format {}",
-                t.stacked ? "stacked (2D array)" : "volume (3D)", w, h, t.depth, t.mip_levels, int(format));
-  }
   t.host_format = format;
   t.alloc_width = w;
   t.alloc_height = h;
@@ -657,10 +621,10 @@ void MaskedDesc(const TextureFetch &fetch, u32 out[6]) {
 }
 
 void Retire(HostTexture &t) {
-  t.mips_pending = false;  // banjo-nx (2026-10-28, banjo_renut_lazy_resolve_mips): nothing reads them now
   ++g_texture_epoch;  // banjo-nx (CPU proposal 2)
-  BumpTextureBindings(t);  // banjo-nx (2026-10-27)
   DepthHandOverForgetLocked(t);  // banjo-nx (2026-10-19, banjo_deko3d_depth_handover)
+  ColourHandOverForgetLocked(t);  // sa2-nx (2026-10-28, sa2_renut_colour_handover)
+  t.mips_pending = false;  // sa2-nx (2026-10-28, sa2_renut_lazy_resolve_mips): nothing reads them now
   if (t.slot != UINT32_MAX && t.slot != kInvalidDescriptor)
     Video::FreeTextureSlotLocked(t.slot);
   t.slot = UINT32_MAX;
@@ -673,6 +637,20 @@ void Retire(HostTexture &t) {
     Video::FreeTextureSlotLocked(t.level0_slot);
   t.level0_slot = UINT32_MAX;
   Video::RetireLocked(std::move(t.level0_view));
+  // sa2-nx (2026-10-28, sa2_renut_direct_resolve_mips): the levels' own views and framebuffers.
+  for (uint32_t slot : t.level_sample_slots)
+    if (slot != UINT32_MAX && slot != kInvalidDescriptor)
+      Video::FreeTextureSlotLocked(slot);
+  t.level_sample_slots.clear();
+  for (auto &v : t.level_sample_views)
+    Video::RetireLocked(std::move(v));
+  t.level_sample_views.clear();
+  for (auto &f : t.level_framebuffers)
+    Video::RetireLocked(std::move(f));
+  t.level_framebuffers.clear();
+  for (auto &v : t.level_target_views)
+    Video::RetireLocked(std::move(v));
+  t.level_target_views.clear();
   Video::RetireLocked(std::move(t.copy_framebuffer));  // banjo-nx (2026-10-18)
   Video::RetireLocked(std::move(t.view));
   Video::RetireLocked(std::move(t.texture));
@@ -688,10 +666,8 @@ void Retire(HostTexture &t) {
     t.words.reset();
     std::erase_if(g_depth_words, [&t](const auto &entry) { return entry.second == &t; });
   }
-  if (t.render_target) {
+  if (t.render_target)
     std::erase_if(g_resolve_targets, [&t](const auto &entry) { return entry.second == &t; });
-    std::erase_if(g_resolve_homes, [&t](const auto &entry) { return entry.second == t.guest_va; });
-  }
 }
 
 // Two descriptions of the same data: the same memory, format, endianness, size
@@ -705,25 +681,12 @@ bool SameData(const u32 a[6], const u32 b[6]) {
 // The resolve destination another header wrote this texture's memory through,
 // when it holds the same data (SameData). Only the GPU has what the resolve
 // wrote.
-HostTexture *ResolveHome(const u32 desc[6]) {
-  auto it = g_resolve_homes.find(uint64_t(desc[1]) << 32 | desc[2]);
-  if (it == g_resolve_homes.end())
-    return nullptr;
-  auto found = g_textures.find(it->second);
-  if (found == g_textures.end() || !found->second || !found->second->render_target || !found->second->texture ||
-      !SameData(found->second->desc, desc))
-    return nullptr;
-  return found->second.get();
-}
-
 HostTexture *ResolvedAlias(u32 texture_va, const TextureFetch &fetch, const u32 desc[6]) {
   auto it = g_resolve_targets.find(fetch.BasePage());
   if (it == g_resolve_targets.end())
     return nullptr;
   HostTexture *resolved = it->second;
-  if (!SameData(resolved->desc, desc))
-    resolved = ResolveHome(desc);  // kameo-nx: the page's other resolve destination
-  if (!resolved || resolved->guest_va == texture_va || !resolved->texture)
+  if (resolved->guest_va == texture_va || !resolved->texture)
     return nullptr;
   return SameData(resolved->desc, desc) ? resolved : nullptr;
 }
@@ -783,7 +746,7 @@ uint32_t WordsViewSlot(HostTexture &t, HostTexture &source, u32 swizzle) {
 void CopyDepthWords(HostTexture &t, HostTexture &source) {
   if (t.copied_resolve == source.resolves)
     return;
-  FlushResolveMipsLocked(t);  // banjo-nx (2026-10-28, banjo_renut_lazy_resolve_mips)
+  FlushResolveMipsLocked(t);  // sa2-nx (2026-10-28, sa2_renut_lazy_resolve_mips)
   ++g_texture_epoch;  // banjo-nx (CPU proposal 2)
   plume::RenderCommandList *cmd = State().command_list;
   TransitionTextureLocked(source.words.get(), plume::RenderTextureLayout::COPY_SOURCE);
@@ -817,20 +780,9 @@ HostTexture *ResolveTarget(u32 texture_va, plume::RenderFormat format, RenderSca
   u32 desc[6];
   MaskedDesc(fetch, desc);
 
-  // kameo-nx (2026-11-02): Kameo builds a new header for a resolve destination every frame (a temporary at a new address,
-  // over the same memory). A destination is its data: another header of it takes the target that data already has
-  // (RePowered's ResolveKey is the address, format and size too).
-  if (HostTexture *home = ResolveHome(desc)) {
-    texture_va = home->guest_va;
-    std::memcpy(desc, home->desc, sizeof(desc));
-  }
-
   auto &slot = TextureSlot(texture_va);
-  // banjo-nx (2026-10-28, night_gpu5, dynamic resolution steps): a destination of a settable code made at another
-  // height of it (render/surfaces.cpp CodeForHeightLocked) is made again: its size is the old height's.
   if (slot && (!slot->render_target || std::memcmp(slot->desc, desc, sizeof(desc)) != 0 ||
-               !slot->texture || slot->host_format != format || slot->scale != scale ||
-               slot->alloc_width != scale.Size(slot->width) || slot->alloc_height != scale.Size(slot->height))) {
+               !slot->texture || slot->host_format != format || slot->scale != scale)) {
     Retire(*slot);
     slot.reset();
   }
@@ -838,12 +790,6 @@ HostTexture *ResolveTarget(u32 texture_va, plume::RenderFormat format, RenderSca
     slot = std::make_unique<HostTexture>();
     slot->guest_va = texture_va;
     std::memcpy(slot->desc, desc, sizeof(desc));
-    {
-      static uint32_t logged = 0;  // kameo-nx: what the game resolves into
-      if (logged++ < 48)
-        RGPU_INFO("[kameo] resolve destination {:08X} page {:08X} frame {}: desc {:08X} {:08X} {:08X} {:08X} {:08X} {:08X}",
-                  texture_va, fetch.BasePage(), g_frame, desc[0], desc[1], desc[2], desc[3], desc[4], desc[5]);
-    }
     // A depth destination has one component, which the swizzle places.
     if (!Create(*slot, fetch, true, format, !depth && (fetch.Swizzle() & 7) != 0, scale, !depth)) {
       RGPU_ERROR("Resolve destination {:08X}: {}x{} target creation failed", texture_va,
@@ -861,12 +807,10 @@ HostTexture *ResolveTarget(u32 texture_va, plume::RenderFormat format, RenderSca
   slot->gpu_written = true;
   slot->uploaded = true;
   slot->used_frame = g_frame;
-  g_resolve_homes[uint64_t(desc[1]) << 32 | desc[2]] = texture_va;
   HostTexture *&entry = g_resolve_targets[fetch.BasePage()];
   if (entry != slot.get()) {
     entry = slot.get();
     ++g_texture_epoch;  // banjo-nx (2026-10-19, render-thread proposal 3): ResolvedAlias's answer changes
-    BumpTexturePage(fetch.BasePage());  // banjo-nx (2026-10-27)
   }
   return slot.get();
 }
@@ -903,7 +847,7 @@ void ApplyUnlocksLocked() {
 // 7 MB every frame still cost more than half a millisecond. How a texture
 // changes decides how it is checked, once per frame it is bound:
 // - Lock-driven: the game writes it between a Lock and D3D::UnlockResource
-//   (the font cache, sub_82BEB798). An unlock uploads; the content is watched
+//   (the font cache, sub_82B8F848). An unlock uploads; the content is watched
 //   for kUnlockWatchFrames after one, and checked every kLinearVerifyFrames
 //   for a write that went around the unlock (which ends lock-driven).
 // - Dynamic: changed at kDynamicChanges checks in a row (the XMV logo movies,
@@ -1011,11 +955,6 @@ void EvictIdleTexturesLocked() {
 // backstop above stays (85 % of the budget, 600 frames), sized for a PC's video memory.
 constexpr uint64_t kColdCheckFrames = 32;
 constexpr uint64_t kColdFrames = 120;
-// banjo-nx (2026-10-22): with less than half the reserve left the check comes every second of wall time whatever the
-// frame rate (the town's load ran at 0.5-4 fps on the console: 32 frames were 8-60 s, and the heap ran out first), and
-// a texture is cold after kColdFramesUrgent frames (still more than the 2 frames in flight).
-constexpr uint64_t kColdFramesUrgent = 8;
-bool g_memory_pressure = false;  // the last check found less than the reserve left
 
 void EvictColdTexturesLocked(uint64_t reserve) {
   const bool slots = Video::TextureSlotsInUseLocked() >= kEvictPressureSlots;
@@ -1031,17 +970,15 @@ void EvictColdTexturesLocked(uint64_t reserve) {
     if (!budget)
       return;
     left = budget > used ? budget - used : 0;
-    g_memory_pressure = left < reserve;
     if (left >= reserve)
       return;
   }
-  const uint64_t cold_frames = !slots && left < reserve / 2 ? kColdFramesUrgent : kColdFrames;
   const bool keep_gpu_written = banjo::renut_gpu::KeepGpuWritten();
   std::vector<u32> cold;
   for (const auto &[va, t] : g_textures) {
     if (t && t->gpu_written && keep_gpu_written)
       continue;
-    const uint64_t limit = t && t->gpu_written ? kEvictIdleGpuFrames : cold_frames;
+    const uint64_t limit = t && t->gpu_written ? kEvictIdleGpuFrames : kColdFrames;
     if (!t || g_frame - t->used_frame >= limit)
       cold.push_back(va);
   }
@@ -1067,7 +1004,6 @@ void EvictColdTexturesLocked(uint64_t reserve) {
 uint64_t g_texture_frame = 1;  // banjo-nx (2026-10-19): g_frame, read inline by TextureFrameLocked
 
 uint64_t g_texture_epoch = 1;  // banjo-nx (2026-10-19, CPU proposal 2)
-uint64_t g_layout_epoch = 1;   // banjo-nx (2026-10-26): see textures.h
 uint64_t g_depth_epoch = 1;    // banjo-nx (2026-10-19, render-thread proposal 3)
 
 void AdvanceTextureFrameLocked() {
@@ -1076,19 +1012,9 @@ void AdvanceTextureFrameLocked() {
   ApplyUnlocksLocked();
   if (g_frame % kEvictCheckFrames == 0)
     EvictIdleTexturesLocked();
-  // banjo-nx: banjo_renut_memory_policy. Every kColdCheckFrames frames, and under pressure every second.
-  if (const uint64_t reserve = banjo::renut_gpu::TextureReserveBytes(); reserve) {
-    static std::chrono::steady_clock::time_point last;
-    bool due = g_frame % kColdCheckFrames == 0;
-    if (!due && g_memory_pressure) {
-      const auto now = std::chrono::steady_clock::now();
-      due = now - last >= std::chrono::seconds(1);
-    }
-    if (due) {
-      last = std::chrono::steady_clock::now();
-      EvictColdTexturesLocked(reserve);
-    }
-  }
+  // banjo-nx: banjo_renut_memory_policy.
+  if (const uint64_t reserve = banjo::renut_gpu::TextureReserveBytes(); reserve && g_frame % kColdCheckFrames == 0)
+    EvictColdTexturesLocked(reserve);
 }
 
 void ReleaseHostTexturesInMemoryLocked(u32 physical, u32 size) {
@@ -1148,7 +1074,6 @@ bool ReadOnlyLayout(plume::RenderTextureLayout layout) {
 void TransitionTextureLocked(HostTexture *texture, plume::RenderTextureLayout layout) {
   if (!texture || !texture->texture || texture->layout == layout)
     return;
-  ++g_layout_epoch;  // banjo-nx (2026-10-26)
   if (IsDeko3D() && banjo::renut_gpu::Deko3DBarrierLeanOn() && ReadOnlyLayout(texture->layout) &&
       ReadOnlyLayout(layout)) {
     texture->layout = layout;
@@ -1175,11 +1100,6 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
   if (!header)
     return binding;
   TextureFetch fetch = TextureFetch::FromHeader(header->Format);
-  // kameo-nx (2026-11-03, banjo_renut_fetch3d_on_2d): FillTextures marks a 2D fetch stacked for a shader that reads it through
-  // tfetch3D: a host texture of its own (a header can be sampled both ways), reached by the 3D table's stacked path.
-  const bool as_stacked = device_fetch.Stacked() && !fetch.Stacked() && fetch.IsTexture();
-  if (as_stacked)
-    fetch.dword[1] |= 1u << 10;
   // SetTexture copied the header into the device's fetch constant. A header
   // that no longer matches it was a temporary the game has overwritten since
   // (a command buffer runs after its recording thread's stack moved on); the
@@ -1237,15 +1157,12 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
     }
   }
   const u32 swizzle = fetch.Swizzle();
-  // banjo-nx (2026-10-20, SASRT's finding): Renut does not apply the fetch constant's exponent adjust (the result times
-  // 2^adjust). Counted, so a log shows whether the game uses it (the "[renut] exponent adjust" line).
-  if (const int adjust = fetch.ExpAdjust())
-    banjo::renut_gpu::CountExpAdjust(adjust);
   if (HostTexture *resolved = ResolvedAlias(texture_va, fetch, desc)) {
     resolved->used_frame = g_frame;
     if (resolved->words)
       banjo::renut_gpu::CountDepthFloatSampled();  // banjo-nx (2026-10-18): a depth resolve's float target sampled
-    FlushResolveMipsLocked(*resolved);  // banjo-nx (2026-10-28, banjo_renut_lazy_resolve_mips)
+    ColourHandOverBeforeReadLocked(*resolved);  // sa2-nx (2026-10-28, sa2_renut_colour_handover)
+    FlushResolveMipsLocked(*resolved);  // sa2-nx (2026-10-28, sa2_renut_lazy_resolve_mips)
     TransitionTextureLocked(resolved, plume::RenderTextureLayout::SHADER_READ);
     if (fx) {
       fx->transition[0] = resolved;
@@ -1260,12 +1177,18 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
       if (handed != UINT32_MAX)
         binding.slot = handed;
     }
+    if (resolved->colour_from || resolved->colour_current) {  // sa2-nx (2026-10-28, sa2_renut_colour_handover)
+      const uint32_t handed = ColourHandOverSlotLocked(
+          *resolved, SwizzleMapping(swizzle, resolved->view_swap_red_blue, resolved->host_format), fx);
+      if (handed != UINT32_MAX)
+        binding.slot = handed;
+    }
     binding.stacked = resolved->stacked;
     binding.scale = resolved->scale;
     binding.lod_scale = resolved->extra_levels ? resolved->scale : RenderScale{};
     return binding;
   }
-  auto &slot = TextureSlot(as_stacked ? texture_va | 1 : texture_va);
+  auto &slot = TextureSlot(texture_va);
   // A resolve destination sampled through a fetch constant that differs from
   // its header only in fields that leave the data alone (the mip range, say)
   // keeps what the resolve wrote.
@@ -1390,14 +1313,14 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
                   g_frame, texture_va, t.width, t.height, u32(fetch.Format()), fetch.Tiled() ? ", tiled" : "");
     }
   }
-  FlushResolveMipsLocked(t);  // banjo-nx (2026-10-28, banjo_renut_lazy_resolve_mips)
+  ColourHandOverBeforeReadLocked(t);  // sa2-nx (2026-10-28, sa2_renut_colour_handover)
+  FlushResolveMipsLocked(t);  // sa2-nx (2026-10-28, sa2_renut_lazy_resolve_mips)
   TransitionTextureLocked(&t, plume::RenderTextureLayout::SHADER_READ);
   if (t.words)
     banjo::renut_gpu::CountDepthFloatSampled();  // banjo-nx (2026-10-18): a depth resolve's float target sampled
   if (fx) {
     fx->transition[0] = &t;
     fx->float_sampled = t.words != nullptr;
-    fx->slot_texture = !depth_source;  // banjo-nx (2026-10-27): RefreshBindingLocked's
   }
   binding.dimension = t.dimension;
   binding.slot = SlotForSwizzle(t, swizzle);
@@ -1408,96 +1331,39 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
     if (handed != UINT32_MAX)
       binding.slot = handed;
   }
+  if (t.colour_from || t.colour_current) {  // sa2-nx (2026-10-28, sa2_renut_colour_handover)
+    const uint32_t handed = ColourHandOverSlotLocked(
+        t, SwizzleMapping(swizzle, t.view_swap_red_blue, t.host_format), fx);
+    if (handed != UINT32_MAX)
+      binding.slot = handed;
+  }
   binding.stacked = t.stacked;
   binding.scale = t.scale;
   binding.lod_scale = t.extra_levels ? t.scale : RenderScale{};
   return binding;
 }
 
-uint32_t g_texture_page_epochs[kTextureEpochBuckets] = {};  // banjo-nx (2026-10-27): textures.h
-uint64_t g_texture_bind_gen = 1;  // banjo-nx (2026-10-27, Phase A): textures.h
-uint32_t g_texture_va_epochs[kTextureEpochBuckets] = {};
-
-bool RefreshBindingLocked(u32 texture_va, const TextureFetch &device_fetch, const BindEffects &fx) {
-  HostTexture *t = fx.transition[0];
-  if (!t || fx.depth_source || fx.words_viewed || fx.handover_surface || fx.handover_image || fx.transition[1])
-    return false;
-  t->used_frame = g_frame;
-  // A resolve's alias, or a texture the GPU wrote: BindTextureLocked checks nothing for them.
-  if (!fx.slot_texture || t->gpu_written || t->checked_frame == g_frame)
-    return true;
-  // The fetch BindTextureLocked takes: the header's, or the device's where the header no longer describes the same
-  // data or (banjo_renut_device_swizzle) differs in dwords 0, 3 or 5 (its logs and counters left out).
-  const auto *header = GuestPtr<const d3d::BaseTexture>(texture_va);
-  if (!header)
-    return false;
-  TextureFetch fetch = TextureFetch::FromHeader(header->Format);
-  if (!fetch.IsTexture() || fetch.BasePage() != device_fetch.BasePage())
-    fetch = device_fetch;
-  if (!fetch.IsTexture())
-    return false;
-  if (device_fetch.IsTexture() && std::memcmp(fetch.dword, device_fetch.dword, sizeof(fetch.dword)) != 0) {
-    u32 desc[6], device_desc[6];
-    MaskedDesc(fetch, desc);
-    MaskedDesc(device_fetch, device_desc);
-    if (!SameData(desc, device_desc)) {
-      fetch = device_fetch;
-    } else {
-      u32 differ = 0;
-      for (int i = 0; i < 6; ++i)
-        differ |= desc[i] != device_desc[i] ? 1u << i : 0u;
-      if ((differ & 0x29u) && banjo::renut_gpu::DeviceSwizzleOn())
-        fetch = device_fetch;
-    }
-  }
-  t->checked_frame = g_frame;
-  if (!fetch.Tiled()) {
-    RefreshLinearLocked(*t, fetch);
-  } else {
-    const uint64_t hash = CheckedHash(fetch, *t, true);
-    if (!t->uploaded || hash != t->content_hash) {
-      t->content_hash = hash;
-      t->uploaded = Upload(*t, fetch, false);
-    }
-  }
-  return true;
-}
-
-namespace {
-// Memo over the fetch constant: while memexport results are pending, every
-// draw asks for its textures' extents (DrawNeedsExportFlush), and the layout
-// math cost more than the rest of the check.
-struct ExtentEntry {
-  uint32_t key[6];
-  uint32_t pages[2];
-  uint32_t sizes[2];
-  bool valid;
-};
-// banjo-nx (2026-10-23, render-thread round): 2,048 entries (96 KB): the city binds 400-odd textures a frame, which
-// the 256 of before missed often enough to do the layout math again for most of them.
-ExtentEntry g_extent_memo[2048];
-
-ExtentEntry &ExtentSlot(const uint32_t key[6]) {
-  uint32_t hash = 0;
-  for (int i = 0; i < 6; ++i)
-    hash = (hash ^ key[i]) * 0x9E3779B1u;
-  return g_extent_memo[hash >> 21];
-}
-}  // namespace
-
-void PrefetchTextureGuestExtent(const TextureFetch &fetch) {
-  __builtin_prefetch(&ExtentSlot(fetch.dword));
-}
-
 void TextureGuestExtent(const TextureFetch &fetch, uint32_t pages[2], uint32_t sizes[2]) {
-  using Entry = ExtentEntry;
+  // Memo over the fetch constant: while memexport results are pending, every
+  // draw asks for its textures' extents (DrawNeedsExportFlush), and the layout
+  // math cost more than the rest of the check.
+  struct Entry {
+    uint32_t key[6];
+    uint32_t pages[2];
+    uint32_t sizes[2];
+    bool valid;
+  };
   static_assert(sizeof(fetch.dword) == sizeof(Entry::key));
   // banjo-nx (2026-10-19, render-thread proposal 4): a plain static table of 256 (12 KB): both callers run on the render
   // thread (the draw's export check, KnowGuestExtent), and the thread-local one (48 KB, more than the A57's L1) cost a
   // call to read the thread pointer at every access (-mtp=soft).
+  static Entry memo[256] = {};
   uint32_t key[6];
   std::memcpy(key, fetch.dword, sizeof(key));
-  Entry &entry = ExtentSlot(key);
+  uint32_t hash = 0;
+  for (uint32_t word : key)
+    hash = (hash ^ word) * 0x9E3779B1u;
+  Entry &entry = memo[hash >> 24];
   if (entry.valid && std::memcmp(entry.key, key, sizeof(key)) == 0) {
     std::memcpy(pages, entry.pages, sizeof(entry.pages));
     std::memcpy(sizes, entry.sizes, sizeof(entry.sizes));
@@ -1563,7 +1429,6 @@ HostTexture *GetDepthResolveTextureLocked(u32 texture_va, RenderScale scale,
   if (words_entry != t) {
     words_entry = t;
     ++g_texture_epoch;  // banjo-nx (2026-10-19, render-thread proposal 3): DepthWordsSource's answer changes
-    BumpTexturePage(fetch.BasePage());  // banjo-nx (2026-10-27)
   }
   ++g_depth_epoch;  // banjo-nx (2026-10-19): the words of this destination may change with this resolve
   ++t->resolves;
@@ -1677,6 +1542,111 @@ uint32_t Level0Slot(HostTexture &t) {
   return t.level0_slot;
 }
 
+// sa2-nx (2026-10-28): sa2_renut_direct_resolve_mips, once.
+bool DirectResolveMipsOn() {
+  static const bool on = REXCVAR_GET(sa2_renut_direct_resolve_mips);
+  return on;
+}
+
+// sa2-nx (2026-10-28, sa2_renut_direct_resolve_mips): UpdateResolveMipsLocked on deko3d with each level drawn into
+// the texture's own level (a view of it as the target) from the level above (Level0Slot, or a view of that level),
+// instead of into a scratch target copied into the level after on the copy engine, which plume_deko3d fences with a
+// full barrier on each side (the 3D engine idle for the copy). The same shader, push constants, viewport and region as
+// the scratch path: each level's region gets the same texels; nothing outside it is written. A fragment barrier
+// (the texture's transition into the read layout) before each level reads the one drawn just before it. False (the
+// scratch path runs) when a view or framebuffer cannot be made; nothing has been drawn then.
+bool UpdateResolveMipsDirectLocked(HostTexture &t, const plume::RenderRect &rect, plume::RenderPipeline *pipeline,
+                                   uint32_t source_slot) {
+  auto &s = State();
+  plume::RenderCommandList *cmd = Video::CommandListLocked();
+  const uint32_t count = std::min(t.extra_levels, kMaxExtraLevels);
+  if (t.level_target_views.size() < count) {
+    t.level_target_views.resize(count);
+    t.level_framebuffers.resize(count);
+    t.level_sample_views.resize(count);
+    t.level_sample_slots.resize(count, UINT32_MAX);
+  }
+  // The views, framebuffers and sample slots first: nothing is drawn unless all of them are there.
+  for (uint32_t i = 0; i < count; ++i) {
+    const uint32_t level = i + 1;
+    if (!t.level_framebuffers[i]) {
+      plume::RenderTextureViewDesc desc = t.view_desc;
+      desc.mipSlice = level;
+      desc.mipLevels = 1;
+      desc.componentMapping = plume::RenderComponentMapping();
+      t.level_target_views[i] = t.texture->createTextureView(desc);
+      if (!t.level_target_views[i])
+        return false;
+      const plume::RenderTexture *targets[] = {t.texture.get()};
+      const plume::RenderTextureView *views[] = {t.level_target_views[i].get()};
+      plume::RenderFramebufferDesc fb(targets, 1);
+      fb.colorAttachmentViews = views;
+      t.level_framebuffers[i] = s.device->createFramebuffer(fb);
+      if (!t.level_framebuffers[i])
+        return false;
+    }
+    if (level < count && t.level_sample_slots[i] == UINT32_MAX) {  // a deeper level is made from this one
+      plume::RenderTextureViewDesc desc = t.view_desc;
+      desc.mipSlice = level;
+      desc.mipLevels = 1;
+      desc.componentMapping = plume::RenderComponentMapping();
+      t.level_sample_views[i] = t.texture->createTextureView(desc);
+      if (!t.level_sample_views[i])
+        return false;
+      const uint32_t slot = Video::AllocateTextureSlotLocked();
+      if (slot == kInvalidDescriptor)
+        return false;
+      Video::SetTextureSlotLocked(slot, t.texture.get(), t.level_sample_views[i].get());
+      t.level_sample_slots[i] = slot;
+    }
+  }
+  // As the scratch path: the rect widened to whole texels of the smallest level.
+  const int32_t align = 1 << count;
+  const plume::RenderRect aligned(rect.left & ~(align - 1), rect.top & ~(align - 1),
+                                  (rect.right + align - 1) & ~(align - 1),
+                                  (rect.bottom + align - 1) & ~(align - 1));
+  TransitionTextureLocked(&t, plume::RenderTextureLayout::SHADER_READ);  // level 0 as written: read
+  uint32_t source = source_slot;
+  for (uint32_t i = 0; i < count; ++i) {
+    const uint32_t level = i + 1;
+    const int32_t span = 1 << level;
+    const uint32_t width = std::max(1u, t.alloc_width >> level);
+    const uint32_t height = std::max(1u, t.alloc_height >> level);
+    const plume::RenderRect region(std::min(aligned.left >> level, int32_t(width)),
+                                   std::min(aligned.top >> level, int32_t(height)),
+                                   std::min((aligned.right + span - 1) >> level, int32_t(width)),
+                                   std::min((aligned.bottom + span - 1) >> level, int32_t(height)));
+    if (region.right <= region.left || region.bottom <= region.top)
+      break;
+    if (i > 0) {
+      // The level drawn just before is read: written, then into the read layout (the barrier).
+      t.layout = plume::RenderTextureLayout::COLOR_WRITE;
+      TransitionTextureLocked(&t, plume::RenderTextureLayout::SHADER_READ);
+    }
+    cmd->setFramebuffer(t.level_framebuffers[i].get());
+    cmd->setGraphicsPipelineLayout(s.utility_layout.get());
+    cmd->setPipeline(pipeline);
+    cmd->setGraphicsDescriptorSet(s.texture_set.get(), 0);
+    cmd->setGraphicsDescriptorSet(s.sampler_set.get(), 1);
+    // Pixel coordinates are texels of the level.
+    cmd->setViewports(plume::RenderViewport(0.0f, 0.0f, float(width), float(height)));
+    cmd->setScissors(region);
+    UtilityPush push{};
+    push.scale[0] = push.scale[1] = 1.0f;
+    push.texture_index = source;
+    push.sampler_index = kPointClampSamplerSlot;
+    push.param0 = 2.0f;
+    cmd->setGraphicsPushConstants(0, &push, 0, sizeof(push));
+    cmd->drawInstanced(3, 1, 0, 0);
+    if (level < count)
+      source = t.level_sample_slots[i];
+  }
+  // The last level drawn: into the read layout for the draws that sample the texture.
+  t.layout = plume::RenderTextureLayout::COLOR_WRITE;
+  TransitionTextureLocked(&t, plume::RenderTextureLayout::SHADER_READ);
+  return true;
+}
+
 } // namespace
 
 HostTexture *ResolveStagingLocked(const HostTexture *dest) {
@@ -1696,6 +1666,8 @@ void UpdateResolveMipsLocked(HostTexture *texture, const plume::RenderRect &rect
     return;
   static const uint32_t kProfileLabel = gpu_profile::Label("resolve host mip levels");
   gpu_profile::Mark(s, kProfileLabel);
+  if (IsDeko3D() && t.render_target && DirectResolveMipsOn() && UpdateResolveMipsDirectLocked(t, rect, pipeline, source_slot))
+    return;
 
   // Each level is the 2x2 box of the one above: level 1 of level 0, the rest
   // of the previous level's scratch target. The rect is first widened to
@@ -1875,7 +1847,7 @@ uint32_t SamplerSlotUncached(const TextureFetch &fetch, RenderScale lod_scale) {
   desc.minFilter = filter(fetch.MinFilter());
   desc.mipmapMode = fetch.MipFilter() == TextureFilter::Point ? plume::RenderMipmapMode::NEAREST
                                                               : plume::RenderMipmapMode::LINEAR;
-  // MaxAnisotropy stores 2..5 for ratios 2:1..16:1 (its table at 0x82003CA8).
+  // MaxAnisotropy stores 2..5 for ratios 2:1..16:1 (its table at 0x82003E38).
   const uint32_t aniso = fetch.Anisotropy();
   desc.anisotropyEnabled = aniso > 1 && aniso <= 5;
   desc.maxAnisotropy = desc.anisotropyEnabled ? (1u << (aniso - 1)) : 1;
@@ -1888,22 +1860,6 @@ uint32_t SamplerSlotUncached(const TextureFetch &fetch, RenderScale lod_scale) {
       fetch.MipFilter() != TextureFilter::BaseMap && fetch.MaxMipLevel() > fetch.MinMipLevel()) {
     desc.anisotropyEnabled = true;
     desc.maxAnisotropy = min_anisotropy;
-  }
-  // banjo-nx (2026-10-28, GPU block, banjo_renut_anisotropy_cap: not pixel-identical, off by default): at most the cap.
-  // The samplers made, by the game's ratio, logged now and then.
-  {
-    static uint64_t made[6] = {};  // by the fetch constant's field: 0-1 none, 2-5 2:1-16:1
-    ++made[std::min<uint32_t>(aniso, 5u)];
-    const uint64_t total = made[0] + made[1] + made[2] + made[3] + made[4] + made[5];
-    if ((total & (total - 1)) == 0 && total >= 16)
-      RGPU_INFO("[renut] samplers made: {} without anisotropy, {} at 2:1, {} at 4:1, {} at 8:1, {} at 16:1 (the game's "
-                "own; banjo_renut_anisotropy_cap {})",
-                made[0] + made[1], made[2], made[3], made[4], made[5], AnisotropyCap());
-    const uint32_t cap = AnisotropyCap();
-    if (cap && desc.anisotropyEnabled && desc.maxAnisotropy > cap) {
-      desc.maxAnisotropy = cap;
-      desc.anisotropyEnabled = cap > 1;
-    }
   }
   desc.minLOD = float(fetch.MinMipLevel());
   desc.maxLOD = fetch.MipFilter() == TextureFilter::BaseMap ? float(fetch.MinMipLevel())

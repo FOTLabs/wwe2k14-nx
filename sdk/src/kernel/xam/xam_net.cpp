@@ -18,7 +18,6 @@
 #include <sys/select.h>
 #endif
 
-#include <rex/cvar.h>
 #include <rex/chrono/clock.h>
 #include <rex/kernel/xam/module.h>
 #include <rex/kernel/xam/private.h>
@@ -579,18 +578,7 @@ u32 NetDll_inet_addr_entry(mapped_string addr_ptr) {
   return rex::byte_swap(addr);
 }
 
-// banjo-nx: the game's own sockets (Xbox Live / system link) open host sockets, and a listening one makes
-// Windows Firewall ask for permission on every new build. With guest_network = false socket() fails with
-// WSAENETDOWN, as on a console with no network cable, and nothing is ever opened on the host.
-REXCVAR_DEFINE_BOOL(guest_network, false, "Kernel",
-                    "Let the game open network sockets (Xbox Live / system link). false = no network, as with the "
-                    "cable unplugged");
-
 u32 NetDll_socket_entry(u32 caller, u32 af, u32 type, u32 protocol) {
-  if (!REXCVAR_GET(guest_network)) {
-    XThread::SetLastError(0x2742);  // WSAENETDOWN
-    return uint32_t(-1);
-  }
   XSocket* socket = new XSocket(REX_KERNEL_STATE());
   X_STATUS result =
       socket->Initialize(XSocket::AddressFamily((uint32_t)af), XSocket::Type((uint32_t)type),

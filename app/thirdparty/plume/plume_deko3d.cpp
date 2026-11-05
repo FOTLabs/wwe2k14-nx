@@ -4,14 +4,12 @@
 // deko3d 0.5.0 used here (and its bugs) are listed there with where they were found.
 //
 #include "plume_deko3d.h"
-#include "plume_deko3d_region.h"  // banjo-nx (2026-10-28, h10): the GPU region's ranges
 
 #include <switch.h>
 #include <pthread.h>
 
 #include <algorithm>
 #include <cassert>
-#include <chrono>
 #include <cinttypes>
 #include <cstdarg>
 #include <cstdio>
@@ -56,58 +54,7 @@ namespace plume {
     }
 
     static constexpr uint32_t alignUp(uint32_t v, uint32_t a) { return (v + a - 1) / a * a; }
-
-    // banjo-nx (2026-10-28, the console's OOM): see makeBlock. Cold paths only (a block that did not fit, a new chunk).
-    static thread_local bool t_inImageAlloc = false;
-    static void (*g_memoryPressure)() = nullptr;
-    void Deko3DSetMemoryPressureCallback(void (*callback)()) { g_memoryPressure = callback; }
     static constexpr uint64_t alignUp64(uint64_t v, uint64_t a) { return (v + a - 1) / a * a; }
-
-    // The GPU region (banjo-nx, 2026-10-28, h10, after the night_gpu2 console freeze; battd_nx's bp_gpuarena.c and its
-    // notes for the lessons). Memory blocks of kRegionMinBlock and more come from a region of their own at the heap's
-    // top, not from newlib among every small allocation: a freed block was cut into small pieces there, and the console
-    // had 577 MB free in 170,000 pieces with no 32 MB one. The region grows down from the heap's end by lowering
-    // fake_heap_end (newlib's _sbrk_r reads it at every call; moved under malloc's lock, and never closer than
-    // kRegionNewlibSlack above newlib's break), so no size is fixed in advance (battd's fixed arena was wrong by 2x at
-    // one point). Blocks pack at its top; free space at its bottom beyond kRegionKeep goes back to newlib once
-    // kRegionGiveBackAt of it is free. Storage given to deko3d is zeroed and flushed here: deko3d zeroes only what it
-    // allocates itself, and the zero vertex buffer and command memory rely on it. A block that does not fit takes the
-    // old path (newlib). No logging under g_regionMutex (battd: a log line that allocates deadlocked its arena lock).
-    static bool g_regionOn = true;
-    void Deko3DSetGpuRegion(bool on) { g_regionOn = on; }
-    static constexpr uint64_t kRegionMinBlock = 64ull << 10, kRegionGrain = 64ull << 10, kRegionStep = 2ull << 20;
-    static constexpr uint64_t kRegionNewlibSlack = 32ull << 20, kRegionGiveBackAt = 128ull << 20, kRegionKeep = 64ull << 20;
-    static std::mutex g_regionMutex;
-    static GpuRegionRanges g_region;
-    static std::unordered_map<DkMemBlock, std::pair<uintptr_t, uint64_t>> g_regionBlocks;
-    static uint64_t g_regionRefused = 0;
-
-    // newlib's end moved to 'end' under malloc's lock; lowering keeps kRegionNewlibSlack above its break.
-    static bool regionMoveHeapEnd(uintptr_t end, bool lowering) {
-        __malloc_lock(_REENT);
-        const uintptr_t brk = reinterpret_cast<uintptr_t>(sbrk(0));
-        const bool ok = !lowering || end >= brk + kRegionNewlibSlack;
-        if (ok)
-            fake_heap_end = reinterpret_cast<char *>(end);
-        __malloc_unlock(_REENT);
-        return ok;
-    }
-
-    void Deko3DGpuRegionFigures(Deko3DGpuRegionInfo &out) {
-        std::lock_guard<std::mutex> lock(g_regionMutex);
-        out.on = g_regionOn;
-        out.size = g_region.high - g_region.low;
-        out.used = g_region.used;
-        out.peak = g_region.peak;
-        out.freeBytes = g_region.freeBytes();
-        out.largestFree = g_region.largestFree();
-        out.freeRanges = uint32_t(g_region.free.size());
-        out.blocks = uint32_t(g_regionBlocks.size());
-        out.growths = g_region.growths;
-        out.givebacks = g_region.givebacks;
-        out.givenBack = g_region.givenBack;
-        out.refused = g_regionRefused;
-    }
 
     // FNV-1a 64: the variant cache key (tools/deko3d_shaders.py computes the same over the same text).
     static uint64_t fnv1a64(const void *data, size_t size) {
@@ -140,8 +87,6 @@ namespace plume {
 
     static Deko3DShaderCacheLookup g_cacheLookup;
     static Deko3DShaderCacheStore g_cacheStore;
-    static Deko3DShaderCacheContains g_cacheContains;  // banjo-nx (2026-10-23)
-    void SetDeko3DShaderCacheContains(Deko3DShaderCacheContains contains) { g_cacheContains = std::move(contains); }
     void SetDeko3DShaderCache(Deko3DShaderCacheLookup lookup, Deko3DShaderCacheStore store) {
         g_cacheLookup = std::move(lookup);
         g_cacheStore = std::move(store);
@@ -477,21 +422,13 @@ namespace plume {
         uint32_t flags = DkMemBlockFlags_GpuCached;
         // Uploads written at cache speed and published by unmap(writtenRange) (HOST_CACHED, as the Vulkan back end);
         // everything else uncached for the CPU, so the GPU sees the CPU's writes and the CPU the GPU's after a fence.
-        // banjo-nx (2026-10-23, batch 6): readback buffers that ask for HOST_CACHED too (the memexport readback): the CPU
-        // copied the GPU's results out of uncached memory a load at a time (2.8 % of the render thread in the city);
-        // cached, map(readRange) drops the range's lines first, so the reads see what the GPU wrote.
-        cpuCached = (desc.heapType == RenderHeapType::UPLOAD || desc.heapType == RenderHeapType::READBACK) &&
-                    (desc.flags & RenderBufferFlag::HOST_CACHED);
+        cpuCached = (desc.heapType == RenderHeapType::UPLOAD) && (desc.flags & RenderBufferFlag::HOST_CACHED);
         flags |= cpuCached ? DkMemBlockFlags_CpuCached : DkMemBlockFlags_CpuUncached;
         block = device->makeBlock(uint32_t(size), flags, "buffer");
         if (!block)
             return;
         gpu = dkMemBlockGetGpuAddr(block);
         cpu = static_cast<uint8_t *>(dkMemBlockGetCpuAddr(block));
-        // No line of the memory (from whatever used it before) may be dirty in the CPU's caches: one written back over the
-        // GPU's results later would lose them. The CPU never writes a readback buffer after this.
-        if (cpuCached && desc.heapType == RenderHeapType::READBACK)
-            armDCacheFlush(cpu, size_t(size));
         g_deko3dStats.bufferBytes += size;
         {
             std::lock_guard<std::mutex> lock(device->bufferMutex);
@@ -510,24 +447,10 @@ namespace plume {
         }
     }
 
-    void *Deko3DBuffer::map(uint32_t, const RenderRange *readRange) {
-        // banjo-nx (2026-10-23, batch 6): a CPU-cached readback buffer: the lines to read dropped (dc civac; clean ones,
-        // nothing is written back), so they come from memory, where the GPU's writes are once its fence passed. A line
-        // the prefetcher brought in while the GPU was still writing goes with them.
-        if (cpuCached && cpu && desc.heapType == RenderHeapType::READBACK) {
-            uint64_t begin = 0, end = desc.size;
-            if (readRange != nullptr) {
-                begin = readRange->begin;
-                end = std::min<uint64_t>(readRange->end, desc.size);
-            }
-            if (end > begin)
-                armDCacheFlush(cpu + begin, size_t(end - begin));
-        }
-        return cpu;
-    }
+    void *Deko3DBuffer::map(uint32_t, const RenderRange *) { return cpu; }
 
     void Deko3DBuffer::unmap(uint32_t, const RenderRange *writtenRange) {
-        if (!cpuCached || !block || desc.heapType == RenderHeapType::READBACK)
+        if (!cpuCached || !block)
             return;
         uint64_t begin = 0, end = desc.size;
         if (writtenRange != nullptr) {
@@ -667,14 +590,7 @@ namespace plume {
             view->view.type = DkImageType_1D;
             break;
         case RenderTextureViewDimension::TEXTURE_2D:
-            // banjo-nx (2026-10-20, from SASRT's port): a 2D view of a layered 2D image that does not pick one layer
-            // stays a 2D array, as plume's Vulkan back end makes it (VK_IMAGE_VIEW_TYPE_2D_ARRAY when arraySize > 1).
-            // Renut's stacked textures are such views, sampled through sampler2DArray; a single-layer 2D view read
-            // layer 0 only.
-            if (type == DkImageType_2DArray && desc.arraySize > 1 && viewDesc.arrayIndex == 0 &&
-                (viewDesc.arraySize == UINT32_MAX || viewDesc.arraySize > 1))
-                view->view.type = DkImageType_2DArray;
-            else if (type == DkImageType_2DArray || type == DkImageType_Cubemap || type == DkImageType_CubemapArray)
+            if (type == DkImageType_2DArray || type == DkImageType_Cubemap || type == DkImageType_CubemapArray)
                 view->view.type = DkImageType_2D;
             break;
         case RenderTextureViewDimension::TEXTURE_3D:
@@ -971,19 +887,7 @@ namespace plume {
         return true;
     }
 
-    // banjo-nx (2026-10-23): boost mode while a draw waits for a compile (boostBegin / boostEnd, by compile()).
-    static std::mutex g_boostMutex;
-    static int g_boostWaiters = 0;
-    static bool g_boostActive = false, g_boostRefused = false;
-    static uint64_t g_boostSince = 0;
-
     Deko3DDevice::~Deko3DDevice() {
-        {
-            std::lock_guard<std::mutex> lock(g_boostMutex);  // banjo-nx (2026-10-23): never left in boost mode
-            if (g_boostActive)
-                appletSetCpuBoostMode(ApmCpuBoostMode_Normal);
-            g_boostActive = false;
-        }
         if (queue)
             dkQueueWaitIdle(queue);
         {
@@ -1046,105 +950,6 @@ namespace plume {
         }
         return block;
 #else
-        // banjo-nx (2026-10-28, the console's OOM, 05:43): deko3d takes the block's memory from the heap itself (and
-        // zeroes it) and aborts the process when it cannot. So the room is tried first: an allocation of the same size
-        // and alignment, freed at once. None: the image heap's empty chunks (unless this thread holds the image heap,
-        // making a chunk) and the application's spares go back and it is tried again; still none: a log line and no
-        // block (each caller's failure path) instead of the abort. (Giving deko3d storage of our own hung the emulator:
-        // such a block is not zeroed, and the zero vertex buffer and command memory rely on it.)
-        // banjo-nx (2026-10-28, h10): the GPU region first (see g_region); this storage is zeroed here.
-        if (g_regionOn && m.size >= kRegionMinBlock) {
-            const uint64_t span = alignUp64(m.size, kRegionGrain);
-            uintptr_t at = 0, startedAt = 0;
-            uint32_t growths = 0;
-            bool grew = false;
-            uint64_t regionSize = 0;
-            {
-                std::lock_guard<std::mutex> lock(g_regionMutex);
-                if (!g_region.high) {
-                    // The region starts at the heap's end, on the grain.
-                    const uintptr_t end = reinterpret_cast<uintptr_t>(fake_heap_end) & ~uintptr_t(kRegionGrain - 1);
-                    if (regionMoveHeapEnd(end, true)) {
-                        g_region.low = g_region.high = end;
-                        startedAt = end;
-                    }
-                }
-                if (g_region.high) {
-                    const uint32_t before = g_region.growths;
-                    at = g_region.alloc(span, kRegionStep, [](uintptr_t low) { return regionMoveHeapEnd(low, true); });
-                    grew = g_region.growths != before;
-                    growths = g_region.growths;
-                    regionSize = g_region.high - g_region.low;
-                    if (!at)
-                        ++g_regionRefused;
-                }
-            }
-            if (startedAt)
-                logf("GPU region: at the heap's top, %p (banjo_deko3d_gpu_region)", reinterpret_cast<void *>(startedAt));
-            if (grew && growths <= 48)
-                logf("GPU region: grown to %" PRIu64 " MB for a %s of %u KiB (growth %u)", regionSize >> 20, what,
-                     size >> 10, growths);
-            if (at) {
-                void *storage = reinterpret_cast<void *>(at);
-                memset(storage, 0, m.size);
-                armDCacheFlush(storage, m.size);
-                m.storage = storage;
-                DkMemBlock block = dkMemBlockCreate(&m);
-                std::lock_guard<std::mutex> lock(g_regionMutex);
-                if (block)
-                    g_regionBlocks.emplace(block, std::make_pair(at, span));
-                else
-                    g_region.release(at, span, kRegionGiveBackAt, kRegionKeep, kRegionStep,
-                                     [](uintptr_t low) { return regionMoveHeapEnd(low, false); });
-                return block;
-            }
-            // No room above newlib's break: newlib's heap, as before.
-        }
-        void *probe = memalign(DK_MEMBLOCK_ALIGNMENT, m.size);
-        if (!probe) {
-            // banjo-nx (2026-10-28, night_gpu2 console freeze): a request at least as big as one that failed in the last
-            // 250 ms fails at once, and only the first 8 failures take the heap's figures for their log line: mallinfo
-            // walked 170,000 free pieces under malloc's lock (the audio threads waited in free), and with the SD card
-            // write each failure took 22 ms; the stream cache asked 3,812 times in 95 s (0.1 fps).
-            static std::atomic<uint64_t> failedSize{0}, failedTick{0};
-            static std::atomic<uint32_t> failures{0}, quick{0};
-            const uint64_t tick = armGetSystemTick();
-            if (m.size >= failedSize.load(std::memory_order_relaxed) &&
-                tick - failedTick.load(std::memory_order_relaxed) < armNsToTicks(250000000ull)) {
-                quick.fetch_add(1, std::memory_order_relaxed);
-                total.fetch_sub(m.size);
-                return nullptr;
-            }
-            uint64_t freed = 0;
-            if (!t_inImageAlloc) {
-                std::lock_guard<std::mutex> heap(heapMutex);
-                freed = releaseEmptyChunksLocked();
-            }
-            if (g_memoryPressure)
-                g_memoryPressure();
-            probe = memalign(DK_MEMBLOCK_ALIGNMENT, m.size);
-            const uint32_t n = failures.fetch_add(1, std::memory_order_relaxed);
-            if (n < 8) {
-                uint64_t heapFree = 0, processFree = 0;
-                memoryFigures(heapFree, processFree);
-                logf("memory block: %s, %u KiB not had from the heap at first (%" PRIu64 " MB of image chunks given "
-                     "back, the application's spares released): %s (heap %" PRIu64 " MB free, process %" PRIu64
-                     " MB unused)", what, size >> 10, freed >> 20, probe ? "had on the second try" : "NONE MADE",
-                     heapFree >> 20, processFree >> 20);
-            } else if ((n & 255) == 0) {
-                logf("memory block: %s, %u KiB: %s; %u blocks not had at first so far, %u more refused at once",
-                     what, size >> 10, probe ? "had on the second try" : "NONE MADE", n + 1,
-                     quick.load(std::memory_order_relaxed));
-            }
-            if (!probe) {
-                failedSize.store(m.size, std::memory_order_relaxed);
-                failedTick.store(armGetSystemTick(), std::memory_order_relaxed);
-                total.fetch_sub(m.size);
-                return nullptr;
-            }
-            failedTick.store(0, std::memory_order_relaxed);
-        }
-        free(probe);
         return dkMemBlockCreate(&m);
 #endif
     }
@@ -1152,22 +957,7 @@ namespace plume {
     void Deko3DDevice::destroyBlock(DkMemBlock block) {
         if (!block)
             return;
-        // banjo-nx (2026-10-28, h10): a GPU region block's range goes back after deko3d has let it go; taken out of the
-        // table first (the block's handle may be made again by another thread once destroyed).
-        std::pair<uintptr_t, uint64_t> range{0, 0};
-        {
-            std::lock_guard<std::mutex> lock(g_regionMutex);
-            if (auto it = g_regionBlocks.find(block); it != g_regionBlocks.end()) {
-                range = it->second;
-                g_regionBlocks.erase(it);
-            }
-        }
         dkMemBlockDestroy(block);
-        if (range.second) {
-            std::lock_guard<std::mutex> lock(g_regionMutex);
-            g_region.release(range.first, range.second, kRegionGiveBackAt, kRegionKeep, kRegionStep,
-                             [](uintptr_t low) { return regionMoveHeapEnd(low, false); });
-        }
 #if defined(PLUME_DEKO3D_GUARDS)
         std::lock_guard<std::mutex> lock(guardMutex);
         for (size_t i = 0; i < guarded.size(); i++) {
@@ -1221,31 +1011,6 @@ namespace plume {
     // Image heap: 64 MB chunks (bigger for a bigger image), first fit.
     static constexpr uint32_t ImageChunkSize = 64u << 20;
 
-    // banjo-nx (2026-10-28, the console's OOM): what the heap's room is short of: the image heap's empty chunks go back
-    // below it (the application's rule for its own spares, f7b), and kept above it (a chunk given back is made again by
-    // the next texture: a 64 MB allocation and a GPU mapping).
-    static bool heapRoomShort() {
-        char *brk = static_cast<char *>(sbrk(0));
-        const uint64_t room = (brk && fake_heap_end > brk) ? uint64_t(fake_heap_end - brk) : 0;
-        return room < (uint64_t(256) << 20);
-    }
-
-    uint64_t Deko3DDevice::releaseEmptyChunksLocked() {
-        uint64_t freed = 0;
-        for (Chunk &c : chunks) {
-            if (c.block && c.freeList.size() == 1 && c.freeList[0].first == 0 && c.freeList[0].second == c.size) {
-                destroyBlock(c.block);
-                freed += c.size;
-                c.block = nullptr;
-                c.size = 0;
-                c.freeList.clear();
-            }
-        }
-        if (freed)
-            logf("image heap: %" PRIu64 " MiB of empty chunks given back to the heap", freed >> 20);
-        return freed;
-    }
-
     static void chunkFree(Deko3DDevice::Chunk &c, uint32_t offset, uint32_t size) {
         auto it = std::lower_bound(c.freeList.begin(), c.freeList.end(), std::make_pair(offset, 0u));
         it = c.freeList.insert(it, {offset, size});
@@ -1285,20 +1050,9 @@ namespace plume {
                 }
             }
             if (pass == 0) {
-                uint32_t chunkSize = std::max(ImageChunkSize, alignUp(size + alignment, DK_MEMBLOCK_ALIGNMENT));
+                const uint32_t chunkSize = std::max(ImageChunkSize, alignUp(size + alignment, DK_MEMBLOCK_ALIGNMENT));
                 Chunk c;
-                t_inImageAlloc = true;  // banjo-nx (2026-10-28): makeBlock leaves the image heap to this thread
                 c.block = makeBlock(chunkSize, DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image, "image heap chunk");
-                // banjo-nx (2026-10-28, the console's OOM): the empty chunks back, then the image's own size.
-                if (!c.block) {
-                    releaseEmptyChunksLocked();
-                    const uint32_t own = alignUp(size + alignment, DK_MEMBLOCK_ALIGNMENT);
-                    if (own < chunkSize) {
-                        chunkSize = own;
-                        c.block = makeBlock(chunkSize, DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image, "image (own block)");
-                    }
-                }
-                t_inImageAlloc = false;
                 if (!c.block)
                     return false;
                 c.size = chunkSize;
@@ -1357,13 +1111,7 @@ namespace plume {
                 retired[kept++] = r;
             }
         }
-        const bool freed_images = kept != retired.size();
         retired.resize(kept);
-        // banjo-nx (2026-10-28, the console's OOM): chunks emptied by those, back to the heap while its room is short.
-        if (freed_images && heapRoomShort()) {
-            std::lock_guard<std::mutex> heap(heapMutex);
-            releaseEmptyChunksLocked();
-        }
     }
 
     // ---- shaders
@@ -1455,47 +1203,31 @@ namespace plume {
         shader->device = this;
         shader->stage = DkStage(header.stage);
         const char *glsl = static_cast<const char *>(data) + sizeof(header);
-        shader->glsl = std::make_shared<const std::string>(glsl, header.glslSize);
+        shader->glsl.assign(glsl, header.glslSize);
         if (header.dkshSize)
             shader->defaultDksh.assign(reinterpret_cast<const uint8_t *>(glsl) + header.glslSize,
                                        reinterpret_cast<const uint8_t *>(glsl) + header.glslSize + header.dkshSize);
-        shader->usage = parseUsage(*shader->glsl);
-        // banjo-nx (2026-10-27): a vertex shader whose text never names gl_VertexID cannot read it, in any variant (a
-        // variant's defines only remove code): its draws may give their base vertex to the draw (Renut's whole-buffer
-        // draws), the vertex index it does not read being the only thing that differs.
-        shader->usage.readsVertexId = shader->stage != DkStage_Vertex || shader->glsl->find("gl_VertexID") != std::string::npos;
+        shader->usage = parseUsage(shader->glsl);
         // banjo-nx (2026-10-18): the varying locations it declares ("layout(location = N) in / out" lines).
-        // katamari-nx (2026-11-01, rc10's black screen): an interpolation qualifier may come first ("layout(location = N)
-        // centroid in", XenosRecomp's inputs the shader's header samples at the centroid); without it, those inputs were
-        // left out of the mask, the vertex shader's constant 905 dropped the outputs feeding them and they read nothing.
         {
             const char *key = "\nlayout(location = ";
             size_t p = 0;
-            while ((p = shader->glsl->find(key, p)) != std::string::npos) {
+            while ((p = shader->glsl.find(key, p)) != std::string::npos) {
                 p += strlen(key);
                 char *end = nullptr;
-                const unsigned long loc = strtoul(shader->glsl->c_str() + p, &end, 10);
-                if (loc >= 32 || !end || strncmp(end, ") ", 2) != 0)
-                    continue;
-                const char *q = end + 2;
-                for (const char *qualifier : {"centroid ", "sample ", "noperspective ", "flat "}) {
-                    if (strncmp(q, qualifier, strlen(qualifier)) == 0) {
-                        q += strlen(qualifier);
-                        break;
-                    }
-                }
-                if (strncmp(q, "in ", 3) == 0)
+                const unsigned long loc = strtoul(shader->glsl.c_str() + p, &end, 10);
+                if (loc < 32 && end && strncmp(end, ") in ", 5) == 0)
                     shader->usage.inputMask |= 1u << loc;
-                else if (strncmp(q, "out ", 4) == 0)
+                else if (loc < 32 && end && strncmp(end, ") out ", 6) == 0)
                     shader->usage.outputMask |= 1u << loc;
             }
         }
         {
-            const size_t z = shader->glsl->find("\n// banjo-vszero=0x");
+            const size_t z = shader->glsl.find("\n// banjo-vszero=0x");
             if (z != std::string::npos)
-                shader->usage.zeroOutputMask = uint32_t(strtoul(shader->glsl->c_str() + z + 19, nullptr, 16));  // after "0x"
+                shader->usage.zeroOutputMask = uint32_t(strtoul(shader->glsl.c_str() + z + 19, nullptr, 16));  // after "0x"
         }
-        shader->specDefaults = parseSpecDefaults(*shader->glsl);
+        shader->specDefaults = parseSpecDefaults(shader->glsl);
         for (const SpecDefault &d : shader->specDefaults)
             shader->specIds.push_back(d.id);
         return shader;
@@ -1515,31 +1247,10 @@ namespace plume {
         }
         if (g_deko3dOptions.compileCore >= 0)
             svcSetThreadCoreMask(CUR_THREAD_HANDLE, g_deko3dOptions.compileCore, 1u << g_deko3dOptions.compileCore);
-        // banjo-nx (2026-10-23): the priority the process may give (the console's profile showed this thread at 0x3B in
-        // every report: 0x3E is below an application's lowest, the game threads' 0x3B, and the kernel refused it while
-        // the log said 0x3E). The asked one, or the lowest allowed above it; what the kernel took is logged.
-        s32 asked = g_deko3dOptions.compilePriority, priority = -1;
-        u64 allowed = 0;
-        Result setResult = 0;
-        if (asked > 0) {
-            if (R_SUCCEEDED(svcGetInfo(&allowed, InfoType_PriorityMask, CUR_PROCESS_HANDLE, 0)) && allowed != 0) {
-                s32 p = std::min<s32>(asked, 63);
-                while (p > 0 && !(allowed & (1ull << p)))
-                    p--;
-                asked = p > 0 ? p : asked;
-            }
-            setResult = svcSetThreadPriority(CUR_THREAD_HANDLE, u32(asked));
-        }
-        svcGetThreadPriority(&priority, CUR_THREAD_HANDLE);
-        {
-            std::lock_guard<std::mutex> lock(compileMutex);
-            compileBasePriority = priority;
-            compileAppliedPriority = priority;
-        }
-        logf("uam thread: core %d, priority 0x%X (0x%X asked, 0x%X given: result 0x%X, allowed mask 0x%016" PRIx64
-             "; a waiting thread lends its own); background compiles use at most %d%% of the core",
-             g_deko3dOptions.compileCore, uint32_t(priority), uint32_t(g_deko3dOptions.compilePriority), uint32_t(asked),
-             uint32_t(setResult), allowed, g_deko3dOptions.backgroundCompileShare);
+        if (g_deko3dOptions.compilePriority > 0)
+            svcSetThreadPriority(CUR_THREAD_HANDLE, u32(g_deko3dOptions.compilePriority));
+        logf("uam thread: core %d, priority 0x%X (a waiting thread lends its own)", g_deko3dOptions.compileCore,
+             g_deko3dOptions.compilePriority);
         uam::init(true);
         // Self-test (SwitchWakerHD's): a small shader now, which also builds the resident frontend's tables before the
         // game's first variant.
@@ -1566,33 +1277,6 @@ namespace plume {
                 job = compileQueue.front();
                 compileQueue.erase(compileQueue.begin());
             }
-            // banjo-nx (2026-10-23, asyncCacheReads): a variant the cache file holds, read here (the drawing thread
-            // went on with the generic variant). No rest after it: it is a read, not a compile.
-            if (job->async && job->cached) {
-                if (g_cacheLookup && g_cacheLookup(job->request.key, job->ownDksh)) {
-                    g_deko3dStats.shaderCacheHits++;
-                    g_deko3dStats.variantCacheReadsBackground++;
-                    job->ok = true;
-                    finishAsync(job);
-                    delete job;
-                    continue;
-                }
-                job->ownDksh.clear();  // gone from the file (a failed write): compiled as any other
-            }
-            // banjo-nx (2026-10-21): a background job's text, made now from the shared one (one at a time).
-            if (job->async) {
-                const std::string &glsl = *job->request.glsl;
-                const size_t nl = job->request.defines.empty() ? std::string::npos : glsl.find('\n');
-                if (nl == std::string::npos) {
-                    job->ownSource = glsl;
-                }
-                else {
-                    job->ownSource.reserve(glsl.size() + job->request.defines.size());
-                    job->ownSource.append(glsl, 0, nl + 1);
-                    job->ownSource += job->request.defines;
-                    job->ownSource.append(glsl, nl + 1, std::string::npos);
-                }
-            }
             static const uam::Stage stages[] = {uam::Stage::Vertex, uam::Stage::TessCtrl, uam::Stage::TessEval,
                                                 uam::Stage::Geometry, uam::Stage::Fragment, uam::Stage::Compute};
             const uint64_t t0 = armTicksToNs(armGetSystemTick());
@@ -1607,71 +1291,26 @@ namespace plume {
                 }
                 // banjo-nx (2026-10-20): every run-time compile's specialization (its constants), so the variants
                 // a cache lacks can be found (tools/deko3d_variant_cache.py rebuilds their keys from these).
-                // 2026-10-23: its kind ahead of "run-time variant" (tools/deko3d_variant_cache.py --runtime-log
-                // searches from there); every compile a draw waits for is named (up to 512), the others the first 64.
-                static uint32_t named = 0, namedBlocking = 0;
-                const bool drawBlocked = !job->async && job->drawWaits;
-                if (drawBlocked ? namedBlocking < 512 : named < 64) {
-                    (drawBlocked ? namedBlocking : named)++;
-                    // The variant's own defines: the lines plume inserted after the first one (2026-10-20: only those;
-                    // the shader's defaults further down are not logged). And which shader: the text without them,
-                    // its size and FNV-1a 64, which tools/deko3d_variant_cache.py --runtime-log matches to a GLSL file
-                    // (so a console log alone completes the next cache).
+                static uint32_t named = 0;
+                if (named < 64) {
+                    named++;
                     std::string defines;
                     const std::string &src = *job->source;
                     const char *key = "#define SPIRV_CROSS_CONSTANT_ID_";
-                    size_t body = src.find('\n');
-                    body = body == std::string::npos ? src.size() : body + 1;
-                    size_t rest = body;
-                    while (src.compare(rest, strlen(key), key) == 0) {
-                        const size_t e = src.find('\n', rest);
-                        const size_t next = e == std::string::npos ? src.size() : e + 1;
-                        if (defines.size() < 900) {
-                            defines += src.substr(rest + strlen(key), (e == std::string::npos ? src.size() : e) - rest - strlen(key));
-                            defines += ';';
-                        }
-                        rest = next;
+                    for (size_t p = src.find(key); p != std::string::npos; p = src.find(key, p + 1)) {
+                        const size_t end = src.find('\n', p);
+                        defines += src.substr(p + strlen(key), end == std::string::npos ? std::string::npos : end - p - strlen(key));
+                        defines += ';';
+                        if (defines.size() > 900)
+                            break;
                     }
-                    uint64_t base = 0xcbf29ce484222325ull;
-                    auto mix = [&](size_t from, size_t to) {
-                        for (size_t i = from; i < to; ++i)
-                            base = (base ^ uint8_t(src[i])) * 0x100000001b3ull;
-                    };
-                    mix(0, body);
-                    mix(rest, src.size());
-                    logf("uam: %s run-time variant (stage %u, %zu bytes, base %zu bytes %016" PRIx64 "): %s",
-                         job->async ? "background" : job->drawWaits ? "BLOCKING (a draw waits)" : "blocking (prebuild waits)",
-                         uint32_t(job->stage), src.size(), body + (src.size() - rest), base, defines.c_str());
+                    logf("uam: run-time variant (stage %u, %zu bytes): %s", uint32_t(job->stage), src.size(),
+                         defines.c_str());
                 }
             }
             uam::Result r = uam::compile(stages[std::min<uint32_t>(job->stage, 5)], job->source->c_str());
             g_deko3dStats.shaderCompileNs += armTicksToNs(armGetSystemTick()) - t0;
             g_deko3dStats.shaderCompiles++;
-            if (job->async) {
-                job->ownSource.clear();
-                job->ownSource.shrink_to_fit();
-                job->ok = r.ok;
-                job->ownDksh = std::move(r.dksh);
-                job->ownLog = std::move(r.log);
-                finishAsync(job);
-                delete job;
-                // banjo-nx (2026-10-23): at most backgroundCompileShare % of the core for background compiles (the
-                // thread cannot go below the game's threads, see compileWorker): a rest in proportion to the compile,
-                // at most 30 s (2026-10-28: was 8 s, which held the share at 20 % or more for 2 s compiles), ended by a
-                // compile a thread waits for (those go ahead of the background ones).
-                const int share = g_deko3dOptions.backgroundCompileShare;
-                if (share > 0 && share < 100) {
-                    const uint64_t t1 = armTicksToNs(armGetSystemTick());
-                    const uint64_t rest = std::min<uint64_t>((t1 - t0) * uint64_t(100 - share) / uint64_t(share),
-                                                             30000000000ull);
-                    std::unique_lock<std::mutex> lock(compileMutex);
-                    compileWake.wait_for(lock, std::chrono::nanoseconds(rest), [this] {
-                        return compileStop || (!compileQueue.empty() && !compileQueue.front()->async);
-                    });
-                    g_deko3dStats.backgroundRestNs += armTicksToNs(armGetSystemTick()) - t1;
-                }
-                continue;
-            }
             {
                 std::lock_guard<std::mutex> lock(compileMutex);
                 job->ok = r.ok;
@@ -1687,216 +1326,39 @@ namespace plume {
         compileDone.notify_all();
     }
 
-    // banjo-nx (2026-10-21): set on threads that do not draw (Deko3DSetBackgroundThread): the pipeline prebuild.
-    static thread_local bool t_backgroundThread = false;
-
-    // banjo-nx (2026-10-23, the user's request, Deko3DOptions::compileWaitBoost): while a drawing thread waits for a
-    // compile (the game is stopped), the console in boost mode: CPU 1785 MHz (the system drops the GPU to 76.8 MHz,
-    // which has no new work while the frame waits), back to normal the moment the last such compile is done. Compiles
-    // in the background, and those a background thread waits for, never boost. A refusal (an applet, not an
-    // application) is logged once and not tried again.
-    static void boostBegin() {
-        std::lock_guard<std::mutex> lock(g_boostMutex);
-        if (g_boostWaiters++ > 0 || g_boostRefused)
-            return;
-        const Result rc = appletSetCpuBoostMode(ApmCpuBoostMode_FastLoad);
-        static bool logged = false;
-        if (!logged || R_FAILED(rc)) {
-            logged = true;
-            logf("boost mode for a draw waiting on a compile: appletSetCpuBoostMode(FastLoad) -> 0x%X%s", uint32_t(rc),
-                 R_FAILED(rc) ? " (refused: not tried again)" : "");
-        }
-        if (R_FAILED(rc)) {
-            g_boostRefused = true;
-            return;
-        }
-        g_boostActive = true;
-        g_boostSince = armTicksToNs(armGetSystemTick());
-        g_deko3dStats.compileBoosts++;
-    }
-
-    static void boostEnd() {
-        std::lock_guard<std::mutex> lock(g_boostMutex);
-        if (--g_boostWaiters > 0 || !g_boostActive)
-            return;
-        appletSetCpuBoostMode(ApmCpuBoostMode_Normal);
-        g_boostActive = false;
-        g_deko3dStats.compileBoostNs += armTicksToNs(armGetSystemTick()) - g_boostSince;
-    }
-
     bool Deko3DDevice::compile(DkStage stage, const std::string &source, std::vector<uint8_t> &dksh, std::string &log) {
         CompileJob job;
         job.stage = stage;
         job.source = &source;
         job.dksh = &dksh;
         job.log = &log;
-        // banjo-nx (2026-10-23): a blocking compile: a drawing thread (the game stops) or a background one (prebuild).
-        job.drawWaits = !t_backgroundThread;
         // banjo-nx (2026-10-18): the waiting thread's priority, lent to the uam thread while it waits (the render
         // thread must not wait behind the game's threads for a low-priority compile).
         s32 waiterPriority = 0;
-        bool lend = g_deko3dOptions.compilePriority > 0 && R_SUCCEEDED(svcGetThreadPriority(&waiterPriority, CUR_THREAD_HANDLE));
-        const uint64_t waitStart = armTicksToNs(armGetSystemTick());
+        bool lend = g_deko3dOptions.compilePriority > 0 && R_SUCCEEDED(svcGetThreadPriority(&waiterPriority, CUR_THREAD_HANDLE)) &&
+                    waiterPriority < g_deko3dOptions.compilePriority;
         {
             std::lock_guard<std::mutex> lock(compileMutex);
-            // banjo-nx (2026-10-21): ahead of the background compiles (a draw waits for this one).
-            auto at = std::find_if(compileQueue.begin(), compileQueue.end(), [](const CompileJob *j) { return j->async; });
-            compileQueue.insert(at, &job);
-            // 2026-10-23: against the priority the uam thread has (the one asked may have been refused).
-            lend = lend && compileThreadHandle != 0 && waiterPriority < compileBasePriority;
+            compileQueue.push_back(&job);
+            lend = lend && compileThreadHandle != 0;
             if (lend) {
                 compileWaiters.push_back(waiterPriority);
                 applyCompilePriority();
             }
         }
         compileWake.notify_one();
-        const bool boost = job.drawWaits && g_deko3dOptions.compileWaitBoost;
-        if (boost)
-            boostBegin();
         std::unique_lock<std::mutex> lock(compileMutex);
         compileDone.wait(lock, [&] { return job.done; });
         if (lend) {
             compileWaiters.erase(std::find(compileWaiters.begin(), compileWaiters.end(), waiterPriority));
             applyCompilePriority();
         }
-        lock.unlock();
-        if (boost)
-            boostEnd();
-        if (job.drawWaits) {
-            g_deko3dStats.compileWaits++;
-            g_deko3dStats.compileWaitNs += armTicksToNs(armGetSystemTick()) - waitStart;
-        }
-        else {
-            g_deko3dStats.compileBackgroundWaits++;
-        }
         return job.ok;
-    }
-
-    // banjo-nx (2026-10-21, asyncVariants): a background compile done (uam thread): into the cache file and the device's
-    // variants (an invalid one when it failed: its draws keep the generic variant), then the epoch that provisional
-    // pipelines look at. No shader object: the next loadVariant of the variant finds it in 'variants'.
-    void Deko3DDevice::finishAsync(CompileJob *job) {
-        auto fresh = std::make_unique<Deko3DShaderVariant>();
-        const uint64_t key = job->request.key;
-        if (job->ok) {
-            if (g_cacheStore)
-                g_cacheStore(key, job->ownDksh);
-            fresh->valid = loadCode(job->ownDksh, fresh->shader, job->request.name.c_str());
-        }
-        else {
-            g_deko3dStats.shaderCompileFailures++;
-            static std::atomic<uint32_t> logged{0};
-            if (logged.fetch_add(1) < 32)
-                logf("uam failed for %s (variant %016" PRIx64 ", in the background: the generic variant stays): %s",
-                     job->request.name.empty() ? "a shader" : job->request.name.c_str(), key, job->ownLog.c_str());
-        }
-        {
-            std::lock_guard<std::mutex> lock(variantMutex);
-            auto &slot = variants[key];
-            if (!slot)
-                slot = std::move(fresh);
-        }
-        {
-            std::lock_guard<std::mutex> lock(compileMutex);
-            asyncQueued.erase(key);
-            if (job->background && !job->cached)
-                asyncBackgroundQueued--;
-        }
-        g_deko3dStats.variantBackground++;
-        asyncEpoch.fetch_add(1, std::memory_order_release);
-    }
-
-    bool Deko3DDevice::refreshPipeline(Deko3DGraphicsPipeline *p, bool &changed) {
-        changed = false;
-        const uint64_t epoch = asyncEpoch.load(std::memory_order_acquire);
-        std::lock_guard<std::mutex> refresh(refreshMutex);
-        if (!p->provisional.load(std::memory_order_relaxed))
-            return false;
-        if (epoch == p->pendingEpoch)
-            return true;
-        p->pendingEpoch = epoch;
-        bool waiting = false;
-        for (int i = 0; i < 3; i++) {
-            Deko3DVariantRequest &req = p->pending[i];
-            const uint64_t key = req.key;
-            if (key == 0)
-                continue;
-            {
-                std::lock_guard<std::mutex> lock(compileMutex);
-                if (asyncQueued.count(key)) {
-                    waiting = true;
-                    continue;
-                }
-            }
-            // Done: its variant (invalid when it failed: the generic one stays). Neither queued nor done: a background
-            // thread's request the queue had no room for, queued now as a draw's.
-            const DkShader *s = nullptr;
-            bool done = false;
-            {
-                std::lock_guard<std::mutex> lock(variantMutex);
-                auto it = variants.find(key);
-                if (it != variants.end() && it->second) {
-                    done = true;
-                    if (it->second->valid)
-                        s = &it->second->shader;
-                }
-            }
-            if (!done) {
-                // banjo-nx (2026-10-23, batch 5's console run): as a read when the cache file holds it. Queued as a
-                // compile (as before asyncCacheReads), thousands of the prebuild's variants waited behind compiles and
-                // their rests, and their pipelines drew with the generic variants all session (GPU +6 ms in the city).
-                queueAsync(req, false, g_deko3dOptions.asyncCacheReads && g_cacheContains && g_cacheContains(key));
-                waiting = true;
-                continue;
-            }
-            const DkShader *old = p->stageShaders[i];
-            if (s != nullptr && s != old) {
-                // Each pointer at once (a recording thread may bind the pipeline now): any mix of generic and own
-                // stages draws the same pixels.
-                for (uint32_t k = 0; k < p->shaderCount; k++) {
-                    if (p->shaders[k] == old) {
-                        __atomic_store_n(&p->shaders[k], s, __ATOMIC_RELEASE);
-                        break;
-                    }
-                }
-                __atomic_store_n(&p->stageShaders[i], s, __ATOMIC_RELEASE);
-                g_deko3dStats.variantUpgrades++;
-                changed = true;
-            }
-            req = Deko3DVariantRequest();
-        }
-        if (!waiting) {
-            p->provisional.store(false, std::memory_order_release);
-            g_deko3dProvisionalPipelines.fetch_sub(1, std::memory_order_relaxed);  // banjo-nx (2026-10-28)
-        }
-        return waiting;
-    }
-
-    bool Deko3DShaderReadsVertexId(const RenderShader *shader) {
-        return shader == nullptr || static_cast<const Deko3DShader *>(shader)->usage.readsVertexId;
-    }
-
-    // banjo-nx (2026-10-28, render-thread round): see plume_deko3d.h.
-    std::atomic<int> g_deko3dProvisionalPipelines{0};
-    bool g_deko3dProvisionalCount = true;
-    void Deko3DSetProvisionalCount(bool on) { g_deko3dProvisionalCount = on; }
-
-    Deko3DGraphicsPipeline::~Deko3DGraphicsPipeline() {
-        if (provisional.load(std::memory_order_relaxed))
-            g_deko3dProvisionalPipelines.fetch_sub(1, std::memory_order_relaxed);
-    }
-
-    bool Deko3DRefreshPipelineSlow(RenderPipeline *pipeline) {
-        auto *p = static_cast<Deko3DGraphicsPipeline *>(pipeline);
-        bool changed = false;
-        if (p->device)
-            p->device->refreshPipeline(p, changed);
-        return changed;
     }
 
     // compileMutex held: the uam thread at its own priority, or the highest a waiting thread has.
     void Deko3DDevice::applyCompilePriority() {
-        s32 priority = compileBasePriority > 0 ? compileBasePriority : g_deko3dOptions.compilePriority;
+        s32 priority = g_deko3dOptions.compilePriority;
         for (s32 p : compileWaiters)
             priority = std::min(priority, p);
         if (priority != compileAppliedPriority && compileThreadHandle != 0 &&
@@ -1952,69 +1414,7 @@ namespace plume {
         return true;
     }
 
-    // banjo-nx (2026-10-21, asyncVariants): the specializations a generic variant drops. Each only folds what the shader
-    // reads at run time when its constant has the default (tools/deko3d_glsl_opt.py): the game's bools (1000-1255, read
-    // from SharedConstants.booleans), blend skip (900: no discard), output trim (901: every channel written, the write
-    // mask drops them), the alpha function (903: SharedConstants.alpha_test_func), the tessellation kind (904), the
-    // vertex shader's outputs (905: all written) and the pixel shader's zero inputs (906: read, zero), early depth (909:
-    // after the shader). The configuration's (907, 908, 910-913) stay: skin-once (913) writes rows other draws read.
-    static bool genericDrops(uint32_t id) {
-        return (id >= 1000 && id <= 1255) || id == 900 || id == 901 || id == 903 || id == 904 || id == 905 || id == 906 ||
-               id == 909;
-    }
-
-    void Deko3DSetBackgroundThread(bool background) { t_backgroundThread = background; }
-
-    // At most this many background threads' requests wait at a time (each a few hundred bytes, but the uam thread does
-    // about one a second on the console: a pipeline-list prebuild over a cache that lacks them would queue thousands).
-    static constexpr uint32_t kAsyncBackgroundCap = 256;
-
-    bool Deko3DDevice::queueAsync(const Deko3DVariantRequest &request, bool background, bool cached) {
-        {
-            std::lock_guard<std::mutex> lock(compileMutex);
-            if (asyncQueued.count(request.key))
-                return true;
-            // The cap bounds the background compiles' text copies; a read carries no text (2026-10-23).
-            if (background && !cached && asyncBackgroundQueued >= kAsyncBackgroundCap)
-                return false;
-            asyncQueued.insert(request.key);
-            auto *job = new CompileJob();
-            job->async = true;
-            job->cached = cached;
-            job->background = background;
-            job->stage = request.stage;
-            job->request = request;
-            job->source = &job->ownSource;
-            job->dksh = &job->ownDksh;
-            job->log = &job->ownLog;
-            if (cached) {
-                // banjo-nx (2026-10-23): a read, milliseconds: ahead of every compile (after the waited-for ones and
-                // the reads before it), so a compile of a second does not hold it back.
-                // Not counted against the background cap (that bounds the compiles' text copies).
-                auto at = std::find_if(compileQueue.begin(), compileQueue.end(),
-                                       [](const CompileJob *j) { return j->async && !j->cached; });
-                compileQueue.insert(at, job);
-            }
-            else if (background) {
-                asyncBackgroundQueued++;
-                compileQueue.push_back(job);
-            }
-            else {
-                // a draw's: ahead of the background threads' ones (after the waited-for and the other draws' ones)
-                auto at = std::find_if(compileQueue.begin(), compileQueue.end(),
-                                       [](const CompileJob *j) { return j->async && j->background; });
-                compileQueue.insert(at, job);
-            }
-        }
-        compileWake.notify_one();
-        return true;
-    }
-
-    const DkShader *Deko3DDevice::loadVariant(const Deko3DShader *base, const RenderSpecConstant *specConstants, uint32_t specConstantsCount,
-                                              Deko3DVariantRequest *pending, bool noCompile) {
-        if (pending)
-            pending->key = 0;
-        uint64_t *pendingKey = pending ? &pending->key : nullptr;
+    const DkShader *Deko3DDevice::loadVariant(const Deko3DShader *base, const RenderSpecConstant *specConstants, uint32_t specConstantsCount) {
         Deko3DShaderImpl *shader = const_cast<Deko3DShaderImpl *>(static_cast<const Deko3DShaderImpl *>(base));
         // The constants this shader has whose value differs from its default, by id.
         std::string defines;
@@ -2031,48 +1431,23 @@ namespace plume {
                 }
             }
         }
-        // banjo-nx (2026-10-21): with pendingKey, the generic variant instead (the constants genericDrops drops left
-        // out), when it is another one: for a variant that is compiling in the background, or that failed.
-        bool droppable = false;
-        if (pendingKey) {
-            for (const SpecDefault &d : shader->specDefaults) {
-                for (uint32_t i = 0; i < specConstantsCount && !droppable; i++)
-                    droppable = specConstants[i].index == d.id && specConstants[i].value != d.value && genericDrops(d.id);
-            }
-        }
-        auto generic = [&]() -> const DkShader * {
-            std::vector<RenderSpecConstant> kept;
-            for (uint32_t i = 0; i < specConstantsCount; i++) {
-                if (!genericDrops(specConstants[i].index))
-                    kept.push_back(specConstants[i]);
-            }
-            g_deko3dStats.variantFallbacks++;
-            return loadVariant(base, kept.data(), uint32_t(kept.size()), nullptr);
-        };
-        bool failed = false;
         {
             std::lock_guard<std::mutex> lock(shader->mutex);
             auto it = shader->known.find(specKey);
-            if (it != shader->known.end()) {
-                if (it->second || !droppable)
-                    return it->second;
-                failed = true;  // failed (in the background): the generic variant from now on
-            }
+            if (it != shader->known.end())
+                return it->second;
         }
-        if (failed)
-            return generic();
         // The variant's text: the GLSL with the constants defined after its first line (#version).
         std::string source;
-        const std::string &glsl = *shader->glsl;
-        const size_t nl = glsl.find('\n');
+        const size_t nl = shader->glsl.find('\n');
         if (defines.empty() || nl == std::string::npos) {
-            source = glsl;
+            source = shader->glsl;
         }
         else {
-            source.reserve(glsl.size() + defines.size());
-            source.append(glsl, 0, nl + 1);
+            source.reserve(shader->glsl.size() + defines.size());
+            source.append(shader->glsl, 0, nl + 1);
             source += defines;
-            source.append(glsl, nl + 1, std::string::npos);
+            source.append(shader->glsl, nl + 1, std::string::npos);
         }
         const uint64_t key = fnv1a64(source.data(), source.size());
         Deko3DShaderVariant *variant = nullptr;
@@ -2089,45 +1464,10 @@ namespace plume {
                 dksh = shader->defaultDksh;
                 have = true;
             }
-            // banjo-nx (2026-10-23, asyncCacheReads): in the cache file, read in the background; the generic variant
-            // until then, but only when that one is at hand (loaded, or in the cache file itself): one that had to
-            // compile here would stop the draw for the compile, where reading this variant now costs one card read
-            // (the first batch-5 emulator run: a missing generic variant compiled on the render thread for minutes).
-            if (!have && droppable && g_deko3dOptions.asyncVariants && g_deko3dOptions.asyncCacheReads && g_cacheContains &&
-                g_cacheContains(key)) {
-                std::vector<RenderSpecConstant> kept;
-                for (uint32_t i = 0; i < specConstantsCount; i++) {
-                    if (!genericDrops(specConstants[i].index))
-                        kept.push_back(specConstants[i]);
-                }
-                if (const DkShader *fallback = loadVariant(base, kept.data(), uint32_t(kept.size()), nullptr, true)) {
-                    pending->key = key;
-                    pending->glsl = shader->glsl;
-                    pending->defines = defines;
-                    pending->stage = shader->stage;
-                    pending->name = shader->name;
-                    queueAsync(*pending, t_backgroundThread, true);
-                    g_deko3dStats.variantFallbacks++;
-                    return fallback;
-                }
-            }
             if (!have && g_cacheLookup && g_cacheLookup(key, dksh)) {
                 g_deko3dStats.shaderCacheHits++;
                 have = true;
             }
-            // banjo-nx (2026-10-21, asyncVariants): compiled on the uam thread in the background (once), the generic
-            // variant until then.
-            if (!have && droppable && g_deko3dOptions.asyncVariants) {
-                pending->key = key;
-                pending->glsl = shader->glsl;
-                pending->defines = defines;
-                pending->stage = shader->stage;
-                pending->name = shader->name;
-                queueAsync(*pending, t_backgroundThread);  // no room: the draw that needs it queues it (refresh)
-                return generic();
-            }
-            if (!have && noCompile)
-                return nullptr;  // banjo-nx (2026-10-23): the caller does without it
             if (!have) {
                 std::string log;
                 if (!compile(shader->stage, source, dksh, log)) {
@@ -2152,13 +1492,8 @@ namespace plume {
             variant = slot.get();
         }
         const DkShader *out = variant->valid ? &variant->shader : nullptr;
-        {
-            std::lock_guard<std::mutex> lock(shader->mutex);
-            shader->known[specKey] = out;
-        }
-        // banjo-nx (2026-10-21): a failed variant (in the background or not): its draws take the generic one.
-        if (out == nullptr && droppable)
-            return generic();
+        std::lock_guard<std::mutex> lock(shader->mutex);
+        shader->known[specKey] = out;
         return out;
     }
 
@@ -2279,9 +1614,6 @@ namespace plume {
         p->type = Deko3DPipeline::Type::Graphics;
         p->device = this;
         p->layout = static_cast<const Deko3DPipelineLayout *>(desc.pipelineLayout);
-        // banjo-nx (2026-10-21, asyncVariants): the epoch before any of its variants is queued, so one done meanwhile
-        // still moves it.
-        p->pendingEpoch = asyncEpoch.load(std::memory_order_acquire);
         const Deko3DShader *stages[3] = {static_cast<const Deko3DShader *>(desc.vertexShader),
                                          static_cast<const Deko3DShader *>(desc.geometryShader),
                                          static_cast<const Deko3DShader *>(desc.pixelShader)};
@@ -2316,15 +1648,9 @@ namespace plume {
                 continue;
             const bool own = i == 0 && !vsSpec.empty();
             const bool ownPs = i == 2 && !psSpec.empty();
-            const RenderSpecConstant *stageSpec = own ? vsSpec.data() : ownPs ? psSpec.data() : desc.specConstants;
-            const uint32_t stageSpecCount = own ? uint32_t(vsSpec.size()) : ownPs ? uint32_t(psSpec.size()) : desc.specConstantsCount;
-            Deko3DVariantRequest request;
-            const DkShader *s = loadVariant(stages[i], stageSpec, stageSpecCount,
-                                            g_deko3dOptions.asyncVariants ? &request : nullptr);
-            if (request.key != 0) {
-                p->pending[i] = std::move(request);
-                p->provisional.store(true, std::memory_order_relaxed);
-            }
+            const DkShader *s = loadVariant(stages[i], own ? vsSpec.data() : ownPs ? psSpec.data() : desc.specConstants,
+                                            own ? uint32_t(vsSpec.size()) : ownPs ? uint32_t(psSpec.size())
+                                                                                  : desc.specConstantsCount);
             if (!s) {
                 ok = false;
                 continue;
@@ -2337,22 +1663,13 @@ namespace plume {
             p->texBindings[i] = stages[i]->usage.texBindings;
             p->txqMask[i] = stages[i]->usage.txqMask;
             p->boundTextures = p->boundTextures || !p->texBindings[i].empty();
-            for (const Deko3DShaderUsage::TexBinding &b : p->texBindings[i]) {  // banjo-nx (2026-10-27)
-                p->texLines |= b.textureWord / 64u < 32u ? 1u << (b.textureWord / 64u) : ~0u;
-                if (b.samplerWord != Deko3DShaderUsage::SamplerNone)
-                    p->texLines |= b.samplerWord / 64u < 32u ? 1u << (b.samplerWord / 64u) : ~0u;
-            }
             p->textures = p->textures || stages[i]->usage.textures;
         }
         p->valid = ok;
-        // banjo-nx (2026-10-28): counted once, before anyone has the pipeline (the destructor or the refresh that finds
-        // its variants takes it off again).
-        if (p->provisional.load(std::memory_order_relaxed))
-            g_deko3dProvisionalPipelines.fetch_add(1, std::memory_order_relaxed);
         p->primitive = toDk(desc.primitiveTopology);
 
         dkRasterizerStateDefaults(&p->rasterizer);
-        p->rasterizer.cullMode = desc.cullMode == RenderCullMode::FRONT ? DkFace_Front : desc.cullMode == RenderCullMode::BACK ? DkFace_Back : desc.cullMode == RenderCullMode::FRONT_AND_BACK ? DkFace_FrontAndBack : DkFace_None;
+        p->rasterizer.cullMode = desc.cullMode == RenderCullMode::FRONT ? DkFace_Front : desc.cullMode == RenderCullMode::BACK ? DkFace_Back : DkFace_None;
         p->rasterizer.frontFace = desc.frontFace == RenderFrontFace::COUNTER_CLOCKWISE ? DkFrontFace_CCW : DkFrontFace_CW;
         // D3D's (and Vulkan's) provoking vertex is the first one.
         p->rasterizer.provokingVertex = DkProvokingVertex_First;
@@ -2368,17 +1685,6 @@ namespace plume {
         p->multisample.mode = toDkMsMode(desc.multisampling.sampleCount);
         p->multisample.rasterizerMode = p->multisample.mode;
         p->multisample.alphaToCoverageEnable = desc.alphaToCoverageEnabled;
-        // sasrt-nx (2026-10-30, Deko3DOptions::alphaToCoverageDither and msaaPositions).
-        p->multisample.alphaToCoverageDither = g_deko3dOptions.alphaToCoverageDither;
-        if (p->multisample.mode != DkMsMode_1x) {
-            g_deko3dStats.msaaPipelines.fetch_add(1, std::memory_order_relaxed);
-            if (desc.alphaToCoverageEnabled)
-                g_deko3dStats.msaaAlphaToCoverage.fetch_add(1, std::memory_order_relaxed);
-            if (g_deko3dOptions.msaaPositions) {
-                dkMultisampleStateSetLocations(&p->multisample, nullptr, 0);
-                g_deko3dStats.msaaPositioned.fetch_add(1, std::memory_order_relaxed);
-            }
-        }
 
         dkColorStateDefaults(&p->color);
         if (desc.logicOpEnabled)

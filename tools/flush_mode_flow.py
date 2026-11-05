@@ -81,7 +81,38 @@ GOTO = re.compile(r'^goto (loc_[0-9A-Fa-f]+);$')
 IFGOTO = re.compile(r'^if \(.*\) goto (loc_[0-9A-Fa-f]+);$')
 # Also the return of a leaf function after tools/leaf_locals.py: `{ REX_LEAF_STORE(l_r3, r3); return; }`.
 RETURN = re.compile(r'^(?:\{ (?:REX_LEAF_STORE\(\w+, \w+\); )+)?return\b[^;]*;(?: \})?$')
-DIRECT_CALL = re.compile(r'^__imp__(sub_[0-9A-F]{8})\(ctx, base\);$')
+_IMP_CALL = re.compile(r'^__imp__(sub_[0-9A-F]{8})\(ctx, base\);$')
+_HOOKED_CALL = re.compile(r'^(sub_[0-9A-F]{8})\(ctx, base\);$')
+
+
+def _transparent_copies():
+    """sa2-nx (2026-10-28): the bulk localized copies (app/src/cpu/hot/localized_bulk.txt). A copy runs its original's
+    own statements (tools/localize_native.py), its flush-mode statements included, and its hook runs the original when
+    the copy is off: a call through such a hook leaves the mode the original leaves, as a direct call does."""
+    path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'app', 'src', 'cpu', 'hot',
+                        'localized_bulk.txt')
+    if not os.path.exists(path):
+        return frozenset()
+    return frozenset(m.group(1).upper() for m in re.finditer(r'^([0-9A-Fa-f]{8})\b', open(path, encoding='utf-8').read(),
+                                                              re.M))
+
+
+TRANSPARENT = _transparent_copies()
+
+
+class _DirectCall:
+    """DIRECT_CALL.match(s): a direct call of a recompiled function, or a call through a transparent copy's hook."""
+
+    @staticmethod
+    def match(s):
+        m = _IMP_CALL.match(s)
+        if m:
+            return m
+        m = _HOOKED_CALL.match(s)
+        return m if m and m.group(1)[4:] in TRANSPARENT else None
+
+
+DIRECT_CALL = _DirectCall()
 TRAILING_COMMENT = re.compile(r'^(.*?[;{}:])\s*//.*$')
 # Hands ctx to other code, or touches the mode word some other way.
 RESET = re.compile(r'\bctx\s*[,)]|REX_CALL_INDIRECT_FUNC|fpscr|setjmp|longjmp|FlushMode|REX_FLUSH_')
@@ -275,8 +306,6 @@ def addresses_in_image(path, wanted):
         sys.exit('ERROR (post-codegen patch): flush_mode_flow: the image dump is not a PE image')
     sections, opt_size = struct.unpack_from('<H', image, pe + 6)[0], struct.unpack_from('<H', image, pe + 20)[0]
     base = struct.unpack_from('<I', image, pe + 24 + 28)[0]
-    if base < 0x80000000:  # kameo-nx: Kameo's PE header says 0x400000; its XEX loads at 0x82000000
-        base = 0x82000000
     found = {(base + struct.unpack_from('<I', image, pe + 24 + 16)[0]) & 0xFFFFFFFF} & wanted
     table = pe + 24 + opt_size
     for i in range(sections):
@@ -302,13 +331,10 @@ def addresses_in_text(folders, tomls):
                 if name.endswith(('.cpp', '.h', '.inc', '.hpp', '.c')):
                     text = open(os.path.join(d, name), encoding='utf-8', errors='ignore').read()
                     found.update(int(x, 16) for x in ADDRESS.findall(text))
-    # banjo-nx: several entries, each a folder (its *.toml, not its subfolders) or one toml file. Banjo's hook lists
-    # are in app/config next to renut_funcs.toml, the list of every function boundary, which must not be read.
-    for entry in ([tomls] if isinstance(tomls, str) else (tomls or [])):
-        paths = [entry] if os.path.isfile(entry) else             [os.path.join(entry, name) for name in os.listdir(entry)] if os.path.isdir(entry) else []
-        for path in paths:
-            if path.endswith('.toml'):
-                text = open(path, encoding='utf-8', errors='ignore').read()
+    if tomls and os.path.isdir(tomls):
+        for name in os.listdir(tomls):
+            if name.endswith('.toml'):
+                text = open(os.path.join(tomls, name), encoding='utf-8', errors='ignore').read()
                 found.update(int(x, 16) for x in ADDRESS.findall(text))
     return found
 
@@ -320,7 +346,7 @@ def main():
     ap.add_argument('--image', help="the code generator's image dump: enables the entry modes")
     ap.add_argument('--sources', nargs='*', default=[os.path.join(root, 'app', 'src'), os.path.join(root, 'sdk', 'src'),
                                                      os.path.join(root, 'sdk', 'include')])
-    ap.add_argument('--tomls', nargs='*', default=[os.path.join(root, 'app')])
+    ap.add_argument('--tomls', default=os.path.join(root, 'app'))
     ap.add_argument('--check', action='store_true')
     ap.add_argument('--undo', action='store_true')
     ap.add_argument('--redo', action='store_true', help='undo and prove again, writing only files that change')

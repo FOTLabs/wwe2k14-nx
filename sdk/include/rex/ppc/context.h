@@ -97,7 +97,7 @@ struct CRRegister {
 
   inline void compare(double left, double right) noexcept {
 #ifndef REX_NO_FAST_FCMP
-    // Mass Effect diet: same truth table, but the quiet comparison builtins let one fcmp serve all four
+    // Codegen diet: same truth table, but the quiet comparison builtins let one fcmp serve all four
     // flags (the relational operators and == compiled to fcmpe and fcmp pairs plus NaN tests).
     un = __builtin_isunordered(left, right);
     lt = __builtin_isless(left, right);

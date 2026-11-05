@@ -134,13 +134,6 @@ def convert(src, stage, ubo_map, sampler_words='ids'):
     # the uploaded constants (plume_deko3d: dkCmdBufBindTextures). The others stay bindless (dkh).
     bound = sampler_words == 'handle'
     bindings = {}  # (sampler type, texture word offset, sampler word offset or None) -> binding
-    # katamari-nx (2026-10-30): host shaders' multisampled textures (the depth resolve's texelFetch of a 4x depth
-    # target) are BOUND textures, bindings 0.. in order of first use: the renderer binds them by descriptor slot
-    # (plume::Deko3DBindFragmentTextures). A bindless multisampled fetch compiles to TLD.MS with the handle in a
-    # register, which Ryujinx's shader translator cannot follow ("Failed to find handle source for bindless access of
-    # type texture2DMS": the fetch became 0, the depth of field read depth 0 everywhere and blurred the whole scene);
-    # bound, uam emits the multisampled TLDS.LZ form, which it decodes.
-    ms_bound = {}  # index expression -> (binding, sampler type)
     temps = {m.group(1): m.group(2).strip() for m in re.finditer(r'^\s*uint (_\d+) = ([^;]+);', src, re.M)}
 
     def bind(stype, t_off, s_off):
@@ -233,13 +226,7 @@ def convert(src, stage, ubo_map, sampler_words='ids'):
             # A texture alone (texelFetch, textureSize, textureQueryLevels) uses no sampler: bound with sampler 0, or
             # bindless with the word as it is, whose low 20 bits are the image id (the hardware ignores the sampler half
             # for these), a handle Ryujinx's shader translator follows straight to the constant buffer.
-            stype = textures[m.group(1)]
-            if not bound and var is None and stype.endswith('sampler2DMS'):
-                key = strip_index_mask(expr)
-                if key not in ms_bound:
-                    ms_bound[key] = (len(ms_bound), stype)
-                var = f'dk_ms_b{ms_bound[key][0]}'
-            out.append(var if var else f'{stype}(uvec2(uint({strip_index_mask(expr)}), 0u))')
+            out.append(var if var else f'{textures[m.group(1)]}(uvec2(uint({strip_index_mask(expr)}), 0u))')
             pos = after
         text = ''.join(out)
     for s in samplers:
@@ -373,11 +360,7 @@ def convert(src, stage, ubo_map, sampler_words='ids'):
         for k in range(int(m.group(2) or 1)):
             ssbo_mask |= 1 << (int(m.group(1)) + k)
     bindless = textures and ('dkh(' in text or 'uvec2(uint(' in text)
-    # tex=1 also for bound multisampled textures: their handles index the same image descriptor set, which plume binds
-    # only for pipelines that read textures.
-    meta = f'// banjo-dk ubo=0x{ubo_mask:x} ssbo=0x{ssbo_mask:x} tex={1 if (bindless or ms_bound) else 0}'
-    if ms_bound:
-        meta += f' msb={len(ms_bound)}'
+    meta = f'// banjo-dk ubo=0x{ubo_mask:x} ssbo=0x{ssbo_mask:x} tex={1 if bindless else 0}'
     if vin:
         meta += ' vin=' + ','.join(map(str, vin))
     if bindings:
@@ -403,8 +386,6 @@ def convert(src, stage, ubo_map, sampler_words='ids'):
             extra.append('#define dkh(t, s) uvec2(uint(t) | (uint(s) << 20u), 0u)')
     for (stype, _, _), k in sorted(bindings.items(), key=lambda kv: kv[1]):
         extra.append(f'layout(binding = {k}) uniform {stype} dk_tex_b{k};')
-    for k, stype in sorted(ms_bound.values()):
-        extra.append(f'layout(binding = {k}) uniform {stype} dk_ms_b{k};')
     lines[1:1] = extra
     return '\n'.join(lines), notes
 

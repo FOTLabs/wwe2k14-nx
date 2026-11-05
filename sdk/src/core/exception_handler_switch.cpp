@@ -508,6 +508,21 @@ void WriteCrashFile(const char* data, size_t len) {
       (fsdevTranslatePath("sdmc:/switch/rex_crash.log", &fs, path) < 0 || !fs)) {
     return;
   }
+  // sa2-nx: logs/ and logs/rex/ are only created when something is written there (switch_crash_hooks.c). Both levels,
+  // with the file system's own calls (no allocation here); each fails harmlessly when it exists.
+  {
+    char folder[FS_MAX_PATH];
+    std::snprintf(folder, sizeof(folder), "%s", path);
+    if (char* last = std::strrchr(folder, '/')) {
+      *last = '\0';
+      if (char* parent = std::strrchr(folder, '/')) {
+        *parent = '\0';
+        fsFsCreateDirectory(fs, folder);
+        *parent = '/';
+      }
+      fsFsCreateDirectory(fs, folder);
+    }
+  }
   fsFsCreateFile(fs, path, 0, 0);  // fails if it already exists, which is fine
   FsFile f;
   if (R_FAILED(fsFsOpenFile(fs, path, FsOpenMode_Write | FsOpenMode_Append, &f))) {

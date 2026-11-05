@@ -106,7 +106,7 @@ struct PipelineInputs {
 // Built pipeline for the key, compiling it on first use unless the pipeline
 // list (below) built it ahead. nullptr on failure (logged once per key).
 plume::RenderPipeline *GetPipelineLocked(const PipelineKey &key, const PipelineInputs &inputs);
-// banjo-nx (2026-10-20, from sa2-nx, banjo_renut_chain_reuse): GetPipelineLocked's calls so far, and the prebuild epoch.
+// sa2-nx (2026-10-20, sa2_renut_chain_reuse): GetPipelineLocked's calls so far, and the prebuild epoch.
 uint64_t PipelineLookupsLocked();
 uint64_t PrebuildEpochLocked();
 
@@ -135,16 +135,7 @@ struct PipelineCounts {
   size_t prebuilt_unused = 0;
   size_t waiting = 0;
   size_t listed = 0;
-  size_t released = 0;  // banjo-nx (2026-10-28): prebuilt ones given back unused so far (ReleaseIdlePrebuiltPipelines)
 };
 PipelineCounts PipelineCountsLocked();
-// banjo-nx (2026-10-28, per-draw night): whether the last GetPipelineLocked answer was provisional (a specialised key's
-// generic pipeline while its own is built: the answer changes with the prebuild epoch). Render thread.
-bool LastPipelineProvisionalLocked();
-// kameo-nx (2026-11-04): banjo_renut_poly_offset, on deko3d.
-bool PolyOffsetOn();
-// banjo-nx (2026-10-28, the heap): the prebuilt pipelines no draw has taken for banjo_renut_prebuild_release_s go
-// back to the heap (their jobs stay: built again if a draw asks). Render thread, once a frame (checks every 20 s).
-void ReleaseIdlePrebuiltPipelines();
 
 } // namespace renut::gpu

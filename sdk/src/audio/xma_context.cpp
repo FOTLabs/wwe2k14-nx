@@ -21,7 +21,6 @@
 #include <set>
 #include <system_error>
 #include <thread>
-#include <unordered_map>  // banjo-nx (2026-10-27): the frame cache
 #include <vector>
 
 #include <rex/audio/xma/context.h>
@@ -65,37 +64,6 @@ REXCVAR_DEFINE_INT32(audio_dump_xma_mb, 32, "Audio",
                      "Diagnostic: maximum MB of accumulated XMA audio not yet written");
 REXCVAR_DEFINE_INT32(audio_dump_xma_min_s, 2, "Audio",
                      "Diagnostic: minimum seconds of an XMA sound that are saved when it ends");
-// banjo-nx (2026-10-27, #4): the decoded-frame cache (XmaContext::DecodeFrame).
-REXCVAR_DEFINE_BOOL(banjo_xma_frame_cache, true, "Banjo/Audio",
-                    "XMA: a frame decoded after the same frames since the codec was opened (a sound played again "
-                    "from its start) takes the samples decoded the first time instead of FFmpeg's decode (exact)");
-REXCVAR_DEFINE_BOOL(banjo_xma_frame_cache_verify, false, "Banjo/Debug",
-                    "XMA frame cache: decode every frame anyway and compare the cached samples with FFmpeg's; the log "
-                    "counts the answers and the differences every 10 s");
-// katamari-nx (2026-10-31): the console's constant tone (an XMA context repeating one 128-sample subframe).
-REXCVAR_DEFINE_INT32(audio_xma_loop_trace, 0, "Audio",
-                     "Diagnostic: log the loop fields of a context each time it jumps back to its loop start "
-                     "or decodes the same frame several times in a row (at most this many lines a context; "
-                     "0 = off). Also: a sound's input ending, the game re-submitting input or re-validating the "
-                     "output, a drained output marked done, a clear");
-// katamari-nx (2026-11-01): rc5's whole-buffer loop made the one-shot effects loop forever (the user's console run).
-// The trace of runs menu6_end and game6_end: every sound with loop count 255 and no loop end that reached the end of
-// its input was released by the game 60-70 ms later (3 on the menus, 16 in the practice room); the game's own loops
-// re-submit their buffer. So they are one-shots that play to their end (off is the default since rc6).
-REXCVAR_DEFINE_BOOL(audio_xma_whole_buffer_loop, false, "Audio",
-                    "XMA: a context with a loop count and no loop end (loop end below bit 32) goes back to its first "
-                    "frame past the buffer's last one (rc5: Beautiful Katamari's one-shot effects then loop forever). "
-                    "false = it plays to the end of its input, as Xenia's decoder does (no frame starts at such an "
-                    "end) and as the game expects");
-REXCVAR_DEFINE_BOOL(audio_xma_output_done_when_drained, false, "Audio",
-                    "XMA: a pass that finds no input left, nothing pending and the output ring empty (the game took "
-                    "every sample) clears output_buffer_valid, as Xenia clears it whenever the ring is empty after a "
-                    "pass: the sound is done. false = only a pass that wrote PCM and filled the ring clears it "
-                    "(banjo-nx's rule)");
-REXCVAR_DEFINE_INT32(banjo_xma_frame_cache_mb, 24, "Banjo/Audio",
-                     "XMA frame cache: memory for the decoded frames (about 2 KB each); full, it starts again")
-    .range(1, 256);
-
 
 namespace {
 
@@ -328,225 +296,6 @@ XmaContext::~XmaContext() {
   }
 }
 
-
-// ---------------------------------------------------------------------------
-// banjo-nx (2026-10-27, the user's request: #4 of the CPU-gap table, a cache of decoded XMA frames).
-// The codec's output for a frame depends on that frame and on what the codec decoded before it since it was opened
-// (WMA Pro's overlap-add tail, the previous block's length, the scale factors it may reuse), nothing else: the codec
-// is opened per format (rate, channels) and reopened for every new sound (ResetDecoderState). So the frames given to a
-// codec since it was opened form a chain, and the same chain gives the same samples. The cache keeps each chain as a
-// tree of nodes (the format at the root; a node per frame: its parent, the packet's exact bytes, the converted samples):
-// a sound played again from its start, frame for frame the same, is answered from the nodes without FFmpeg. The codec
-// does not see the frames the cache answered; they are kept (cache_pending_) and decoded, output discarded, before the
-// first frame the cache cannot answer, so the codec's state is always the one its chain gives. Exact: every answer is a
-// node reached by the same packets, compared byte for byte, from the same fresh codec.
-// Bounded: at most kMaxPending frames answered in a row (about 2.7 s of 48 kHz audio: short repeated sounds; a longer
-// run catches up and decodes as before), banjo_xma_frame_cache_mb of nodes (then the cache starts again, at a moment no
-// context has frames to catch up with: the contexts' chains of the old one are no longer known, nothing is lost).
-// ---------------------------------------------------------------------------
-namespace {
-
-constexpr size_t kMaxPending = 256;
-constexpr uint64_t kRootBit = uint64_t(1) << 63;
-
-struct FrameNode {
-  uint64_t parent = 0;
-  std::vector<uint8_t> packet;  // the AVPacket's bytes: the padding byte and the frame
-  std::array<uint8_t, XmaContext::kBytesPerFrameChannel * 2> pcm;
-  uint32_t pcm_bytes = 0;
-};
-
-struct FrameCache {
-  std::mutex mutex;
-  uint32_t epoch = 1;                                         // a node id is epoch << 32 | index + 1
-  std::deque<FrameNode> nodes;  // (a deque: a node stays where it is while others are added)
-  std::unordered_map<uint64_t, std::vector<uint32_t>> by_key;  // hash of (parent, packet) -> node indices
-  size_t bytes = 0;
-  size_t pending = 0;  // frames answered that a codec has not decoded yet, over every context
-  // The 10 s counts (the XMA decoder's report).
-  uint64_t answered = 0, decoded = 0, caught_up = 0, verified = 0, differ = 0, restarts = 0;
-};
-FrameCache& Cache() {
-  static FrameCache c;
-  return c;
-}
-
-uint64_t RootNode(int sample_rate, bool stereo) {
-  return kRootBit | uint64_t(uint32_t(sample_rate)) << 1 | uint64_t(stereo);
-}
-
-// The table's key for (parent, packet): only for finding candidates (FindNode compares the bytes).
-// banjo-nx (2026-10-27, ARM pass): the A57's CRC32C instructions, 8 bytes each in two independent streams (the
-// instruction's latency is 3 cycles; two chains keep it busy), where a multiply-xor a word was a 5-cycle chain: a
-// 1-2 KB packet hashed at about a third of the cost. Other targets: the multiply-xor form.
-uint64_t PacketKey(uint64_t parent, const uint8_t* data, size_t size) {
-#if defined(__ARM_FEATURE_CRC32)
-  uint32_t a = uint32_t(parent) ^ uint32_t(size), b = uint32_t(parent >> 32);
-  size_t i = 0;
-  for (; i + 16 <= size; i += 16) {
-    uint64_t v0, v1;
-    std::memcpy(&v0, data + i, 8);
-    std::memcpy(&v1, data + i + 8, 8);
-    a = __builtin_aarch64_crc32cx(a, v0);
-    b = __builtin_aarch64_crc32cx(b, v1);
-  }
-  for (; i < size; ++i) a = __builtin_aarch64_crc32cb(a, data[i]);
-  return (uint64_t(b) << 32 | a) ^ parent * 0x9E3779B97F4A7C15ull;
-#else
-  uint64_t h = parent * 0x9E3779B97F4A7C15ull ^ size;
-  size_t i = 0;
-  for (; i + 8 <= size; i += 8) {
-    uint64_t v;
-    std::memcpy(&v, data + i, 8);
-    h = (h ^ v) * 0xFF51AFD7ED558CCDull;
-    h ^= h >> 29;
-  }
-  for (; i < size; ++i) h = (h ^ data[i]) * 0x100000001B3ull;
-  return h ^ (h >> 32);
-#endif
-}
-
-// The node 'parent' leads to with this packet, or null. Under the cache's lock.
-FrameNode* FindNode(FrameCache& c, uint64_t parent, const uint8_t* data, size_t size, uint64_t* id) {
-  if (!(parent & kRootBit) && uint32_t(parent >> 32) != c.epoch) return nullptr;
-  auto it = c.by_key.find(PacketKey(parent, data, size));
-  if (it == c.by_key.end()) return nullptr;
-  for (uint32_t index : it->second) {
-    FrameNode& n = c.nodes[index];
-    if (n.parent == parent && n.packet.size() == size && std::memcmp(n.packet.data(), data, size) == 0) {
-      *id = uint64_t(c.epoch) << 32 | (index + 1);
-      return &n;
-    }
-  }
-  return nullptr;
-}
-
-// A new node; 0 when 'parent' is of an older epoch. Under the cache's lock.
-uint64_t AddNode(FrameCache& c, uint64_t parent, const uint8_t* data, size_t size, const uint8_t* pcm,
-                 uint32_t pcm_bytes) {
-  if (!(parent & kRootBit) && uint32_t(parent >> 32) != c.epoch) return 0;
-  const size_t cost = sizeof(FrameNode) + size;
-  const size_t limit = size_t(REXCVAR_GET(banjo_xma_frame_cache_mb)) << 20;
-  if (c.bytes + cost > limit) {
-    // Full: start again, only while no context has frames to catch up with (their packets are the nodes'); every
-    // chain of the old epoch becomes unknown (a root's children are made again). Otherwise no new node.
-    if (c.pending) return 0;
-    c.nodes.clear();
-    c.by_key.clear();
-    c.bytes = 0;
-    ++c.epoch;
-    ++c.restarts;
-    if (!(parent & kRootBit)) return 0;
-  }
-  const uint32_t index = uint32_t(c.nodes.size());
-  FrameNode& n = c.nodes.emplace_back();
-  n.parent = parent;
-  n.packet.assign(data, data + size);
-  std::memcpy(n.pcm.data(), pcm, pcm_bytes);
-  n.pcm_bytes = pcm_bytes;
-  c.by_key[PacketKey(parent, data, size)].push_back(index);
-  c.bytes += cost;
-  return uint64_t(c.epoch) << 32 | (index + 1);
-}
-
-FrameNode& NodeOf(FrameCache& c, uint64_t id) { return c.nodes[uint32_t(id) - 1]; }
-
-}  // namespace
-
-static std::string XmaFrameCacheReport() {
-  FrameCache& c = Cache();
-  std::lock_guard<std::mutex> lock(c.mutex);
-  if (!c.answered && !c.decoded) return {};
-  std::string out = fmt::format(
-      "XMA frame cache (banjo_xma_frame_cache): {} frames answered, {} decoded ({:.1f} % answered), {} decoded again "
-      "to catch the codec up; verify {} checked, {} differ; {} nodes, {:.1f} MB, {} restarts",
-      c.answered, c.decoded, 100.0 * double(c.answered) / double(c.answered + c.decoded), c.caught_up, c.verified,
-      c.differ, c.nodes.size(), double(c.bytes) / 1048576.0, c.restarts);
-  c.answered = c.decoded = c.caught_up = c.verified = c.differ = 0;
-  return out;
-}
-
-// The frame in av_packet_ (PreparePacket) decoded into raw_frame_, from the cache when it can answer. 'prepared' is
-// PrepareDecoder's result (1: the codec was opened again, a fresh chain).
-bool XmaContext::DecodeFrame(int prepared, int sample_rate, bool stereo) {
-  static const bool on = REXCVAR_GET(banjo_xma_frame_cache);
-  static const bool verify = REXCVAR_GET(banjo_xma_frame_cache_verify);
-  if (prepared == 1) {
-    // A fresh codec: the frames it was not given no longer matter.
-    if (!cache_pending_.empty()) {
-      FrameCache& c = Cache();
-      std::lock_guard<std::mutex> lock(c.mutex);
-      c.pending -= cache_pending_.size();
-      cache_pending_.clear();
-    }
-    cache_node_ = RootNode(sample_rate, stereo);
-  }
-  auto decode = [&]() {
-    if (!DecodePacket(av_context_, av_packet_, av_frame_)) return false;
-    ConvertFrame(reinterpret_cast<const uint8_t**>(&av_frame_->data), stereo, raw_frame_.data());
-    return true;
-  };
-  if (!on) return decode();
-  {
-    static std::chrono::steady_clock::time_point last = std::chrono::steady_clock::now();
-    const auto now = std::chrono::steady_clock::now();
-    if (now - last >= std::chrono::seconds(10)) {
-      last = now;
-      if (const std::string r = XmaFrameCacheReport(); !r.empty()) REXAPU_INFO("{}", r);
-    }
-  }
-  const uint32_t pcm_bytes = kBytesPerFrameChannel << uint32_t(stereo);
-  FrameCache& c = Cache();
-  std::lock_guard<std::mutex> lock(c.mutex);
-  uint64_t id = 0;
-  FrameNode* hit = cache_node_ ? FindNode(c, cache_node_, av_packet_->data, size_t(av_packet_->size), &id) : nullptr;
-  if (hit && hit->pcm_bytes == pcm_bytes && !verify && cache_pending_.size() < kMaxPending) {
-    std::memcpy(raw_frame_.data(), hit->pcm.data(), pcm_bytes);
-    cache_pending_.push_back(id);
-    ++c.pending;
-    cache_node_ = id;
-    ++c.answered;
-    return true;
-  }
-  // The codec catches up with the frames the cache answered (their samples are already out), then decodes this one.
-  if (!cache_pending_.empty()) {
-    uint8_t* const data = av_packet_->data;
-    const int size = av_packet_->size;
-    for (uint64_t pending : cache_pending_) {
-      FrameNode& n = NodeOf(c, pending);  // (no restart while frames are pending: AddNode)
-      av_packet_->data = n.packet.data();
-      av_packet_->size = int(n.packet.size());
-      DecodePacket(av_context_, av_packet_, av_frame_);
-      ++c.caught_up;
-    }
-    av_packet_->data = data;
-    av_packet_->size = size;
-    c.pending -= cache_pending_.size();
-    cache_pending_.clear();
-  }
-  if (!decode()) {
-    cache_node_ = 0;  // an error: its state from here is not one the cache knows
-    return false;
-  }
-  ++c.decoded;
-  if (hit && hit->pcm_bytes == pcm_bytes) {
-    // verify mode (or a long run): the decoded samples against the node's
-    ++c.verified;
-    if (std::memcmp(raw_frame_.data(), hit->pcm.data(), pcm_bytes) != 0) {
-      ++c.differ;
-      static uint32_t logged = 0;
-      if (logged++ < 16)
-        REXAPU_ERROR("banjo_xma_frame_cache_verify: context {}: a cached frame differs from FFmpeg's decode", id_);
-    }
-    cache_node_ = id;
-    return true;
-  }
-  if (cache_node_)
-    cache_node_ = AddNode(c, cache_node_, av_packet_->data, size_t(av_packet_->size), raw_frame_.data(), pcm_bytes);
-  return true;
-}
-
-
 int XmaContext::Setup(uint32_t id, memory::Memory* memory, uint32_t guest_ptr) {
   id_ = id;
   memory_ = memory;
@@ -639,28 +388,7 @@ bool XmaContext::Work() {
   XMA_CONTEXT_DATA data(context_ptr);
   const XMA_CONTEXT_DATA initial_data = data;
 
-  // katamari-nx (2026-11-01): audio_xma_loop_trace, what the game changed since the last pass (trace only).
-  if (trace_stored_known_ && REXCVAR_GET(audio_xma_loop_trace) > 0) {
-    const uint8_t inputs = uint8_t(data.input_buffer_0_valid | (data.input_buffer_1_valid << 1));
-    if ((inputs & ~trace_stored_inputs_) && TraceOn()) {
-      REXAPU_INFO("XMA trace: context {} input re-submitted: valid {}{} (left {}{}), buffer {}, read bit {}, packets "
-                  "{}/{}, loop start {} end {} count {}, output valid {}",
-                  id(), uint32_t(data.input_buffer_0_valid), uint32_t(data.input_buffer_1_valid),
-                  trace_stored_inputs_ & 1, trace_stored_inputs_ >> 1, uint32_t(data.current_buffer),
-                  uint32_t(data.input_buffer_read_offset), uint32_t(data.input_buffer_0_packet_count),
-                  uint32_t(data.input_buffer_1_packet_count), uint32_t(data.loop_start), uint32_t(data.loop_end),
-                  uint32_t(data.loop_count), uint32_t(data.output_buffer_valid));
-    }
-    if (data.output_buffer_valid && !trace_stored_output_ && TraceOn()) {
-      REXAPU_INFO("XMA trace: context {} output re-validated (read {} write {} of {} blocks), inputs {}{}", id(),
-                  uint32_t(data.output_buffer_read_offset), uint32_t(data.output_buffer_write_offset),
-                  uint32_t(data.output_buffer_block_count), uint32_t(data.input_buffer_0_valid),
-                  uint32_t(data.input_buffer_1_valid));
-    }
-  }
-
   if (!data.output_buffer_valid) {
-    NoteStored(context_ptr);
     return true;
   }
 
@@ -671,7 +399,6 @@ bool XmaContext::Work() {
     data.error_status = 4;
     data.output_buffer_valid = 0;
     StoreContextMerged(data, initial_data, context_ptr);
-    NoteStored(context_ptr);
     return true;
   }
 
@@ -697,7 +424,6 @@ bool XmaContext::Work() {
       data.output_buffer_valid = 0;
     }
     StoreContextMerged(data, initial_data, context_ptr);
-    NoteStored(context_ptr);
     NoteProduction(output_bytes_written != 0, 1, data);  // Measurement only
     return true;
   }
@@ -710,7 +436,6 @@ bool XmaContext::Work() {
 
   if (minimum_subframe_decode_count > remaining_subframe_blocks_in_output_buffer_) {
     StoreContextMerged(data, initial_data, context_ptr);
-    NoteStored(context_ptr);
     NoteProduction(true, 0, data);  // output full, not silence
     return true;
   }
@@ -752,39 +477,11 @@ bool XmaContext::Work() {
   // Equal pointers mean full only if PCM was written this time.
   if (output_bytes_written && output_rb.empty()) {
     data.output_buffer_valid = 0;
-  } else if (REXCVAR_GET(audio_xma_output_done_when_drained) && !output_bytes_written && output_rb.empty() &&
-             !data.IsAnyInputBufferValid() && !current_frame_remaining_subframes_) {
-    // katamari-nx (2026-11-01): no input, nothing pending, every sample taken: the sound is done.
-    data.output_buffer_valid = 0;
-    if (TraceOn()) {
-      REXAPU_INFO("XMA trace: context {} output drained with no input left: output marked done (loop count {})",
-                  id(), uint32_t(data.loop_count));
-    }
   }
 
   StoreContextMerged(data, initial_data, context_ptr);
-  NoteStored(context_ptr);
   NoteProduction(output_bytes_written != 0, silence_reason, data);  // Measurement only
   return true;
-}
-
-bool XmaContext::TraceOn() {
-  const int32_t trace = REXCVAR_GET(audio_xma_loop_trace);
-  if (trace <= 0 || trace_lines_ >= uint32_t(trace)) {
-    return false;
-  }
-  ++trace_lines_;
-  return true;
-}
-
-void XmaContext::NoteStored(const uint8_t* context_ptr) {
-  if (REXCVAR_GET(audio_xma_loop_trace) <= 0) {
-    return;
-  }
-  const XMA_CONTEXT_DATA stored(context_ptr);
-  trace_stored_inputs_ = uint8_t(stored.input_buffer_0_valid | (stored.input_buffer_1_valid << 1));
-  trace_stored_output_ = stored.output_buffer_valid;
-  trace_stored_known_ = true;
 }
 
 void XmaContext::Enable() {
@@ -809,14 +506,8 @@ void XmaContext::Clear() {
 
   auto context_ptr = memory()->TranslateVirtual(guest_ptr());
   XMA_CONTEXT_DATA data(context_ptr);
-  if (TraceOn()) {
-    REXAPU_INFO("XMA trace: context {} cleared by the game (inputs {}{}, output valid {}, loop count {})", id(),
-                uint32_t(data.input_buffer_0_valid), uint32_t(data.input_buffer_1_valid),
-                uint32_t(data.output_buffer_valid), uint32_t(data.loop_count));
-  }
   ClearLocked(&data);
   data.Store(context_ptr);
-  NoteStored(context_ptr);
 }
 
 void XmaContext::ClearLocked(XMA_CONTEXT_DATA* data) {
@@ -862,14 +553,7 @@ void XmaContext::Release() {
   set_is_allocated(false);
   ResetDecoderState();
   auto context_ptr = memory()->TranslateVirtual(guest_ptr());
-  if (TraceOn()) {
-    const XMA_CONTEXT_DATA data(context_ptr);
-    REXAPU_INFO("XMA trace: context {} released by the game (inputs {}{}, output valid {}, loop count {})", id(),
-                uint32_t(data.input_buffer_0_valid), uint32_t(data.input_buffer_1_valid),
-                uint32_t(data.output_buffer_valid), uint32_t(data.loop_count));
-  }
   std::memset(context_ptr, 0, sizeof(XMA_CONTEXT_DATA));
-  NoteStored(context_ptr);
 }
 
 void XmaContext::SwapInputBuffer(XMA_CONTEXT_DATA* data) {
@@ -883,14 +567,14 @@ void XmaContext::SwapInputBuffer(XMA_CONTEXT_DATA* data) {
 }
 
 void XmaContext::UpdateLoopStatus(XMA_CONTEXT_DATA* data) {
-  // katamari-nx (2026-10-31): a loop end below the first frame is no loop (Decode).
-  if (data->loop_count == 0 || data->loop_end < kBitsPerPacketHeader) {
+  if (data->loop_count == 0) {
     return;
   }
 
   const uint32_t loop_start = std::max(kBitsPerPacketHeader, data->loop_start);
+  const uint32_t loop_end = std::max(kBitsPerPacketHeader, data->loop_end);
 
-  if (data->input_buffer_read_offset != data->loop_end) {
+  if (data->input_buffer_read_offset != loop_end) {
     return;
   }
 
@@ -1250,14 +934,10 @@ void XmaContext::Decode(XMA_CONTEXT_DATA* data) {
 
   // Loop-end frame: decode it here (output limited to loop_subframe_end),
   // jump to loop_start afterwards in the next-offset step.
-  // katamari-nx (2026-10-31): a loop end below the first frame (bit 32) is no loop. Beautiful Katamari plays its
-  // one-shot 44.1 kHz sounds with loop count 255 and loop start = end = 0; clamping the end up to 32 made the first
-  // frame a loop end, so each of them replayed one 128-sample subframe until the voice was reset (a constant
-  // 344.5 Hz tone on the menus, and those sounds never played). No frame starts below bit 32, so the hardware never
-  // meets such an end and the sound plays to its end.
   bool is_loop_end_frame = false;
-  if (data->loop_count > 0 && data->loop_end >= kBitsPerPacketHeader) {
-    is_loop_end_frame = (data->input_buffer_read_offset == data->loop_end);
+  if (data->loop_count > 0) {
+    const uint32_t loop_end = std::max(kBitsPerPacketHeader, data->loop_end);
+    is_loop_end_frame = (data->input_buffer_read_offset == loop_end);
   }
 
   if (!data->output_buffer_block_count) {
@@ -1296,9 +976,6 @@ void XmaContext::Decode(XMA_CONTEXT_DATA* data) {
 
   // Full packet skip (0xFF) -- no new frames begin in this packet.
   if (skip_count == 0xFF) {
-    if (LoopWholeBuffer(data, packet_index + 1, current_input_packet_count)) {
-      return;
-    }
     AdvanceInputPacket(data, packet_index + 1);
     return;
   }
@@ -1377,15 +1054,15 @@ void XmaContext::Decode(XMA_CONTEXT_DATA* data) {
 
   raw_frame_.fill(0);
 
-  const int prepared = PrepareDecoder(data->sample_rate, bool(data->is_stereo));
-  if (prepared < 0) {
+  if (PrepareDecoder(data->sample_rate, bool(data->is_stereo)) < 0) {
     data->error_status = 4;
     return;
   }
   PreparePacket(packet_info.current_frame_size_, padding_start);
-  // banjo-nx (2026-10-27, #4): decoded, or answered by the frame cache (DecodeFrame converts it into raw_frame_).
-  const bool decoded = DecodeFrame(prepared, GetSampleRate(data->sample_rate), bool(data->is_stereo));
+  const bool decoded = DecodePacket(av_context_, av_packet_, av_frame_);
   if (decoded) {
+    ConvertFrame(reinterpret_cast<const uint8_t**>(&av_frame_->data), bool(data->is_stereo),
+                 raw_frame_.data());
     // Diagnostic (audio_dump_xma_s): the whole frame as it comes out of FFmpeg.
     DumpXma(id(), 0, GetSampleRate(data->sample_rate), data->is_stereo ? 2 : 1, raw_frame_.data(),
               size_t(kBytesPerFrameChannel) << data->is_stereo);
@@ -1406,26 +1083,6 @@ void XmaContext::Decode(XMA_CONTEXT_DATA* data) {
         std::min(decoded_start_skip, current_frame_remaining_subframes_);
   }
 
-  // katamari-nx (2026-10-31): audio_xma_loop_trace, diagnostic only (the console's constant tone).
-  if (const int32_t trace = REXCVAR_GET(audio_xma_loop_trace); trace > 0 && trace_lines_ < uint32_t(trace)) {
-    const uint32_t offset = data->input_buffer_read_offset;
-    trace_same_offset_ = offset == trace_last_offset_ ? trace_same_offset_ + 1 : 0;
-    trace_last_offset_ = offset;
-    if (is_loop_end_frame || trace_same_offset_ == 4) {
-      ++trace_lines_;
-      REXAPU_INFO(
-          "XMA trace: context {} {} at bit {} (packet {} of {}, buffer {}, valid {}{}): loop start {} end {} count {} "
-          "subframe end {} skip {}; frame {} bits, last in packet {}; {} Hz {}; output blocks {} read {} write {}",
-          id(), is_loop_end_frame ? "loop end" : "same frame 5 times", offset, packet_index,
-          current_input_packet_count, uint32_t(data->current_buffer), uint32_t(data->input_buffer_0_valid),
-          uint32_t(data->input_buffer_1_valid), uint32_t(data->loop_start), uint32_t(data->loop_end),
-          uint32_t(data->loop_count), uint32_t(data->loop_subframe_end), uint32_t(data->loop_subframe_skip),
-          packet_info.current_frame_size_, packet_info.isLastFrameInPacket(), GetSampleRate(data->sample_rate),
-          data->is_stereo ? "stereo" : "mono", uint32_t(data->output_buffer_block_count),
-          uint32_t(data->output_buffer_read_offset), uint32_t(data->output_buffer_write_offset));
-    }
-  }
-
   // Compute where to go next.
   if (is_loop_end_frame) {
     UpdateLoopStatus(data);
@@ -1439,51 +1096,7 @@ void XmaContext::Decode(XMA_CONTEXT_DATA* data) {
     return;
   }
 
-  if (LoopWholeBuffer(data, next_packet_index, current_input_packet_count)) {
-    return;
-  }
   AdvanceInputPacket(data, next_packet_index);
-}
-
-// katamari-nx (2026-10-31): a loop count with no loop end (loop_end below the first frame, as Beautiful Katamari's
-// sounds come: start 0, end 0, count 255) loops the whole buffer when audio_xma_whole_buffer_loop is on: past the
-// buffer's last frame, with nothing valid in the other buffer, the read position goes back to the loop start (the
-// buffer's first frame for a start of 0) instead of releasing the buffer. rc5 shipped it on, read from a Ryujinx run
-// whose menu went quiet when these sounds ended; they are one-shots (2026-11-01: the game releases each of them as
-// it ends) and it is off by default since rc6. With it off this only traces the end of a sound's input.
-bool XmaContext::LoopWholeBuffer(XMA_CONTEXT_DATA* data, uint32_t next_packet_index,
-                                 uint32_t current_input_packet_count) {
-  if (next_packet_index < current_input_packet_count || data->IsInputBufferValid(data->current_buffer ^ 1)) {
-    return false;  // more input follows
-  }
-  // 2026-11-01: audio_xma_whole_buffer_loop = false plays such a sound to its end, like any other.
-  if (data->loop_count == 0 || data->loop_end >= kBitsPerPacketHeader ||
-      !REXCVAR_GET(audio_xma_whole_buffer_loop)) {
-    if (TraceOn()) {
-      REXAPU_INFO("XMA trace: context {} input ends ({} packets, buffer {}; loop start {} end {} count {}): released",
-                  id(), current_input_packet_count, uint32_t(data->current_buffer), uint32_t(data->loop_start),
-                  uint32_t(data->loop_end), uint32_t(data->loop_count));
-    }
-    return false;
-  }
-  uint32_t start = GetNextPacketReadOffset(GetCurrentInputBuffer(data), 0, current_input_packet_count);
-  if (start == UINT32_MAX) {
-    return false;
-  }
-  if (data->loop_start >= start && data->loop_start < current_input_packet_count * kBitsPerPacket) {
-    start = data->loop_start;
-  }
-  data->input_buffer_read_offset = start;
-  loop_start_skip_pending_ = true;
-  if (data->loop_count < 255) {
-    data->loop_count--;
-  }
-  if (const int32_t trace = REXCVAR_GET(audio_xma_loop_trace); trace > 0 && trace_lines_ < uint32_t(trace)) {
-    ++trace_lines_;
-    REXAPU_INFO("XMA trace: context {} loops its whole buffer ({} packets): back to bit {}, count {}", id(),
-                current_input_packet_count, start, uint32_t(data->loop_count));
-  }
-  return true;
 }
 
 void XmaContext::ConvertFrame(const uint8_t** samples, bool is_two_channel,

@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# sa2-nx: copied from banjo-nx on 2026-10-19 (its codegen round), adapted to sa2-nx's tree.
 """banjo-nx (package 27, codegen round): the guest's vsel as one NEON bit select.
 
 The generator writes VMX vsel (vD = (vA & ~vC) | (vB & vC)) through simde's SSE2 forms:
@@ -97,7 +98,7 @@ def main():
                     pos = end
                 open(path, 'w', encoding='utf-8', newline='\n').write(''.join(out))
         return
-    pch = os.path.join(gen, 'renut_pch.h')
+    pch = os.path.join(gen, 'sa2_pch.h')
     if os.path.isfile(pch):
         p = open(pch, encoding='utf-8').read()
         if 'REX_VSEL' not in p:

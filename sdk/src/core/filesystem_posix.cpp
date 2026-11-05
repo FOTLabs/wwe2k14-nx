@@ -13,12 +13,7 @@
 #include <stdio.h>
 #include <string.h>
 
-#include <algorithm>
-#include <atomic>
-#include <cerrno>
-#include <cstring>
 #include <iostream>
-#include <memory>
 
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -129,8 +124,8 @@ std::filesystem::path GetExecutablePath() {
     return std::filesystem::path(path);
   }
 #if defined(REX_SWITCH_FALLBACK_EXE)
-  // banjo-nx (2026-10-17): an emulator (Ryujinx) starts NROs without argv, so the app would not know its folder
-  // (no toml, logs or game_root next to it). The app names its usual place on the SD (the root form, as above),
+  // sa2-nx (2026-10-20, from banjo-nx): an emulator (Ryujinx) starts NROs without argv, so the app would not know its
+  // folder (no toml, logs or game_root next to it). The app names its usual place on the SD (the root form, as above),
   // used when it is there. hbloader on a console always passes argv[0].
   {
     struct stat st;
@@ -245,84 +240,6 @@ class PosixFileHandle : public FileHandle {
     close(handle_);
     handle_ = -1;
   }
-#if defined(__SWITCH__)
-  /*
-   * banjo-nx (2026-10-29, for the DLC; from peggle1-nx, 2026-10-21): on Horizon the file system never sees the caller's buffer. The buffers here are usually
-   * guest memory, mapped through process code memory and committed page by page on first touch
-   * (core/guest_memory_switch.h), which the file system refuses as an IPC transfer buffer (0xD401: the asset pack
-   * saw it and reads such pieces through a host buffer, pack_storage_switch.cpp). Peggle's first read of its DLC
-   * (content.pak, 22,907,436 bytes in one NtReadFile, straight into a fresh guest allocation) froze the whole console
-   * with no log or crash report. So every read and write goes through a host buffer in 1 MB pieces: one memcpy more
-   * (about 5 ms for those 23 MB on the A57), the same results as one pread / pwrite (a short piece ends the transfer
-   * with what was moved, an error before the first byte is an error).
-   */
-  static constexpr size_t kPiece = size_t(1) << 20;
-  static uint8_t* Bounce() {
-    static thread_local std::unique_ptr<uint8_t[]> bounce;
-    if (!bounce) bounce = std::make_unique<uint8_t[]>(kPiece);
-    return bounce.get();
-  }
-  // A read that fails or stops early, unless it stopped at the end of the file. The layers above
-  // turn a failure into a quiet end of file, and on Horizon a read at or past the end fails with EIO
-  // where POSIX returns 0 (wmw_nx PORTING_WMW.md 10.1), so the size goes in the line.
-  void NoteBadRead(const char* what, size_t offset, size_t asked, ssize_t got, int error) const {
-    struct stat st {};
-    const long long size = fstat(handle_, &st) == 0 ? static_cast<long long>(st.st_size) : -1;
-    if (got >= 0 && static_cast<long long>(offset) + got == size) return;
-    static std::atomic<int> left{200};
-    if (left.fetch_sub(1, std::memory_order_relaxed) <= 0) return;
-    REXFS_WARN("[io] {}: '{}' at {} asked {} got {} (size {}, errno {})", what,
-               rex::path_to_utf8(path()), offset, asked, got, size, error);
-  }
-  bool Read(size_t file_offset, void* buffer, size_t buffer_length,
-            size_t* out_bytes_read) override {
-    uint8_t* const bounce = Bounce();
-    auto* out = static_cast<uint8_t*>(buffer);
-    size_t total = 0;
-    while (total < buffer_length) {
-      const size_t piece = std::min(kPiece, buffer_length - total);
-      const ssize_t got = pread(handle_, bounce, piece, off_t(file_offset + total));
-      if (got < 0) {
-        NoteBadRead("read failed", file_offset + total, piece, got, errno);
-        if (!total) {
-          *out_bytes_read = 0;
-          return false;
-        }
-        break;
-      }
-      std::memcpy(out + total, bounce, size_t(got));
-      total += size_t(got);
-      if (size_t(got) < piece) {
-        NoteBadRead("short read", file_offset + total - size_t(got), piece, got, errno);
-        break;
-      }
-    }
-    *out_bytes_read = total;
-    return true;
-  }
-  bool Write(size_t file_offset, const void* buffer, size_t buffer_length,
-             size_t* out_bytes_written) override {
-    uint8_t* const bounce = Bounce();
-    const auto* in = static_cast<const uint8_t*>(buffer);
-    size_t total = 0;
-    while (total < buffer_length) {
-      const size_t piece = std::min(kPiece, buffer_length - total);
-      std::memcpy(bounce, in + total, piece);
-      const ssize_t put = pwrite(handle_, bounce, piece, off_t(file_offset + total));
-      if (put < 0) {
-        if (!total) {
-          *out_bytes_written = 0;
-          return false;
-        }
-        break;
-      }
-      total += size_t(put);
-      if (size_t(put) < piece) break;
-    }
-    *out_bytes_written = total;
-    return true;
-  }
-#else
   bool Read(size_t file_offset, void* buffer, size_t buffer_length,
             size_t* out_bytes_read) override {
     ssize_t out = pread(handle_, buffer, buffer_length, file_offset);
@@ -343,7 +260,6 @@ class PosixFileHandle : public FileHandle {
     *out_bytes_written = static_cast<size_t>(out);
     return true;
   }
-#endif
   bool SetLength(size_t length) override { return ftruncate(handle_, length) >= 0 ? true : false; }
   void Flush() override { fsync(handle_); }
 

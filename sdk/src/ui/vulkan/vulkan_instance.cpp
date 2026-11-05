@@ -155,12 +155,9 @@ std::unique_ptr<VulkanInstance> VulkanInstance::Create(const bool with_surface,
   // #129.
   requested_extensions.emplace("VK_EXT_debug_utils",
                                &vulkan_instance->extensions_.ext_EXT_debug_utils);
-  // #395. Only MoltenVK needs it (non-conformant implementations); banjo-nx: elsewhere it is not requested, because
-  // RenderDoc's capture layer refuses instances that enable it.
-#if REX_PLATFORM_MAC
+  // #395.
   requested_extensions.emplace("VK_KHR_portability_enumeration",
                                &vulkan_instance->extensions_.ext_KHR_portability_enumeration);
-#endif
   if (with_surface) {
     // #1.
     requested_extensions.emplace("VK_KHR_surface", &vulkan_instance->extensions_.ext_KHR_surface);

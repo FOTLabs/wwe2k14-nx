@@ -264,25 +264,6 @@ def pass_scale1(text):
     return text
 
 
-# banjo-nx (2026-10-21, the internal resolutions): render_scale.h's codes 4 and 6 are the 3D image's scale in handheld and
-# docked mode (3x and 6x were PC-only: the 4K resolution, ambient occlusion at twice the scene's), any height / 720 since
-# package 36z2: the shaders read the heights from SharedConstants pad_1352[1] (v[84].w: handheld | docked << 16, set by
-# render/draw.cpp for every draw). The shaders' factor chain (shader_common.h renutTextureScale, as SPIRV-Cross writes
-# it) is rewritten to match; scale1 and fragscale are left out of a package for scaled targets.
-SCALE_FACTOR_4 = '(float(g_UboShared.v[84u].w & 65535u) / 720.0)'
-SCALE_FACTOR_6 = '(float(g_UboShared.v[84u].w >> 16u) / 720.0)'
-
-
-def pass_scalecodes(text):
-    """Codes 4 and 6 of every scale chain: the handheld and docked heights / 720 (render_scale.h)."""
-    def chain(m):
-        s = m.group(0)
-        s = s.replace(f'(({m.group(1)} == 4u) ? 3.0 :', f'(({m.group(1)} == 4u) ? {SCALE_FACTOR_4} :')
-        s = s.replace(f'(({m.group(1)} == 6u) ? 6.0 :', f'(({m.group(1)} == 6u) ? {SCALE_FACTOR_6} :')
-        return s
-    return SCALE_CHAIN_RE.sub(chain, text)
-
-
 def pass_fragscale(text):
     """SharedConstants.resolution_scale is 1 on deko3d (1280x720 targets only): the gl_FragCoord / resolution_scale
     of every shader that reads the pixel position (the Xenos VPOS input: the depth of field, the screen-space
@@ -493,8 +474,7 @@ def pass_vsout(text):
 # passes: vszero / pszero — an input its vertex shader writes as zero (constant 906)
 
 ZERO_RE = re.compile(r'^(?:(?:vec[234])\()?0\.0\)?$')
-# 2026-11-01: an interpolation qualifier may come first ("centroid in", XenosRecomp)
-PSIN_RE = re.compile(r'^layout\(location = (\d+)\) (?:(?:centroid|sample|noperspective|flat) )?in (\w+) (\w+);$', re.M)
+PSIN_RE = re.compile(r'^layout\(location = (\d+)\) in (\w+) (\w+);$', re.M)
 PSZERO_DECL = ('#ifndef SPIRV_CROSS_CONSTANT_ID_906\n#define SPIRV_CROSS_CONSTANT_ID_906 0u\n#endif\n'
                'const uint g_banjoPsZeroIn = SPIRV_CROSS_CONSTANT_ID_906;\n')
 
@@ -2007,167 +1987,7 @@ def pass_aw4(text):
     return text[:decl.end()] + '\n' + AW4_DECL + text[decl.end():]
 
 
-# ---------------------------------------------------------------------------------------------------------------------
-# pass: skinonce — a fur mesh skinned once a frame, its shells read the skinned rows (2026-10-20, constant 913, A/B)
-
-# Without the constant (the key off) the shader is its old text, main and all (the same DKSH bytes): DK_SKIN_ONCE 0.
-SKIN_DECL = ('#ifndef SPIRV_CROSS_CONSTANT_ID_913\n#define SPIRV_CROSS_CONSTANT_ID_913 0u\n#define DK_SKIN_ONCE 0\n'
-             '#else\n#define DK_SKIN_ONCE 1\n#endif\n'
-             '#if DK_SKIN_ONCE\nconst uint g_banjoSkinOnce = SPIRV_CROSS_CONSTANT_ID_913;\n'
-             'layout(binding = 13, std430) buffer type_DkSkinCache\n{\n    vec4 _m0[];\n} g_DkSkinCache;\n#endif\n')
-_SKIN_LIST_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'skinonce_shaders.txt')
-# The last bone's accumulation of one skinned matrix row: vec4 _R = mix(_P, (<row> * <weights>.wwww) + _P, _C);
-SKIN_ROW_RE = re.compile(r'^    vec4 (_\d+) = mix\((_\d+), \((uintBitsToFloat\(.*\)) \* (in_var_\w+)\.wwww\) \+ \2, (_\d+)\);$',
-                         re.M)
-_IDENT_RE = re.compile(r'\b(_\d+\w*)\b')  # _152, and the aw4 pass's _152_q
-
-
-def _skin_list():
-    try:
-        return {ln.split('#')[0].strip().upper() for ln in open(_SKIN_LIST_PATH, encoding='utf-8')
-                if ln.split('#')[0].strip()}
-    except OSError:
-        return set()
-
-
-_SKIN = _skin_list()
-
-
-def pass_skinonce(text, name=None):
-    """The fur's vertex shaders (tools/skinonce_shaders.txt) skin the same mesh once a shell: 12 or more draws of each
-    part a frame, each loading 12 bone rows and blending them (about 300 of the ~470 instructions). With constant 913
-    = 1 (banjo_deko3d_skin_once; 0, the default, folds the new code away) the three skinned matrix rows come from a
-    storage buffer (binding 13, three vec4 a vertex at gl_VertexID * 3) where the draw's SharedConstants word v[84].z
-    (pad_1352[0]) is 2, and are computed and also written there where it is 1 (the part's first draw of the frame,
-    render/draw.cpp). Everything the rows need and nothing else needs (their backward slice in main) moves into the
-    branch that computes them; the code after them is the same text either way, reading the same values: the rows are
-    the select results the original computes, stored and loaded as they are (bit for bit)."""
-    if name is None or name.upper() not in _SKIN or 'SPIRV_CROSS_CONSTANT_ID_913' in text:
-        return text
-    span = main_span(text)
-    if not span:
-        return text
-    a, b = span
-    body = text[a:b]
-    rows = list(SKIN_ROW_RE.finditer(body))
-    if len(rows) < 3:
-        return text
-    rows = rows[-3:]
-    # three consecutive lines with one condition
-    if rows[0].group(5) != rows[1].group(5) or rows[1].group(5) != rows[2].group(5):
-        return text
-    if body[rows[0].end():rows[1].start()].strip() or body[rows[1].end():rows[2].start()].strip():
-        return text
-    row_vars = [m.group(1) for m in rows]
-    stmts = _statements(body)
-    if stmts is None:
-        return text
-    first_row = next((k for k, (s, e) in enumerate(stmts) if s == rows[0].start() + 4), None)
-    if first_row is None:
-        return text
-    before = stmts[:first_row]
-    after = stmts[first_row + 3:]
-
-    def defs_uses(s):
-        t = body[s[0]:s[1]]
-        m = re.match(r'(?:\w+ )?(_\d+\w*)(?:\.[xyzw]+)?\s*=[^=]', t)
-        uses = set(_IDENT_RE.findall(t))
-        if m and not t.startswith(('if', 'for', 'while', 'do', '{')):
-            d = {m.group(1)}
-            # a whole-variable definition does not read its old value
-            if re.match(r'\w+ _\d+\w*\s*=', t) or re.match(r'_\d+\w*\s*=', t):
-                uses_rhs = set(_IDENT_RE.findall(t[t.index('=') + 1:]))
-                return d, uses_rhs
-            return d, uses
-        m2 = re.match(r'\w+ (_\d+\w*);$', t)
-        if m2:
-            return {m2.group(1)}, set()
-        # a compound statement: every variable it names, both ways
-        return uses, uses
-
-    info = [defs_uses(s) for s in before]
-    row_text = [body[s[0]:s[1]] for s in stmts[first_row:first_row + 3]]
-    need = set()
-    for t in row_text:
-        need |= set(_IDENT_RE.findall(t[t.index('=') + 1:]))
-    in_slice = [False] * len(before)
-    for k in range(len(before) - 1, -1, -1):
-        d, u = info[k]
-        if d & need:
-            in_slice[k] = True
-            need |= u
-    # used outside the slice (by the statements after the rows, or the rest before them): stays where it is
-    outside = set()
-    for s in after:
-        outside |= set(_IDENT_RE.findall(body[s[0]:s[1]]))
-    for k in range(len(before)):
-        if not in_slice[k]:
-            outside |= info[k][1]
-    movable = list(in_slice)
-    changed = True
-    while changed:
-        changed = False
-        for k in range(len(before)):
-            if movable[k] and (info[k][0] & outside):
-                movable[k] = False
-                outside |= info[k][1]
-                changed = True
-    # the rows are read after (that is the point), never written again
-    if not any(movable) or any(re.match(rf'{v}(?:\.[xyzw]+)?\s*=[^=]', body[s[0]:s[1]]) for v in row_vars
-                               for s in after):
-        return text
-    kept = [body[s[0]:s[1]] for k, s in enumerate(before) if not movable[k]]
-    moved = [body[s[0]:s[1]] for k, s in enumerate(before) if movable[k]]
-    # The renderer reuses rows between draws with the same shared constants, vertex data and fetch data
-    # (render/draw.cpp FurSkinLocked): the skinning may read nothing else (not the float constants, where the shell
-    # offset is, nor textures or the instance; gl_VertexID is the same vertex for vertex in the draws that share rows).
-    slice_text = '\n'.join(body[s[0]:s[1]] for k, s in enumerate(before) if in_slice[k]) + '\n'.join(row_text)
-    if re.search(r'g_UboVertex|texture|texelFetch|gl_InstanceID', slice_text):
-        return text
-    # Of the shared constants only the vertex-fetch part, which the renderer's key compares (FurSkinLocked:
-    # booleans v[32-33], fetch data and slots v[35-60], tessellation and bound fetches v[65-81], flt_max v[83].w).
-    for v, c in re.findall(r'g_UboShared\.v\[(\d+)u?\]\.([xyzw])', slice_text):
-        v = int(v)
-        if not (32 <= v <= 33 or 35 <= v <= 60 or 65 <= v <= 81 or (v == 83 and c == 'w')):
-            return text
-    if re.search(r'g_UboShared\.v\[[^\]]*[^\du\]][^\]]*\]', slice_text):  # an indexed read: unknown words
-        return text
-    ind = '        '
-    out = []
-    out += ['    ' + t for t in kept]
-    out.append(f'    vec4 {row_vars[0]};')
-    out.append(f'    vec4 {row_vars[1]};')
-    out.append(f'    vec4 {row_vars[2]};')
-    out.append('    if (g_banjoSkinOnce != 0u && g_UboShared.v[84u].z == 2u)')
-    out.append('    {')
-    out.append(f'{ind}uint dk_skin = uint(gl_VertexID) * 3u;')
-    for i, v in enumerate(row_vars):
-        out.append(f'{ind}{v} = g_DkSkinCache._m0[dk_skin + {i}u];')
-    out.append('    }')
-    out.append('    else')
-    out.append('    {')
-    for t in moved:
-        out += [ind + ln.lstrip(' ') if j == 0 else '    ' + ln for j, ln in enumerate(t.split('\n'))]
-    for t in row_text:
-        out.append(ind + t[len('vec4 '):])
-    out.append(f'{ind}if (g_banjoSkinOnce != 0u && g_UboShared.v[84u].z == 1u)')
-    out.append(f'{ind}{{')
-    out.append(f'{ind}    uint dk_skin = uint(gl_VertexID) * 3u;')
-    for i, v in enumerate(row_vars):
-        out.append(f'{ind}    g_DkSkinCache._m0[dk_skin + {i}u] = {v};')
-    out.append(f'{ind}}}')
-    out.append('    }')
-    out += ['    ' + body[s[0]:s[1]] for s in after]
-    new_body = '\n#if DK_SKIN_ONCE\n' + '\n'.join(out) + '\n#else' + body.rstrip(' ') + '#endif\n'
-    text = text[:a] + new_body + text[b:]
-    # the storage binding: the stages' usage mask (plume binds the slots it names)
-    text = re.sub(r'(// banjo-dk ubo=0x[0-9a-f]+ ssbo=0x)([0-9a-f]+)',
-                  lambda m: m.group(1) + format(int(m.group(2), 16) | (1 << 13), 'x'), text, count=1)
-    return insert_before_main(text, SKIN_DECL)
-
-
 PASSES = [
-    ('scalecodes', pass_scalecodes),
     ('scale1', pass_scale1),
     ('fragscale', pass_fragscale),
     ('alpha', pass_alpha),
@@ -2195,14 +2015,12 @@ PASSES = [
     ('gpr32', pass_gpr32),
     ('bonesel', pass_bonesel),
     ('aw4', pass_aw4),
-    ('skinonce', pass_skinonce),
 ]
-# banjo-nx (2026-10-21): scaled targets (648p / 900p): scale1 and fragscale (1x only) are not in the default.
-DEFAULT = ','.join(name for name, _ in PASSES if name not in ('scale1', 'fragscale'))
+DEFAULT = ','.join(name for name, _ in PASSES)
 
 
 # The passes for one stage only.
-STAGE_OF = {'skinonce': 'vert', 'bonesel': 'vert', 'aw4': 'vert', 'lightbranch': 'frag', 'nullps': 'frag', 'gpr32': 'frag', 'earlyz': 'frag', 'txq': 'frag', 'alpha': 'frag', 'alphamask': 'frag', 'earlyhoist': 'frag', 'tess': 'vert', 'vsout': 'vert', 'vszero': 'vert', 'pszero': 'frag'}
+STAGE_OF = {'bonesel': 'vert', 'aw4': 'vert', 'lightbranch': 'frag', 'nullps': 'frag', 'gpr32': 'frag', 'earlyz': 'frag', 'txq': 'frag', 'alpha': 'frag', 'alphamask': 'frag', 'earlyhoist': 'frag', 'tess': 'vert', 'vsout': 'vert', 'vszero': 'vert', 'pszero': 'frag'}
 
 
 def optimise(text, passes=DEFAULT, stage=None, name=None):
@@ -2213,12 +2031,12 @@ def optimise(text, passes=DEFAULT, stage=None, name=None):
         stage = 'vert' if re.search(r'\bgl_Position\b', text) else 'frag'
     for pname, fn in PASSES:
         if pname in names and STAGE_OF.get(pname, stage) == stage:
-            text = fn(text, name) if fn in (pass_gpr32, pass_lightbranch, pass_nullps, pass_skinonce) else fn(text)
+            text = fn(text, name) if fn in (pass_gpr32, pass_lightbranch, pass_nullps) else fn(text)
     return text
 
 
 UAM = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'out', 'deko3d_tools', 'uam-build',
-                   'uam.exe' if os.name == 'nt' else 'uam')
+                   'uam.exe')
 
 
 def check_one(item):

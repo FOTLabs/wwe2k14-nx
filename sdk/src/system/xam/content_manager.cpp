@@ -9,12 +9,8 @@
  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
  */
 
-#include <algorithm>
 #include <array>
-#include <cctype>
 #include <cstring>
-#include <deque>
-#include <mutex>
 #include <queue>
 #include <string>
 
@@ -53,34 +49,6 @@ REXCVAR_DEFINE_STRING(content_backup_root, "", "Kernel",
                       "Folder where a copy of each save is left, with one subfolder per profile. "
                       "Empty = nothing is copied");
 
-/*
- * A closed DLC pack stays readable.
- *
- * Kameo closes its four DLC packs at boot and mounts them again under new root names while its file
- * thread still has requests queued for the old ones. Unmounting at once has two results:
- *   - an open queued on an old root fails ('dlc2:\audio\M_DLCsfx.xwb', on every console boot with DLC);
- *   - a file still open in the pack loses its handle, so the next read of it fails, and the game sends
- *     a failed read to its bad-disc message (sub_82107628 -> sub_820BA680).
- * Packs of content type 2 are never written, so nothing needs them gone: on close they stop counting
- * as open, but their root and their files keep working. A save container still unmounts at once, as
- * it has to for its files to be in place.
- *
- * Off since rc16: it did not stop the bad-disc message, and the close it was for no longer happens at
- * boot (kameo_dlc_no_rescan, renut_engine/dlc_install.cpp).
- */
-namespace rex::input {
-void InputScriptSavesListed();  // input/input_system.cpp
-}
-
-REXCVAR_DEFINE_BOOL(content_keep_closed_dlc, false, "Kernel",
-                    "A closed DLC pack keeps its root and its open files until the game has moved on");
-// katamari-nx (2026-11-01): DLC kept from the game without uninstalling it (the user: Beautiful Katamari's packs that
-// only unlock what the game unlocks by itself take the fun out of unlocking it). The app's kameo_dlc_unlock_packs
-// adds those packs' names; anything listed here is left out of the game's DLC list, and emptying it shows them again.
-REXCVAR_DEFINE_STRING(dlc_hidden, "", "Kernel",
-                      "DLC packages the game is not shown: display names or package file names, separated by ';' "
-                      "(any case). They stay installed. Empty = every installed package is shown");
-
 namespace rex {
 namespace system {
 namespace xam {
@@ -114,24 +82,6 @@ std::string SafeName(const std::string_view original) {
     clean.pop_back();
   }
   return clean.empty() ? std::string("no_name") : clean;
-}
-
-// Whether dlc_hidden names this package, by its display name or its file name.
-bool DlcHidden(const XCONTENT_DATA& data) {
-  const std::string display = rex::string::to_utf8(data.display_name());
-  const std::string file = data.file_name();
-  std::string_view list = REXCVAR_GET(dlc_hidden);
-  while (!list.empty()) {
-    const size_t end = list.find(';');
-    std::string_view name = list.substr(0, end);
-    list = end == std::string_view::npos ? std::string_view{} : list.substr(end + 1);
-    while (!name.empty() && name.front() == ' ') name.remove_prefix(1);
-    while (!name.empty() && name.back() == ' ') name.remove_suffix(1);
-    if (!name.empty() && (rex::string::utf8_equal_case(name, display) || rex::string::utf8_equal_case(name, file))) {
-      return true;
-    }
-  }
-  return false;
 }
 
 // What is inside a container, for the log. It is the line that says whether the save has data or not.
@@ -378,22 +328,11 @@ std::vector<XCONTENT_AGGREGATE_DATA> ContentManager::ListContent(uint32_t device
     }
   }
 
-  if (content_type == XContentType::kMarketplaceContent && !REXCVAR_GET(dlc_hidden).empty()) {
-    std::erase_if(result, [](const XCONTENT_AGGREGATE_DATA& entry) {
-      if (!DlcHidden(entry)) return false;
-      REXSYS_INFO("[dlc] '{}' ({}) hidden (dlc_hidden)", rex::string::to_utf8(entry.display_name()),
-                  entry.file_name());
-      return true;
-    });
-  }
-
   // What the game sees when it asks for the list of saves. If a profile that exists on disk does not show
   // up here, the problem is the enumeration; if it shows up and is then reported as damaged, the problem
   // is its contents.
   REXSYS_INFO("[save] list type {:08X} in {}: {} entry(ies)", uint32_t(content_type),
               rex::path_to_utf8(package_root), result.size());
-  if (content_type == XContentType::kSavedGame)
-    rex::input::InputScriptSavesListed();  // kameo-nx (2026-11-04): input_script's '|'
   for (const auto& entry : result) {
     REXSYS_INFO("[save]   '{}' (displayed as '{}')", entry.file_name(),
                 rex::string::to_utf8(entry.display_name()));
@@ -486,69 +425,6 @@ X_RESULT ContentManager::ReadContentHeaderFile(const std::string_view file_name,
   return X_ERROR_SUCCESS;
 }
 
-namespace {
-
-// See content_keep_closed_dlc. Two passes of the game's four packs; only past that does the oldest go.
-constexpr size_t kClosedDlcKept = 8;
-
-struct ClosedDlc {
-  std::string root;
-  ContentPackage* package;
-};
-
-std::mutex g_closed_dlc_lock;
-std::deque<ClosedDlc> g_closed_dlc;
-
-bool SameRoot(std::string_view a, std::string_view b) {
-  if (a.size() != b.size()) {
-    return false;
-  }
-  for (size_t i = 0; i < a.size(); ++i) {
-    if (std::tolower(static_cast<unsigned char>(a[i])) !=
-        std::tolower(static_cast<unsigned char>(b[i]))) {
-      return false;
-    }
-  }
-  return true;
-}
-
-void UnmountClosedDlc(ContentManager* manager, const ClosedDlc& pack) {
-  manager->CloseOpenedFilesFromContent(pack.root);
-  delete pack.package;
-}
-
-void KeepClosedDlc(ContentManager* manager, std::string_view root_name, ContentPackage* package) {
-  ClosedDlc oldest{};
-  {
-    std::lock_guard<std::mutex> lock(g_closed_dlc_lock);
-    g_closed_dlc.push_back({std::string(root_name), package});
-    if (g_closed_dlc.size() <= kClosedDlcKept) {
-      return;
-    }
-    oldest = g_closed_dlc.front();
-    g_closed_dlc.pop_front();
-  }
-  UnmountClosedDlc(manager, oldest);
-}
-
-// A root name used again has to reach the new package, not a kept one.
-void ForgetClosedDlc(ContentManager* manager, std::string_view root_name) {
-  ClosedDlc found{};
-  {
-    std::lock_guard<std::mutex> lock(g_closed_dlc_lock);
-    auto it = std::find_if(g_closed_dlc.begin(), g_closed_dlc.end(),
-                           [&](const ClosedDlc& pack) { return SameRoot(pack.root, root_name); });
-    if (it == g_closed_dlc.end()) {
-      return;
-    }
-    found = *it;
-    g_closed_dlc.erase(it);
-  }
-  UnmountClosedDlc(manager, found);
-}
-
-}  // namespace
-
 X_RESULT ContentManager::CreateContent(const std::string_view root_name, uint64_t xuid,
                                        const XCONTENT_AGGREGATE_DATA& data) {
   {
@@ -557,7 +433,6 @@ X_RESULT ContentManager::CreateContent(const std::string_view root_name, uint64_
       return X_ERROR_ALREADY_EXISTS;
     }
   }
-  ForgetClosedDlc(this, root_name);
 
   auto package_path = ResolvePackagePath(xuid, data);
   REXSYS_INFO("[save] create '{}' (root {}) in {}", data.file_name(), root_name,
@@ -593,7 +468,6 @@ X_RESULT ContentManager::OpenContent(const std::string_view root_name, uint64_t 
       return X_ERROR_ALREADY_EXISTS;
     }
   }
-  ForgetClosedDlc(this, root_name);
 
   auto package_path = ResolvePackagePath(xuid, data);
   if (!std::filesystem::exists(package_path)) {
@@ -624,7 +498,6 @@ X_RESULT ContentManager::OpenContent(const std::string_view root_name, uint64_t 
 
 X_RESULT ContentManager::CloseContent(const std::string_view root_name) {
   ContentPackage* package = nullptr;
-  bool keep = false;
   {
     auto global_lock = global_critical_region_.Acquire();
     // Some games use different casing between Create and Close (e.g. "save" vs "SAVE")
@@ -632,27 +505,15 @@ X_RESULT ContentManager::CloseContent(const std::string_view root_name) {
     if (it == open_packages_.end()) {
       return X_ERROR_FILE_NOT_FOUND;
     }
-    keep = REXCVAR_GET(content_keep_closed_dlc) &&
-           it->second->GetPackageContentData().content_type == XContentType::kMarketplaceContent;
-    if (keep) {
-      package = it->second;
-      open_packages_.erase(it);
-    } else {
-      package = DetachPackage(it);
-    }
+    package = DetachPackage(it);
   }
   // The path and name are recorded before destroying the package, which is what holds them.
   const std::filesystem::path path = package->package_path();
   const std::string name = package->GetPackageContentData().file_name();
-  if (keep) {
-    KeepClosedDlc(this, root_name, package);
-  } else {
-    delete package;  // unmounts the guest drive: from here on the files are in place
-  }
+  delete package;  // unmounts the guest drive: from here on the files are in place
 
-  REXSYS_INFO("[save] close '{}' (root {}) in {} -> {}{}", name, root_name,
-              rex::path_to_utf8(path), ThatHasInside(path),
-              keep ? " (stays readable: content_keep_closed_dlc)" : "");
+  REXSYS_INFO("[save] close '{}' (root {}) in {} -> {}", name, root_name,
+              rex::path_to_utf8(path), ThatHasInside(path));
   CopyForTheUser(name, path);
   return X_ERROR_SUCCESS;
 }

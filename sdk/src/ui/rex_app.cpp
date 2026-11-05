@@ -18,6 +18,8 @@
 #include <rex/ui/flags.h>
 #include <rex/kernel/crt/heap.h>
 #include <rex/filesystem.h>
+#include <rex/filesystem/devices/pack_device.h>
+#include <rex/filesystem/vfs.h>
 #include <rex/logging/sink.h>
 #include <rex/logging.h>
 #include <rex/ui/overlay/achievement_toast.h>
@@ -53,6 +55,7 @@ extern "C" {
 extern u32 __nx_applet_exit_mode;
 NX_NORETURN void __libnx_exit(int rc);
 void RexSwitchNeonProbe(void);
+void RexSwitchRedirectStderr(void);  // switch_crash_hooks.c
 }
 #endif
 
@@ -64,18 +67,9 @@ void RexSwitchNeonProbe(void);
 #include <fstream>
 #include <string_view>
 
-#if REX_PLATFORM_SWITCH
-// banjo-nx (2026-10-27): core/threading_switch.cpp (its header clashes with switch.h users).
-extern "C" int RexSwitchInitSystemCore(void);
-extern "C" int RexSwitchEnsureForwarderNpdm(void);
-#endif
-
 REXCVAR_DEFINE_STRING(gpu_plugin, "", "GPU",
                       "GPU emulation plugin to load at startup (e.g. 'xenos'); empty disables "
                       "GPU emulation")
-    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
-REXCVAR_DEFINE_STRING(gpu_backend, "any", "GPU",
-                      "Host API of the GPU emulation plugin: 'any' (D3D12 first where compiled), 'd3d12' or 'vulkan'")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
 namespace rex {
@@ -192,11 +186,9 @@ bool ReXApp::SetupEnvironment() {
     rex::cvar::LoadConfigString(built_in, "built-in defaults");
   if (std::filesystem::exists(config_path_))
     rex::cvar::LoadConfig(config_path_);
-#if REX_PLATFORM_SWITCH
-  // banjo-nx (2026-10-27): the four-core mode's keys as the toml sets them (main read them before the toml was loaded:
-  // the command line's and the defaults only), and the forwarder's NPDM for the toml's program id.
-  RexSwitchInitSystemCore();
-  RexSwitchEnsureForwarderNpdm();
+#if defined(__SWITCH__)
+  // sa2-nx: stderr (Mesa's and the SDK's warnings) to logs/rex/rex_stderr.log only with the file log on.
+  if (REXCVAR_GET(log_to_file)) RexSwitchRedirectStderr();
 #endif
 
   // Late-phase logging
@@ -208,7 +200,8 @@ bool ReXApp::SetupEnvironment() {
   auto category_levels = rex::ParseCategoryLevelsFromConfig(config_path_);
   auto log_config = rex::BuildLogConfig(log_file_cvar.empty() ? nullptr : log_file_cvar.c_str(),
                                         log_level_str, category_levels);
-  if (log_file_cvar.empty()) {
+  // sa2-nx: log_to_file = false writes no log file at all (no logs/ folder).
+  if (log_file_cvar.empty() && REXCVAR_GET(log_to_file)) {
     log_config.app_name = std::string(GetName());
     log_config.log_dir = (exe_dir / "logs").string();
   }
@@ -249,7 +242,10 @@ bool ReXApp::ConstructRuntime(const PathConfig& paths) {
     rex::ShowSimpleMessageBox(rex::SimpleMessageBoxType::Error, msg);
     return false;
   }
-  if (!std::filesystem::exists(paths.game_data_root)) {
+  // The game data is the folder, or only its asset cache (<folder>.nxpack + .nxidx, see pack_device.h): on the Switch
+  // the folder is usually not on the card at all once the pack is there.
+  if (!std::filesystem::is_directory(paths.game_data_root) &&
+      !rex::filesystem::PackDevice::Exists(std::filesystem::absolute(paths.game_data_root))) {
     auto msg = fmt::format("--game_data_root does not exist: {}", paths.game_data_root.string());
     REXLOG_ERROR("{}", msg);
     rex::ShowSimpleMessageBox(rex::SimpleMessageBoxType::Error, msg);
@@ -323,7 +319,9 @@ bool ReXApp::ConstructRuntime(const PathConfig& paths) {
     std::string host_tail{tail};
     std::replace(host_tail.begin(), host_tail.end(), '\\', '/');
     auto xex_host = paths.game_data_root / host_tail;
-    if (!std::filesystem::is_regular_file(xex_host)) {
+    // Through the mounted file system, not the host folder: with the asset cache the XEX is inside the pack.
+    if (!std::filesystem::is_regular_file(xex_host) &&
+        !(runtime_->file_system() && runtime_->file_system()->ResolvePath(xex_image))) {
       auto msg = fmt::format("Entrypoint XEX not found: {}", xex_host.string());
       REXLOG_ERROR("{}", msg);
       rex::ShowSimpleMessageBox(rex::SimpleMessageBoxType::Error, msg);
@@ -371,7 +369,7 @@ bool ReXApp::SetupPresentation() {
   OnPreSetup(config_);
 
   if (!config_.graphics && !config_.gpu_plugin.empty()) {
-    config_.graphics = rex::system::LoadGpuPlugin(config_.gpu_plugin, REXCVAR_GET(gpu_backend));
+    config_.graphics = rex::system::LoadGpuPlugin(config_.gpu_plugin);
     if (!config_.graphics) {
       // Fatal by design: no silent headless fallback.
       auto msg =

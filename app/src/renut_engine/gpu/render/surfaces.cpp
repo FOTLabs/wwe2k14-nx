@@ -4,9 +4,6 @@
 #include "renut_engine/gpu/render/surfaces.h"
 
 #include <algorithm>
-#include <atomic>
-#include <chrono>  // banjo-nx (2026-10-28): dynamic resolution
-#include <numeric>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -23,18 +20,37 @@
 #include "renut_engine/gpu/guest/widescreen.h"
 #include "renut_engine/gpu/log.h"
 #include "renut_engine/gpu/backend/video.h"
+#include "me/sa2_render_mode.h"  // sa2-nx (1.0.3.1): the console's mode and the heights set for it
 #if defined(PLUME_DEKO3D)
-#include <plume_deko3d.h>  // banjo-nx (2026-10-21, from sa2-nx 1.0.3.1): Deko3DSetSwapChainSize
+#include <plume_deko3d.h>                             // sa2-nx (1.0.3.1): Deko3DSetSwapChainSize
+#include "renut_engine/gpu/banjo_renut_deko3d.h"     // sa2-nx (1.0.3.1): PackageScales
 #endif
-#if defined(__SWITCH__)
-#include <switch.h>
-#include <rex/ui/switch_saltynx.h>  // banjo-nx (2026-10-21): the console's mode, Reverse-NX obeyed
-#endif
+
+// sa2-nx (2026-10-20, 1.0.3.1, the user's request: 1920x1080 docked, as the native renderer drew it up to 1.0.2.1):
+// the render resolution follows the console's mode (sa2::render::Docked: libnx's operation mode, Reverse-NX obeyed; the
+// PC's simulated one, F9) at the next frame, at the heights the native renderer's keys set. On deko3d the swapchain
+// takes the display's size with it (1920x1080 docked), and a GLSL package made for 1x only keeps 1280x720.
+REXCVAR_DEFINE_BOOL(sa2_renut_dock_resolution, true, "SA2/Renderer",
+                    "Renut's renderer: render at sa2_render_height_docked (1080 = 1920x1080) when docked and at "
+                    "sa2_render_height_handheld (720 = the game's 1280x720) in handheld mode, switching at the next "
+                    "frame (the PC: sa2_render_docked, F9). Heights of 480, 720, 1080, 1440 or 2160. Off: "
+                    "renut_resolution");
 
 REXCVAR_DEFINE_STRING(renut_resolution, "720p", "Nuts&Bolts/Graphics",
                       "Internal render resolution, by its height: 480p, 720p (the game's own), "
                       "1080p, 1440p or 4K (2160 lines). Applies from the next frame.")
     .allowed({"480p", "720p", "1080p", "1440p", "4K"});
+// sa2-nx (2026-10-20, the user's request: MSAA for the final build, 2x): SA2 makes every render target single-sample,
+// so Renut's multisampling (N&B's targets are multisampled: banjo-nx's resolves, depth resolves and readbacks of them)
+// never ran. The game's single-sample targets get this many samples on the host, as the native renderer's sa2_msaa did;
+// the game's resolves downsample them. Its 4x surfaces (Direct3D's fast Clear aliases) stay as they are.
+// sa2-nx (1.0.3.1, the user's call: 2x cost the console a little too much CPU): off by default again.
+REXCVAR_DEFINE_INT32(sa2_renut_msaa, 0, "SA2/Renderer",
+                     "Renut's renderer: multisample anti-aliasing of the game's single-sample render targets: 0 = off "
+                     "(the game's own, default), 2 = 2x, 4 = 4x, 8 = 8x. Smoother edges; each step costs more GPU and "
+                     "CPU time and memory (8x: about 30 MB more for each 1280x720 target). Read at start")
+    .range(0, 8)
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
 namespace renut::gpu {
 
@@ -43,40 +59,6 @@ namespace {
 // ResolutionScale, once latched.
 RenderScale g_resolution_scale;
 bool g_resolution_latched = false;
-
-// banjo-nx (2026-10-21, internal resolution): UiScale, the composite's UI target and this frame's redirect to it, and how
-// many frames in a row have had no composite (kMenuFrames of them: menus or loading, drawn at the display's resolution
-// whole; from the start too, so the boot logos and title are).
-constexpr uint32_t kMenuFrames = 30;
-RenderScale g_ui_scale;
-// The internal heights (render_scale.h codes 4 and 6), as the shaders read them: handheld | docked << 16.
-uint32_t g_internal_heights = 720u | 720u << 16;
-// banjo-nx (2026-10-28, GPU block, banjo_renut_dynamic_resolution): each mode's heights, lowest first (night_gpu5: the
-// range's ends and banjo_renut_dynamic_steps between them), how many (0: no range for that mode; set once by
-// LatchResolutionScaleLocked), the one in use (an index into the mode's) and the mode it is for.
-constexpr int kMaxDynamicSteps = 10;
-int32_t g_dynamic_steps[2][kMaxDynamicSteps] = {};
-int g_dynamic_count[2] = {0, 0};
-std::atomic<int> g_dynamic_step{0};
-std::atomic<bool> g_dynamic_docked{false};
-// banjo-nx (2026-10-28, night_gpu5): the heights render_scale.h's settable codes 4 and 6 hold now ([0] code 4, [1] code
-// 6; the shaders read them from InternalHeightsWord), and the frame each was last the render scale. A height other than
-// 720 (code 0) and 1080 (code 2) takes the code that holds it, or else the other code than the one in use, whose targets
-// go first (CodeForHeightLocked): a range's steps take turns on the two codes.
-int32_t g_code_height[2] = {0, 0};
-uint64_t g_code_used[2] = {0, 0};
-uint64_t g_latches = 0;
-struct UiTarget {
-  HostSurface *scene = nullptr;  // the composite's target it was made for, and that target's generation then
-  uint64_t scene_generation = 0;
-  std::unique_ptr<HostSurface> surface;
-  bool redirect = false;
-};
-// The composite's target's, and (made when a draw after the composite tests depth: the menus' 3D icons) the depth
-// target's bound with it.
-UiTarget g_ui, g_ui_depth;
-bool g_composite_seen = false;
-uint32_t g_frames_without_composite = kMenuFrames;
 
 struct FramebufferKey {
   const HostSurface *colors[d3d::kMaxRenderTargets] = {};
@@ -182,17 +164,10 @@ void FreeDepthViews(std::vector<DepthImage::View> &views) {
 }
 
 void RetireTarget(HostSurface &surface) {
-  // banjo-nx (2026-10-21, internal resolution): the composite's target goes, and its UI target with it.
-  for (UiTarget *u : {&g_ui, &g_ui_depth}) {
-    if (&surface == u->scene) {
-      u->scene = nullptr;
-      u->redirect = false;
-      if (u->surface && u->surface->texture)
-        RetireTarget(*u->surface);
-    }
-  }
-  if (surface.handed)  // kameo-nx (2026-11-03): colour targets too (banjo_deko3d_color_handover)
+  if (surface.depth && surface.handed)
     DepthHandOverBeforeRetireLocked(&surface);  // banjo-nx (2026-10-19, banjo_deko3d_depth_handover)
+  if (!surface.depth && surface.handed)
+    ColourHandOverBeforeRetireLocked(&surface);  // sa2-nx (2026-10-28, sa2_renut_colour_handover)
   FreeDepthViews(surface.handover_views);
   surface.stencil_used = false;
   ++g_surface_epoch;
@@ -233,22 +208,17 @@ bool BuildTarget(HostSurface &surface, const d3d::SurfaceDesc &desc, uint32_t mi
   const uint32_t host_height = surface.scale.Size(surface.height);
   surface.depth = d3d::IsDepthFormat(surface.format_word);
   surface.samples = SampleCount(surface.info_word);
-  // banjo-nx (2026-10-21, banjo_renut_portrait_msaa_samples, NOT exact, the user's call): the small targets the game makes
-  // with MSAA (the dialogue portrait's 96 x 96 box, 4x; colour and depth alike, so a framebuffer's attachments still
-  // match) with fewer samples: 2 for 2x, 1 single-sampled. The pipelines take the target's sample count; single-sampled,
-  // its resolves become copies.
-  if (const uint32_t want = banjo::renut_gpu::PortraitMsaaSamples();
-      want && uint32_t(surface.samples) > want && surface.width <= 128 && surface.height <= 128) {
-    static uint32_t logged = 0;
-    if (logged++ < 8)
-      RGPU_INFO("Surface {:08X}: {}x{} {} with x{} MSAA made x{} (banjo_renut_portrait_msaa_samples)", surface.guest_va,
-                surface.width, surface.height, surface.depth ? "depth" : "colour", u32(surface.samples), want);
-    surface.samples = want == 2 ? plume::RenderSampleCount::COUNT_2 : plume::RenderSampleCount::COUNT_1;
+  if (surface.samples == plume::RenderSampleCount::COUNT_1) {
+    // sa2-nx (2026-10-20, sa2_renut_msaa): the game's single-sample targets multisampled on the host.
+    static const plume::RenderSampleCounts forced = [] {
+      const int32_t n = REXCVAR_GET(sa2_renut_msaa);
+      return n >= 8 ? plume::RenderSampleCounts(plume::RenderSampleCount::COUNT_8)
+             : n >= 4 ? plume::RenderSampleCounts(plume::RenderSampleCount::COUNT_4)
+             : n >= 2 ? plume::RenderSampleCounts(plume::RenderSampleCount::COUNT_2)
+                      : plume::RenderSampleCounts(plume::RenderSampleCount::COUNT_1);
+    }();
+    surface.samples = forced;
   }
-  // katamari-nx (2026-11-02, msaa_level, the player's setting): the same for every target the game makes with MSAA.
-  // 4 is the game's own (nothing changes); it only lowers a count.
-  if (const uint32_t want = banjo::renut_gpu::MsaaLevel(); uint32_t(surface.samples) > want)
-    surface.samples = want == 2 ? plume::RenderSampleCount::COUNT_2 : plume::RenderSampleCount::COUNT_1;
   if (surface.depth) {
     surface.format = DepthTargetFormat(surface.format_word);  // banjo-nx (2026-10-19, banjo_deko3d_depth24)
     if (banjo::renut_gpu::Depth24On()) {
@@ -294,60 +264,10 @@ bool BuildTarget(HostSurface &surface, const d3d::SurfaceDesc &desc, uint32_t mi
   return true;
 }
 
-#if defined(PLUME_DEKO3D)
-// banjo-nx (2026-10-28, night_gpu5, dynamic resolution steps): the scale of 'height' lines. 720 is code 0 and 1080 code
-// 2 (fixed factors); any other height takes the settable code (4 or 6) that holds it, or else the one that is not the
-// render scale now (the less recently used when neither is), set to the height here. That code's targets are retired
-// first, their size being the old height's: each is built again at the new one at its next use (GetHostSurfaceSlow), as
-// a target that grows is. Resolve destinations of the code are made again at their next resolve (textures.cpp, by
-// their size). Between two such changes of a code the frame has drawn at the other one, so a resolve texture still of
-// the old height and sampled after it has gone two changes without a resolve into it.
-RenderScale CodeForHeightLocked(int32_t height) {
-  if (height == 720)
-    return RenderScale{};
-  if (height == 1080)
-    return RenderScale{2};
-  constexpr uint32_t kCodes[2] = {RenderScale::kHandheldCode, RenderScale::kDockedCode};
-  for (int i = 0; i < 2; ++i) {
-    if (g_code_height[i] == height) {
-      g_code_used[i] = g_latches;
-      return RenderScale{kCodes[i]};
-    }
-  }
-  int pick;
-  if (g_resolution_scale.code == kCodes[0])
-    pick = 1;
-  else if (g_resolution_scale.code == kCodes[1])
-    pick = 0;
-  else
-    pick = g_code_used[0] <= g_code_used[1] ? 0 : 1;
-  const uint32_t code = kCodes[pick];
-  uint32_t retired = 0;
-  for (auto &[key, surface] : g_targets) {
-    if (surface && surface->texture && surface->scale.code == code) {
-      RetireTarget(*surface);
-      ++retired;
-    }
-  }
-  const uint32_t g = std::gcd(uint32_t(height), 720u);
-  RenderScale::kNumerators[code] = uint32_t(height) / g;
-  RenderScale::kDenominators[code] = 720u / g;
-  const int32_t old_height = g_code_height[pick];
-  g_code_height[pick] = height;
-  g_code_used[pick] = g_latches;
-  g_internal_heights = pick == 0 ? (g_internal_heights & 0xFFFF0000u) | uint32_t(height)
-                                 : (g_internal_heights & 0xFFFFu) | uint32_t(height) << 16;
-  ++g_surface_epoch;
-  RGPU_INFO("[renut] dynamic resolution: code {} now {} lines ({} targets of its {} lines made again at their next use)",
-            code, height, retired, old_height);
-  return RenderScale{code};
-}
-#endif
-
 } // namespace
 
-uint64_t SurfaceEpochLocked() { return g_surface_epoch; }  // banjo-nx (2026-10-20, from sa2-nx, banjo_renut_chain_reuse)
-uint64_t FramebufferEpochLocked() { return g_framebuffer_epoch; }  // banjo-nx (2026-10-20, from sa2-nx, banjo_renut_chain_reuse)
+uint64_t SurfaceEpochLocked() { return g_surface_epoch; }  // sa2-nx (2026-10-20, sa2_renut_chain_reuse)
+uint64_t FramebufferEpochLocked() { return g_framebuffer_epoch; }  // sa2-nx (2026-10-20, sa2_renut_chain_reuse)
 
 RenderScale ResolutionScale() {
   return g_resolution_scale;
@@ -362,151 +282,50 @@ void LatchResolutionScaleLocked() {
                     : resolution == "1440p" ? 3u
                     : resolution == "4K"    ? 4u
                                             : 0u};
-  RenderScale ui = scale;
-  // banjo-nx (2026-10-18): the deko3d renderer drew at the console's resolution only (tools/deko3d_glsl_opt.py, pass
-  // scale1). banjo-nx (2026-10-21, internal resolution, the user's request; the docked 1920x1080 swapchain from sa2-nx
-  // 1.0.3.1): its package is made without scale1 and fragscale now (with scalecodes: codes 4 and 6 are 9/10 and 5/4,
-  // render_scale.h), and the console's mode picks the heights: the display's (720 handheld, banjo_renut_display_height_
-  // docked docked) for the HUD and the swapchain, banjo_renut_render_height_handheld / _docked for the 3D image of
-  // gameplay frames (those with the final composite within the last kMenuFrames frames). renut_resolution is not taken.
-  if (IsDeko3D()) {
-    const bool docked = ConsoleDocked();
-    const int32_t display = docked ? banjo::renut_gpu::DisplayHeightDocked() : 720;
-    const int32_t render =
-        docked ? banjo::renut_gpu::RenderHeightDocked() : banjo::renut_gpu::RenderHeightHandheld();
-    RenderScale display_scale, render_scale;
-    if (!RenderScale::FromRatio(uint32_t(std::max(display, 1)), 720, display_scale) ||
-        (display_scale.code != 0 && display_scale.code != 2)) {
+  // sa2-nx (2026-10-20, 1.0.3.1): the console's mode picks the resolution (sa2_renut_dock_resolution).
+  static const bool follow_mode = REXCVAR_GET(sa2_renut_dock_resolution);
+  const bool docked = follow_mode && sa2::render::Docked();
+  if (follow_mode) {
+    const int32_t height = sa2::render::RenderHeightOf(docked);
+    RenderScale mode;
+    // The render resolutions only (codes 0-4: 720p, 480p, 1080p, 1440p, 2160p).
+    if (height <= 0 || !RenderScale::FromRatio(uint32_t(height), 720, mode) || mode.code > 4) {
       static bool logged = false;
       if (!logged) {
         logged = true;
-        RGPU_WARN("banjo_renut_display_height_docked = {} is not 720 or 1080: 720", display);
+        RGPU_WARN("sa2_render_height_{} = {} is not one of 480, 720, 1080, 1440, 2160: 720 (1280x720)",
+                  docked ? "docked" : "handheld", height);
       }
-      display_scale = {};
+      mode = {};
     }
-    // banjo-nx (2026-10-21, package 36z2, the user's request): any height of 360 to 1080 for either mode, read once
-    // (the keys are the config's): codes 4 (handheld) and 6 (docked) of render_scale.h get height / 720, rounded to a
-    // multiple of 9 so every 16:9 size the game uses (1280x720, 640x360, 320x180) is whole host pixels at it, and the
-    // shaders the same heights. 720 is 1x (code 0); 1080 is code 2 (1.5x, the docked display's: no upscale then).
-    static const struct Heights {
-      int32_t handheld, docked;
-      bool dynamic[2];  // banjo-nx (2026-10-28): banjo_renut_dynamic_resolution's range for [handheld, docked]
-    } heights = [] {
-      auto pick = [](int32_t want, const char *name) {
-        const int32_t h = std::clamp((std::clamp(want, 360, 1080) + 4) / 9 * 9, 360, 1080);
-        if (h != want)
-          RGPU_INFO("banjo_renut_render_height_{} = {}: {} (a multiple of 9 from 360 to 1080)", name, want, h);
-        return h;
-      };
-      int32_t hh = pick(banjo::renut_gpu::RenderHeightHandheld(), "handheld");
-      int32_t dh = pick(banjo::renut_gpu::RenderHeightDocked(), "docked");
-      // banjo-nx (2026-10-28, GPU block, the user's ranges): each mode's range has 720 (1x, code 0) at one end; the
-      // other end takes the mode's code (4 handheld, 6 docked) for the session. 2026-10-28 (night_gpu5, the user's
-      // request: docked 720 to 1080): an end of 1080 is code 2 (1.5x, the docked display's own size: the HUD is drawn
-      // into the scene without the upscale), as a fixed height of 1080 always was (render_scale below).
-      bool dynamic[2] = {false, false};
-      if (DynamicResolutionOn()) {
-        for (int m = 0; m < 2; ++m) {
-          const bool docked_mode = m == 1;
-          const int32_t low = pick(DynamicHeight(docked_mode, false), docked_mode ? "dynamic docked low" : "dynamic handheld low");
-          const int32_t high = pick(DynamicHeight(docked_mode, true), docked_mode ? "dynamic docked high" : "dynamic handheld high");
-          if (low >= high || (low != 720 && high != 720)) {
-            RGPU_WARN("[renut] dynamic resolution, {} mode: {} to {} lines is not a range with 720 at one end: the "
-                      "fixed height", docked_mode ? "docked" : "handheld", low, high);
-            continue;
-          }
-          (docked_mode ? dh : hh) = low == 720 ? high : low;
-          dynamic[m] = true;
-          // banjo-nx (2026-10-28, night_gpu5, banjo_renut_dynamic_steps): the ends and the heights between them, evenly
-          // spaced and rounded to a multiple of 36 (whole host pixels at 320x180 too). Deko3d only: the other back ends'
-          // codes 4 and 6 are fixed factors (the ends alone there).
-          int n = 0;
-          g_dynamic_steps[m][n++] = low;
+    scale = mode;
+  }
+  // banjo-nx (2026-10-18): the deko3d renderer drew at the console's resolution only; its shaders were made for it
+  // (tools/deko3d_glsl_opt.py, pass scale1: no per-texture scale divisor, resolution_scale 1). sa2-nx (1.0.3.1): the
+  // installer page's package is made without scale1 and fragscale, and draws at any scale; a package made with them
+  // (1.0.3's) keeps 1x (deko3d::PackageScales logs it).
+  if (IsDeko3D() && scale.code != 0) {
 #if defined(PLUME_DEKO3D)
-          const int between = DynamicSteps();
-          for (int i = 1; i <= between && n < kMaxDynamicSteps - 1; ++i) {
-            const int32_t h = (low + (high - low) * i / (between + 1) + 18) / 36 * 36;
-            if (h > g_dynamic_steps[m][n - 1] && h < high)
-              g_dynamic_steps[m][n++] = h;
-          }
-#endif
-          g_dynamic_steps[m][n++] = high;
-          g_dynamic_count[m] = n;
-          std::string list;
-          for (int i = 0; i < n; ++i)
-            list += fmt::format("{}{}", i ? " " : "", g_dynamic_steps[m][i]);
-          RGPU_INFO("[renut] dynamic resolution, {} mode: 3D at {} lines, by the GPU's time a frame against {} ms "
-                    "(banjo_renut_dynamic_resolution){}",
-                    docked_mode ? "docked" : "handheld", list, DynamicGpuMs(),
-                    DynamicTestSeconds() > 0 ? fmt::format("; test: a step every {} s", DynamicTestSeconds())
-                                             : std::string());
-        }
-      }
-#if defined(PLUME_DEKO3D)
-      auto set = [](uint32_t code, int32_t h) {
-        const uint32_t g = std::gcd(uint32_t(h), 720u);
-        RenderScale::kNumerators[code] = uint32_t(h) / g;
-        RenderScale::kDenominators[code] = 720u / g;
-      };
-      set(RenderScale::kHandheldCode, hh);
-      set(RenderScale::kDockedCode, dh);
-      g_code_height[0] = hh;  // banjo-nx (2026-10-28, night_gpu5): CodeForHeightLocked's
-      g_code_height[1] = dh;
-#endif
-      g_internal_heights = uint32_t(hh) | uint32_t(dh) << 16;
-      RGPU_INFO("Internal heights: handheld {}x{}, docked {}x{}", RenderScale{RenderScale::kHandheldCode}.Size(1280),
-                hh, RenderScale{RenderScale::kDockedCode}.Size(1280), dh);
-      return Heights{hh, dh, {dynamic[0], dynamic[1]}};
-    }();
-    // banjo-nx (2026-10-28, GPU block, banjo_renut_dynamic_resolution): the mode's range by the GPU's time; a change of
-    // mode starts it at its 720 end (night_gpu2 console run: docking at 900 made the docked set of targets with the heap
-    // at its end; 720 is the smaller set, at the 1x code both modes use).
-    const int mode = docked ? 1 : 0;
-    const int count = heights.dynamic[mode] ? g_dynamic_count[mode] : 0;
-    static bool dynamic_started = false;
-    const bool mode_changed = g_dynamic_docked.exchange(docked) != docked;
-    if ((mode_changed || !dynamic_started) && count) {
-      dynamic_started = true;
-      g_dynamic_step = g_dynamic_steps[mode][0] == 720 ? 0 : count - 1;  // the 720 end
-    }
-    ++g_latches;
-    const int32_t chosen = count ? g_dynamic_steps[mode][std::clamp(g_dynamic_step.load(), 0, count - 1)]
-                                 : (docked ? heights.docked : heights.handheld);
-#if defined(PLUME_DEKO3D)
-    render_scale = CodeForHeightLocked(chosen);  // banjo-nx (2026-10-28, night_gpu5): the steps take turns on codes 4 and 6
+    const bool scales = banjo::renut_gpu::deko3d::PackageScales();
 #else
-    render_scale = chosen == 720    ? RenderScale{}
-                   : chosen == 1080 ? RenderScale{2}
-                                    : RenderScale{docked ? RenderScale::kDockedCode : RenderScale::kHandheldCode};
+    const bool scales = false;
 #endif
-    (void)render;
-    g_frames_without_composite = g_composite_seen ? 0 : std::min(g_frames_without_composite + 1, kMenuFrames);
-    g_composite_seen = false;
-    ui = display_scale;
-    scale = g_frames_without_composite < kMenuFrames ? render_scale : display_scale;
+    if (!scales)
+      scale = {};
+  }
 #if defined(PLUME_DEKO3D)
-    // The swapchain at the display's size (from sa2-nx 1.0.3.1): the present scales the frame to it.
-    static int32_t last_display = 0;
-    if (last_display != display) {
-      last_display = display;
-      plume::Deko3DSetSwapChainSize(display == 1080 ? 1920u : 1280u, display == 1080 ? 1080u : 720u);
+  // sa2-nx (1.0.3.1): the swapchain at the display's size (1920x1080 docked, 1280x720 handheld): the present scales the
+  // frame to it, and the console shows it as it is. Before, it stayed 1280x720 and the console scaled it to the TV.
+  if (IsDeko3D() && follow_mode) {
+    static int last_docked = -1;
+    if (last_docked != int(docked)) {
+      last_docked = int(docked);
+      plume::Deko3DSetSwapChainSize(docked ? 1920u : 1280u, docked ? 1080u : 720u);
       RGPU_INFO("[renut] {} mode: the swapchain at {}", docked ? "docked" : "handheld",
-                display == 1080 ? "1920x1080" : "1280x720");
+                docked ? "1920x1080" : "1280x720");
     }
+  }
 #endif
-  }
-  // The frame's redirect to the UI target ends with it.
-  for (UiTarget *u : {&g_ui, &g_ui_depth}) {
-    if (u->redirect) {
-      u->redirect = false;
-      ++g_surface_epoch;
-    }
-  }
-  if (ui != g_ui_scale) {
-    g_ui_scale = ui;
-    ++g_surface_epoch;
-    RGPU_INFO("HUD resolution {}x{} ({:.3g}x)", ui.Size(GuestScreenWidth()), ui.Size(720), ui.Factor());
-  }
   if (!g_resolution_latched || scale != g_resolution_scale) {
     RGPU_INFO("Render resolution {}x{} ({:.3g}x)", scale.Size(GuestScreenWidth()), scale.Size(720),
               scale.Factor());
@@ -514,80 +333,6 @@ void LatchResolutionScaleLocked() {
     ++g_surface_epoch;
     g_resolution_latched = true;
   }
-}
-
-// banjo-nx (2026-10-28, GPU block): see render/surfaces.h. A moving average of the GPU's time a frame (about 16
-// frames); down above the budget, up when the next height's predicted time (the current one times the pixel ratio, an
-// overestimate) has been under 85 % of it for banjo_renut_dynamic_up_s in a row (and that long since the last change);
-// down 5 s at least after a change. night_gpu5 (the user's request, banjo_renut_dynamic_steps): with heights between the
-// ends, down goes to the highest step predicted to fit the budget (the lowest if none) and up to the highest predicted
-// under 85 % of it, in one change each.
-void NoteGpuFrameForDynamicResolution(double gpu_ms) {
-  const int mode = g_dynamic_docked ? 1 : 0;
-  const int count = g_dynamic_count[mode];
-  if (count < 2 || gpu_ms <= 0.0)
-    return;
-  // banjo-nx (2026-10-28): up after banjo_renut_dynamic_up_s in a row of fitting, 1 s by default (the user: "be
-  // aggressive"). h9 had 20 s, after a loading screen's light frames took the city's 540 to 720 for 12 s (each change
-  // makes a set of targets); the h10 GPU region is what keeps that memory in check now.
-  const double up_seconds = DynamicUpSeconds();
-  static double average = 0.0;
-  static std::chrono::steady_clock::time_point last_change = std::chrono::steady_clock::now();
-  static std::chrono::steady_clock::time_point fits_since = last_change;
-  static int last_mode = mode;
-  average = average > 0.0 ? average * 0.94 + gpu_ms * 0.06 : gpu_ms;
-  const auto now = std::chrono::steady_clock::now();
-  if (mode != last_mode) {  // a change of mode starts again at its 720 end (see above): its own hold
-    last_mode = mode;
-    fits_since = now;
-  }
-  const double since = std::chrono::duration<double>(now - last_change).count();
-  const int step = std::clamp(g_dynamic_step.load(), 0, count - 1);
-  const int32_t *heights = g_dynamic_steps[mode];
-  const double current = double(heights[step]);
-  const double budget = DynamicGpuMs();
-  // The time a step is predicted to take: the average times the pixel ratio.
-  const auto predicted = [&](int s) {
-    const double r = double(heights[s]) / current;
-    return average * r * r;
-  };
-  int next = step;
-  const int32_t test = DynamicTestSeconds();
-  if (test > 0) {
-    // The test walks the steps one at a time, up to an end and back.
-    static int direction = -1;
-    if (since >= double(test)) {
-      if (step + direction < 0 || step + direction >= count)
-        direction = -direction;
-      next = step + direction;
-    }
-  } else if (step > 0 && since >= 5.0 && average > budget) {
-    next = 0;
-    for (int s = step - 1; s >= 0; --s) {
-      if (predicted(s) <= budget) {
-        next = s;
-        break;
-      }
-    }
-  } else if (step + 1 < count) {
-    if (predicted(step + 1) >= budget * 0.85)
-      fits_since = now;
-    if (since >= up_seconds && std::chrono::duration<double>(now - fits_since).count() >= up_seconds) {
-      next = step + 1;
-      while (next + 1 < count && predicted(next + 1) < budget * 0.85)
-        ++next;
-    }
-  }
-  if (next == step)
-    return;
-  const double was = average;
-  average = predicted(next);  // the frames to come are at the new height
-  g_dynamic_step = next;
-  last_change = now;
-  fits_since = now;
-  RGPU_INFO("[renut] dynamic resolution: 3D at {} lines (the GPU's time a frame {:.1f} ms on average at {}; "
-            "banjo_renut_dynamic_gpu_ms {})",
-            heights[next], was, heights[step], DynamicGpuMs());
 }
 
 void SetTilingExtentLocked(uint32_t width, uint32_t height) {
@@ -651,11 +396,9 @@ HostSurface *GetHostSurfaceLocked(u32 surface_va) {
   // Targets made before the first Swap are of the configured scale too.
   if (!g_resolution_latched)
     LatchResolutionScaleLocked();
-  // kameo-nx: from the game's own surface (XDK 2.0.2135's layout), as it was when the draw bound it.
-  d3d::SurfaceDesc desc_value;
-  if (!d3d::SurfaceDescOf(surface_va, GuestPtr<const u8>(surface_va), desc_value))
+  const auto *desc = GuestPtr<const d3d::SurfaceDesc>(surface_va + sizeof(d3d::Resource));
+  if (!desc)
     return nullptr;
-  const d3d::SurfaceDesc *const desc = &desc_value;
 
   const bool memo = banjo::renut_gpu::CpuMemosOn();
   SurfaceMemo &m = g_surface_memo[(surface_va * 0x9E3779B1u) >> 26];
@@ -665,24 +408,7 @@ HostSurface *GetHostSurfaceLocked(u32 surface_va) {
     m.surface->size_word = desc->Size;
     m.surface->info_word = desc->SurfaceInfo;
     m.surface->format_word = desc->Format;
-    // banjo-nx (2026-10-21, internal resolution): the composite's target after the composite: its UI target.
-    if (g_ui.redirect && m.surface == g_ui.scene)
-      return g_ui.surface.get();
-    if (g_ui_depth.redirect && m.surface == g_ui_depth.scene)
-      return g_ui_depth.surface.get();
     return m.surface;
-  }
-  // kameo-nx: the evidence for SurfaceDescOf, the first few: what reading the header only now would have taken.
-  {
-    static u32 logged = 0;
-    d3d::SurfaceDesc now;
-    if (logged < 16 && d3d::ReadSurfaceDesc(GuestPtr<const u8>(surface_va), now) &&
-        (now.Size != desc->Size || now.SurfaceInfo != desc->SurfaceInfo)) {
-      ++logged;
-      RGPU_WARN("[kameo] surface {:08X} changed since a draw bound it: bound as {}x{}, its header now reads {}x{}",
-                surface_va, d3d::SurfaceWidth(desc->Size), d3d::SurfaceHeight(desc->Size), d3d::SurfaceWidth(now.Size),
-                d3d::SurfaceHeight(now.Size));
-    }
   }
   HostSurface *result = GetHostSurfaceSlow(surface_va, desc);
   if (memo && result) {
@@ -693,110 +419,7 @@ HostSurface *GetHostSurfaceLocked(u32 surface_va) {
     m.epoch = g_surface_epoch;
     m.surface = result;
   }
-  if (g_ui.redirect && result && result == g_ui.scene)
-    return g_ui.surface.get();  // banjo-nx (2026-10-21, internal resolution)
-  if (g_ui_depth.redirect && result && result == g_ui_depth.scene)
-    return g_ui_depth.surface.get();
   return result;
-}
-
-// banjo-nx (2026-10-21, internal resolution): see surfaces.h.
-RenderScale UiScale() { return g_ui_scale; }
-
-bool UiRedirectedLocked() { return g_ui.redirect; }
-
-void NoteCompositeLocked() { g_composite_seen = true; }
-
-void RedirectToUiSurfaceLocked() {
-  if (g_ui.scene && g_ui.surface && g_ui.surface->texture && !g_ui.redirect) {
-    g_ui.redirect = true;
-    ++g_surface_epoch;
-  }
-}
-
-void RedirectDepthToUiLocked() {
-  if (g_ui_depth.scene && g_ui_depth.surface && g_ui_depth.surface->texture && !g_ui_depth.redirect) {
-    g_ui_depth.redirect = true;
-    ++g_surface_epoch;
-  }
-}
-
-uint32_t InternalHeightsWord() { return g_internal_heights; }
-
-bool ConsoleDocked() {
-#if defined(__SWITCH__)
-  return rex::ui::switch_saltynx::BaseMode(appletGetOperationMode() == AppletOperationMode_Console);
-#else
-  return false;
-#endif
-}
-
-namespace {
-
-// The UI target 'u' for 'scene' (colour or depth): kept while it fits, made again otherwise.
-HostSurface *MakeUiTarget(UiTarget &u, HostSurface *scene) {
-  if (!scene || !scene->texture)
-    return nullptr;
-  HostSurface *ui = u.surface.get();
-  if (ui && ui->texture && u.scene == scene && u.scene_generation == scene->generation &&
-      ui->scale == g_ui_scale && ui->width == scene->width && ui->height == scene->height &&
-      ui->format == scene->format && ui->samples == scene->samples) {
-    ui->size_word = scene->size_word;
-    ui->info_word = scene->info_word;
-    ui->format_word = scene->format_word;
-    return ui;
-  }
-  if (!ui) {
-    u.surface = std::make_unique<HostSurface>();
-    ui = u.surface.get();
-  } else if (ui->texture) {
-    RetireTarget(*ui);
-  }
-  ui->guest_va = scene->guest_va;
-  ui->size_word = scene->size_word;
-  ui->info_word = scene->info_word;
-  ui->format_word = scene->format_word;
-  ui->width = scene->width;
-  ui->height = scene->height;
-  ui->scale = g_ui_scale;
-  ui->depth = scene->depth;
-  ui->format = scene->format;
-  ui->samples = scene->samples;
-  ui->writes = 0;
-  std::fill(std::begin(ui->profile_labels), std::end(ui->profile_labels), UINT32_MAX);
-  const uint32_t host_width = ui->scale.Size(ui->width), host_height = ui->scale.Size(ui->height);
-  plume::RenderDevice *device = Video::Device();
-  const plume::RenderMultisampling multisampling(ui->samples);
-  ui->texture = device->createTexture(
-      ui->depth ? plume::RenderTextureDesc::DepthTarget(host_width, host_height, ui->format, multisampling)
-                : plume::RenderTextureDesc::ColorTarget(host_width, host_height, ui->format, multisampling));
-  ui->layout = plume::RenderTextureLayout::UNKNOWN;
-  ui->generation = g_next_generation++;
-  ++g_surface_epoch;
-  if (!TextureCreated(ui->texture.get())) {
-    ui->texture.reset();
-    u.scene = nullptr;
-    if (!ReportDeviceLost(device))
-      RGPU_ERROR("UI {} target for {:08X}: {}x{} creation failed", ui->depth ? "depth" : "colour", scene->guest_va,
-                 host_width, host_height);
-    return nullptr;
-  }
-  ui->texture->setName(ui->depth ? "renut UI depth surface" : "renut UI surface");
-  u.scene = scene;
-  u.scene_generation = scene->generation;
-  RGPU_INFO("UI {} target for {:08X}: {}x{} (the 3D image {}x{})", ui->depth ? "depth" : "colour", scene->guest_va,
-            host_width, host_height, scene->scale.Size(scene->width), scene->scale.Size(scene->height));
-  return ui;
-}
-
-}  // namespace
-
-HostSurface *UiSurfaceLocked(HostSurface *scene) {
-  return scene && !scene->depth ? MakeUiTarget(g_ui, scene) : nullptr;
-}
-
-HostSurface *UiDepthSurfaceLocked(HostSurface *scene_depth) {
-  return scene_depth && scene_depth->depth ? MakeUiTarget(g_ui_depth, scene_depth) : nullptr;
 }
 
 HostSurface *GetHostSurfaceSlow(u32 surface_va, const d3d::SurfaceDesc *desc) {
@@ -872,9 +495,6 @@ HostSurface *SurfaceByGenerationLocked(uint64_t generation) {
   for (const auto &[key, surface] : g_targets)
     if (surface && surface->texture && surface->generation == generation)
       return surface.get();
-  for (const UiTarget *u : {&g_ui, &g_ui_depth})  // banjo-nx (2026-10-21): the UI targets are no view's
-    if (u->surface && u->surface->texture && u->surface->generation == generation)
-      return u->surface.get();
   return nullptr;
 }
 
@@ -888,13 +508,6 @@ void SurfaceMemoryLocked(size_t &targets, uint64_t &bytes) {
     const uint64_t texel = plume::RenderFormatSize(surface->format);
     bytes += uint64_t(surface->scale.Size(surface->width)) * surface->scale.Size(surface->height) *
              texel * surface->samples;
-  }
-  for (const UiTarget *u : {&g_ui, &g_ui_depth}) {  // banjo-nx (2026-10-21)
-    if (const HostSurface *ui = u->surface.get(); ui && ui->texture) {
-      ++targets;
-      bytes += uint64_t(ui->scale.Size(ui->width)) * ui->scale.Size(ui->height) *
-               plume::RenderFormatSize(ui->format) * ui->samples;
-    }
   }
 }
 
@@ -949,7 +562,6 @@ uint32_t SurfaceStencilSlotLocked(HostSurface *surface) {
 void TransitionSurfaceLocked(HostSurface *surface, plume::RenderTextureLayout layout) {
   if (!surface || !surface->texture || surface->layout == layout)
     return;
-  ++g_layout_epoch;  // banjo-nx (2026-10-26, render/textures.h)
   // banjo-nx (2026-10-19, banjo_deko3d_barrier_lean): from one read layout to another: no barrier (textures.cpp).
   if (IsDeko3D() && banjo::renut_gpu::Deko3DBarrierLeanOn() && ReadOnlyLayout(surface->layout) &&
       ReadOnlyLayout(layout)) {
@@ -989,11 +601,8 @@ void SwapDepthImageLocked(HostSurface &surface, DepthImage &image) {
 bool MakeDepthImageLocked(const HostSurface &surface, DepthImage &image) {
   plume::RenderDevice *device = Video::Device();
   const uint32_t w = surface.scale.Size(surface.width), h = surface.scale.Size(surface.height);
-  // kameo-nx (2026-11-03, banjo_deko3d_color_handover): a colour target's image is made as GetHostSurfaceLocked makes it.
   image.texture = device->createTexture(
-      surface.depth
-          ? plume::RenderTextureDesc::DepthTarget(w, h, surface.format, plume::RenderMultisampling(surface.samples))
-          : plume::RenderTextureDesc::ColorTarget(w, h, surface.format, plume::RenderMultisampling(surface.samples)));
+      plume::RenderTextureDesc::DepthTarget(w, h, surface.format, plume::RenderMultisampling(surface.samples)));
   if (!TextureCreated(image.texture.get())) {
     image.texture.reset();
     ReportDeviceLost(device);
@@ -1013,10 +622,7 @@ bool MakeDepthImageLocked(const HostSurface &surface, DepthImage &image) {
 void RetireDepthImageLocked(DepthImage &image) {
   // The framebuffers a surface made over this image (cached by its generation).
   for (size_t i = 0; i < g_framebuffers.size();) {
-    bool over_image = g_framebuffers[i].key.depth && g_framebuffers[i].key.depth_generation == image.generation;
-    for (uint32_t c = 0; c < d3d::kMaxRenderTargets; ++c)  // kameo-nx (2026-11-03): a colour target's image
-      over_image = over_image || (g_framebuffers[i].key.colors[c] && g_framebuffers[i].key.color_generations[c] == image.generation);
-    if (over_image) {
+    if (g_framebuffers[i].key.depth && g_framebuffers[i].key.depth_generation == image.generation) {
       Video::RetireLocked(std::move(g_framebuffers[i].framebuffer));
       g_framebuffers[i] = std::move(g_framebuffers.back());
       g_framebuffers.pop_back();
@@ -1037,10 +643,53 @@ void RetireDepthImageLocked(DepthImage &image) {
   Video::RetireLocked(std::move(image.texture));
 }
 
+// sa2-nx (2026-10-28, sa2_renut_colour_handover): MakeDepthImageLocked and RetireDepthImageLocked for colour targets.
+bool MakeColourImageLocked(const HostSurface &surface, DepthImage &image) {
+  plume::RenderDevice *device = Video::Device();
+  const uint32_t w = surface.scale.Size(surface.width), h = surface.scale.Size(surface.height);
+  image.texture = device->createTexture(
+      plume::RenderTextureDesc::ColorTarget(w, h, surface.format, plume::RenderMultisampling(surface.samples)));
+  if (!TextureCreated(image.texture.get())) {
+    image.texture.reset();
+    ReportDeviceLost(device);
+    return false;
+  }
+  image.texture->setName("renut color surface (hand-over)");
+  image.layout = plume::RenderTextureLayout::UNKNOWN;
+  image.generation = g_next_generation++;
+  image.host_width = w;
+  image.host_height = h;
+  image.format = surface.format;
+  image.samples = surface.samples;
+  image.format_word = surface.format_word;
+  return true;
+}
+
+void RetireColourImageLocked(DepthImage &image) {
+  for (size_t i = 0; i < g_framebuffers.size();) {
+    bool over = false;
+    for (uint32_t c = 0; c < d3d::kMaxRenderTargets; ++c)
+      over |= g_framebuffers[i].key.colors[c] && g_framebuffers[i].key.color_generations[c] == image.generation;
+    if (over) {
+      Video::RetireLocked(std::move(g_framebuffers[i].framebuffer));
+      g_framebuffers[i] = std::move(g_framebuffers.back());
+      g_framebuffers.pop_back();
+      ++g_framebuffer_epoch;
+    } else {
+      ++i;
+    }
+  }
+  FreeDepthViews(image.views);
+  if (image.sample_slot != UINT32_MAX && image.sample_slot != kInvalidDescriptor)
+    Video::FreeTextureSlotLocked(image.sample_slot);
+  image.sample_slot = UINT32_MAX;
+  Video::RetireLocked(std::move(image.sample_view));
+  Video::RetireLocked(std::move(image.texture));
+}
+
 void TransitionDepthImageLocked(DepthImage &image, plume::RenderTextureLayout layout) {
   if (!image.texture || image.layout == layout)
     return;
-  ++g_layout_epoch;  // banjo-nx (2026-10-26, render/textures.h)
   if (IsDeko3D() && banjo::renut_gpu::Deko3DBarrierLeanOn() && ReadOnlyLayout(image.layout) && ReadOnlyLayout(layout)) {
     image.layout = layout;
     return;

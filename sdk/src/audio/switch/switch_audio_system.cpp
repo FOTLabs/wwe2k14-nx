@@ -23,11 +23,6 @@
 
 #include <switch.h>
 
-// banjo-nx (2026-10-27): the system core (core/threading_switch.h; declared here, that header clashes with switch.h).
-extern "C" bool RexSwitchMoveCurrentThreadToSystemCore(int priority);
-extern "C" bool RexSwitchSystemCoreAudioOutput(void);
-extern "C" void RexSwitchSampleCoreIdle(void);
-
 // Passive counters: the audio thread neither writes reports nor pauses the game.
 extern "C" void RexSwitchPerfAdd(unsigned id, u64 value);
 extern "C" void RexSwitchPerfMax(unsigned id, u64 value);
@@ -41,7 +36,7 @@ REXCVAR_DEFINE_BOOL(audio_switch_pump, true, "Audio",
 REXCVAR_DEFINE_INT32(audio_switch_frames_in_queue, 10, "Audio",
                      "With audio_switch_pump: game frames kept queued before audout "
                      "(cushion; 10 = 53 ms, 6 up to build 105). A longer queue lets the game wait without cutting the "
-                     "output, at the cost of latency: masseffect_audio_wait_server_ms waits up to 30 ms; read "
+                     "output, at the cost of latency: sa2_audio_wait_server_ms waits up to 30 ms; read "
                      "when the audio is opened");
 
 namespace rex::audio::nx {
@@ -227,7 +222,7 @@ bool SwitchAudioSystem::StartOutput() {
   }
 
   for (size_t i = 0; i < kBufferCount; ++i) {
-    output->samples[i] = static_cast<s16*>(::aligned_alloc(0x1000, kBufferAllocBytes));
+    output->samples[i] = static_cast<s16*>(std::aligned_alloc(0x1000, kBufferAllocBytes));
     if (!output->samples[i]) {
       REXLOG_ERROR("SwitchAudioSystem: out of memory for audio buffers");
       output_ = std::move(output);
@@ -368,19 +363,12 @@ void SwitchAudioSystem::PumpTick() {
 
 void SwitchAudioSystem::OutputThreadMain() {
   Output& output = *output_;
-  // banjo-nx (2026-10-27): on the system core when the process has it (threading_switch.h, banjo_system_core), above
-  // the Audio Worker and the XMA Decoder there (0x2B; Horizon does not preempt between equal priorities). It also
-  // samples that core's idle time for the report.
-  // kameo-nx (2026-11-03): only with banjo_system_core_audio_output.
-  const bool on_system_core =
-      RexSwitchSystemCoreAudioOutput() && RexSwitchMoveCurrentThreadToSystemCore(kOutputThreadPriority - 1);
   for (size_t i = 0; i < kBufferCount; ++i) {
     FillAndAppend(i);
   }
   const u64 interval = armNsToTicks(kPumpIntervalNs);
   u64 deadline = armGetSystemTick() + interval;
   while (output.running.load(std::memory_order_relaxed)) {
-    if (on_system_core) RexSwitchSampleCoreIdle();  // banjo-nx (2026-10-27): at most every 100 ms
     u64 timeout_ns = kWaitTimeoutNs;
     if (output.pump) {
       const u64 now = armGetSystemTick();

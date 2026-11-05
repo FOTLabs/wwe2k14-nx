@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# sa2-nx: copied from banjo-nx on 2026-10-19 (its codegen round), adapted to sa2-nx's tree.
 """(banjo-nx's copy of sasrt-nx's tool of 2026-10-14; compile switch BANJO_GEN_SINGLE_FLOATS in app/CMakeLists.txt;
 Banjo's double forms are the plain ones: its any-mode forms (rex::ppc::AddSingleAnyMode and the others) are left
 alone. sasrt-nx's description:)

@@ -1,6 +1,6 @@
 /**
  * @file        ppc/diet_ops.h
- * @brief       Mass Effect "diet" helpers: cheaper but bit-identical lowerings of single PPC instructions.
+ * @brief       Codegen "diet" helpers: cheaper but bit-identical lowerings of single PPC instructions.
  *
  * Included from context.h. Each helper reproduces exactly the value the previous generated expression produced
  * (including the upper word of the 64-bit register image), so it can be switched on per option.

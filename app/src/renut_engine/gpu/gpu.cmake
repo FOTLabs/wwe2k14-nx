@@ -69,9 +69,8 @@ set(RENUT_DXC_BIN_DIR "${RENUT_XENOS_RECOMP_DIR}/thirdparty/dxc-bin/bin/x64")
 if(CMAKE_HOST_WIN32)
     set(RENUT_DXC "${RENUT_DXC_BIN_DIR}/dxc.exe")
 else()
-    # The Linux binary finds libdxcompiler through the environment (one path, so the tools can take it too).
-    set(RENUT_DXC "${RENUT_DXC_BIN_DIR}/dxc-linux")
-    set(RENUT_DXC_ENV "LD_LIBRARY_PATH=${RENUT_XENOS_RECOMP_DIR}/thirdparty/dxc-bin/lib/x64")
+    # The Linux binary finds libdxcompiler next to it.
+    set(RENUT_DXC env "LD_LIBRARY_PATH=${RENUT_XENOS_RECOMP_DIR}/thirdparty/dxc-bin/lib/x64" "${RENUT_DXC_BIN_DIR}/dxc-linux")
 endif()
 
 # renut_host_shader(<target> <stem> <profile>) compiles gpu/shaders/host/<stem>.hlsl
@@ -99,7 +98,7 @@ function(renut_host_shader TARGET STEM PROFILE)
         add_custom_command(
             OUTPUT "${out}"
             COMMAND ${CMAKE_COMMAND} -E make_directory "${RENUT_GPU_GEN_DIR}/host_shaders"
-            COMMAND ${CMAKE_COMMAND} -E env ${RENUT_DXC_ENV} "${RENUT_DXC}" -T ${PROFILE} -E main -HV 2021 -all-resources-bound
+            COMMAND ${RENUT_DXC} -T ${PROFILE} -E main -HV 2021 -all-resources-bound
                     -Wno-ignored-attributes ${format_args}
                     -Fh "${out}" -Vn g_${STEM}_${fmt} "${src}"
             DEPENDS "${src}" ${host_includes}
@@ -116,7 +115,7 @@ function(renut_host_shader TARGET STEM PROFILE)
         add_custom_command(
             OUTPUT "${out}"
             COMMAND ${CMAKE_COMMAND} -E make_directory "${RENUT_GPU_GEN_DIR}/host_shaders"
-            COMMAND ${CMAKE_COMMAND} -E env ${RENUT_DXC_ENV} "${PYTHON_EXECUTABLE}" "${tool}" --dxc "${RENUT_DXC}" --spirv-cross "${BANJO_DEKO3D_SPIRV_CROSS}"
+            COMMAND "${PYTHON_EXECUTABLE}" "${tool}" --dxc ${RENUT_DXC} --spirv-cross "${BANJO_DEKO3D_SPIRV_CROSS}"
                     --uam "${BANJO_DEKO3D_UAM}" --profile ${PROFILE} --stem ${STEM} --src "${src}" --out "${out}"
             DEPENDS "${src}" ${host_includes} "${tool}" "${CMAKE_SOURCE_DIR}/../tools/deko3d_glsl.py"
             COMMENT "Compiling host shader ${STEM}.hlsl (${PROFILE}, deko3d)"
@@ -253,17 +252,17 @@ function(renut_gpu_setup TARGET)
         # The guest D3D runtime, native, and its hooks.
         ${RENUT_GPU_DIR}/d3d/d3d_native_state.cpp
         ${RENUT_GPU_DIR}/d3d/hooks/device.cpp
-        ${RENUT_GPU_DIR}/d3d/hooks/kameo_d3d.cpp
         ${RENUT_GPU_DIR}/d3d/hooks/draw.cpp
         ${RENUT_GPU_DIR}/d3d/hooks/resource.cpp
         ${RENUT_GPU_DIR}/d3d/hooks/shader.cpp
-        ${RENUT_GPU_DIR}/d3d/hooks/state.cpp
+        # sa2-nx (2026-10-20): not d3d/hooks/state.cpp (N&B's state setters natively, at N&B's addresses: SA2's own
+        # setters write the device the draws read).
         # Guest-side records, command buffers and callbacks.
         ${RENUT_GPU_DIR}/guest/callbacks.cpp
         ${RENUT_GPU_DIR}/guest/command_buffers.cpp
         ${RENUT_GPU_DIR}/guest/guest_records.cpp
-        ${RENUT_GPU_DIR}/guest/photo_capture.cpp
-        ${RENUT_GPU_DIR}/guest/widescreen.cpp
+        # sa2-nx: not guest/photo_capture.cpp and guest/widescreen.cpp (N&B's game code); SA2's screen size instead.
+        ${RENUT_GPU_DIR}/guest/sa2_screen.cpp
         # reNut's overlay and the SDK's menus.
         ${RENUT_GPU_DIR}/overlay/app_integration.cpp
         ${RENUT_GPU_DIR}/overlay/overlay_drawer.cpp
@@ -274,9 +273,6 @@ function(renut_gpu_setup TARGET)
         ${RENUT_GPU_DIR}/render/graphics_options.cpp
         ${RENUT_GPU_DIR}/render/pipeline.cpp
         ${RENUT_GPU_DIR}/render/shader_library.cpp
-        ${RENUT_GPU_DIR}/render/smaa.cpp  # banjo-nx (2026-10-21)
-        ${RENUT_GPU_DIR}/render/occlusion.cpp  # kameo-nx (2026-11-04)
-        ${RENUT_GPU_DIR}/render/ui_scale.cpp  # banjo-nx (2026-10-21, internal resolution)
         ${RENUT_GPU_DIR}/render/surfaces.cpp
         ${RENUT_GPU_DIR}/render/texture_layout.cpp
         ${RENUT_GPU_DIR}/render/textures.cpp
@@ -291,17 +287,6 @@ function(renut_gpu_setup TARGET)
     renut_host_shader(${TARGET} depth_resolve_ms_ps ps_6_0)
     renut_host_shader(${TARGET} texture_mip_ps ps_6_0)
     renut_host_shader(${TARGET} resolve_copy_ps ps_6_0)  # banjo-nx (2026-10-18)
-    # banjo-nx (2026-10-21, banjo_renut_smaa): SMAA 1x (render/smaa.cpp; app/thirdparty/smaa, MIT).
-    renut_host_shader(${TARGET} smaa_vs vs_6_0)
-    renut_host_shader(${TARGET} smaa_edge_ps ps_6_0)
-    renut_host_shader(${TARGET} smaa_weights_ps ps_6_0)
-    renut_host_shader(${TARGET} smaa_weights_high_ps ps_6_0)
-    renut_host_shader(${TARGET} smaa_blend_ps ps_6_0)
-    renut_host_shader(${TARGET} smaa_edge_ref_ps ps_6_0)
-    # banjo-nx (2026-10-21, internal resolution): the 3D image scaled to the display's resolution (render/ui_scale.cpp).
-    renut_host_shader(${TARGET} ui_upscale_ps ps_6_0)
-    renut_host_shader(${TARGET} ui_upscale_bicubic_ps ps_6_0)
-    renut_host_shader(${TARGET} ui_depth_upscale_ps ps_6_0)
     renut_host_shader(${TARGET} rectangle_list_gs gs_6_0)
     renut_host_shader(${TARGET} point_sprite_gs gs_6_0)
     renut_host_shader(${TARGET} stream_convert_cs cs_6_0)

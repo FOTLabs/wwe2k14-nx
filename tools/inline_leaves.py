@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# sa2-nx: copied from banjo-nx on 2026-10-19 (its codegen round), adapted to sa2-nx's tree.
 """banjo-nx (package 27, codegen round): the tiny leaf functions a generated file calls in another file, as inline
 copies in the calling file.
 
@@ -52,9 +53,9 @@ def restore_text(text):
     if BEGIN in text:
         a = text.index(BEGIN)
         b = text.index(END) + len(END) + 1
-        # The insertion adds an empty line after END (copies + ['']): take it too, or every run on a processed tree
-        # left one more blank line (2026-10-19, found by peggle2-nx and sasrt-nx).
-        if text.startswith('\n', b):
+        # peggle2-nx (2026-10-19): the empty line main() puts after END goes too. Before, every run of
+        # tools/post_codegen.py on a processed tree left one more empty line in each file with copies.
+        if text[b:b + 1] == '\n':
             b += 1
         text = text[:a] + text[b:]
     return INL_RE.sub(lambda m: f'__imp__{m.group(1)}(ctx, base);', text)
@@ -84,7 +85,8 @@ def parse_functions(files, max_ins, hot=None, hot_max=0):
             calls = [c for c in CALL_ANY_RE.findall(text)]
             if calls:
                 continue
-            if 'static ' in text or 'thread_local' in text or 'REX_HOT_' in text or 'banjo_' in text:
+            if 'static ' in text or 'thread_local' in text or 'REX_HOT_' in text or 'banjo_' in text or 'sa2_' in text or \
+                    '&ctx' in text:
                 continue
             leaves[name] = (path, body)
     return leaves
@@ -110,7 +112,7 @@ def main():
             open(path, 'w', encoding='utf-8', newline='\n').write(new)
     if '--restore' in args:
         return
-    pch = os.path.join(gen, 'renut_pch.h')
+    pch = os.path.join(gen, 'sa2_pch.h')
     if os.path.isfile(pch):
         p = open(pch, encoding='utf-8').read()
         if 'REX_INL(' not in p:

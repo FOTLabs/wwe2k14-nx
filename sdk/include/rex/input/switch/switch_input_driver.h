@@ -22,7 +22,6 @@ namespace rex::input::nx {
 // Polls the pads directly from HID shared memory on the calling guest thread.
 // Unlike the SDL driver it needs no window and no UI-thread event pump.
 //
-// banjo-nx (2026-10-21): ported from sa2-nx's driver (per-player maps, Xbox layout, controller applet).
 // One slot per controller the system reports: slot 0 is the handheld (Joy-Cons attached to the console), slots 1-4
 // are players No1-No4 (Pro Controllers, Joy-Con pairs, single Joy-Cons held sideways). Each connected slot is a device;
 // the input system gives devices guest users in connection order, so the handheld and a Pro Controller are players 1

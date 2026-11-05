@@ -45,25 +45,28 @@
 #include <cstdio>
 #include <cstring>
 #include <string>
-#include <string_view>
 #include <vector>
 
 #include <switch.h>
 
 #include "rex/ui/switch_apm.h"
-
-// banjo-nx (2026-10-27): the system core (core/threading_switch.cpp; its header clashes with switch.h).
-extern "C" int RexSwitchSystemCore(void);
-extern "C" int RexSwitchSystemCoreMode(void);
-extern "C" unsigned RexSwitchAppCoreMask(void);
-extern "C" bool RexSwitchCoreIdleSample(int core, unsigned long long* idle_ticks, unsigned long long* at_ticks);
 #include "rex/ui/switch_saltynx.h"
 #include "rex/ui/switch_sysclk.h"
 
+#include <string_view>
+
+// The cvar registry, by name only (rex/cvar.h needs include paths this file is not built with).
+namespace rex::cvar {
+std::string GetFlagByName(std::string_view name);
+enum class Source;  // rex/cvar.h: kDefault (0) = the compiled default, then config, environment, command line, runtime
+Source GetFlagSource(std::string_view name);
+}
+
 extern "C" {
 void _start(void);
-/* rexglue log folder, ending in '/' (switch_crash_hooks.c). */
+/* rexglue log folder, ending in '/' (switch_crash_hooks.c), and its creation (only when something is written). */
 const char* RexSwitchLogDir(void);
+void RexSwitchEnsureLogDir(void);
 /*
  * From the guest memory core (guest_memory_switch.cpp): how much backing is
  * committed and how much is mapped in total, counting the 360 mirrors.
@@ -87,11 +90,6 @@ Result __real_bqDequeueBuffer(Binder* b, bool async, u32 width, u32 height, s32 
                               NvMultiFence* fence);
 void __real_svcSleepThread(s64 nano);
 }
-
-// banjo-nx (as futari-nx): declared here rather than through rex/cvar.h (this file is built without fmt's include path).
-namespace rex::cvar {
-std::string GetFlagByName(std::string_view name);
-}  // namespace rex::cvar
 
 namespace {
 
@@ -582,22 +580,6 @@ void Report(u64 elapsed_ticks, u64 tick_freq, u64 counters_last[kCounterCount],
                  has_clkrst ? "" : " (clkrst not available)", cores,
                  (unsigned long long)cores_mask, double(degrees_soc), double(degrees_board),
                  has_ts ? "" : " (ts not available)");
-    // banjo-nx (2026-10-27): the system core (4-core mode, threading_switch.h): how much of it nobody used over the
-    // interval (sampled by the audio output thread, which runs there), and the mode.
-    const int system_core = RexSwitchSystemCore();
-    if (system_core >= 0) {
-      static unsigned long long last_idle = 0, last_at = 0;
-      unsigned long long idle = 0, at = 0;
-      if (RexSwitchCoreIdleSample(system_core, &idle, &at)) {
-        if (last_at != 0 && at > last_at) {
-          std::fprintf(f, "     system core %d: idle %.1f%% (banjo_system_core %d; game threads on 0x%X)\n",
-                       system_core, 100.0 * double(idle - last_idle) / double(at - last_at),
-                       RexSwitchSystemCoreMode(), RexSwitchAppCoreMask());
-        }
-        last_idle = idle;
-        last_at = at;
-      }
-    }
   }
   // libnx calls: per second, with the ms per second the calling threads spend inside.
   {
@@ -776,9 +758,14 @@ void Report(u64 elapsed_ticks, u64 tick_freq, u64 counters_last[kCounterCount],
                  double(in_svc) * 100.0 / double(n));
     const auto pc_hist = Histogram(pcs);
     const size_t busy = pcs.size();
-    // banjo-nx (as futari-nx): every pc of an active thread with its raw count, so tools/switch_hot_functions.py can
-    // add a function's addresses up into its self time (the top 80 split hot functions and dropped their tail).
-    for (size_t k = 0; k < pc_hist.size() && k < (active ? 100000u : 3u); ++k) {
+    // Every sampled pc with its raw count (" xN"): tools/switch_profile_report.py adds them up per function with
+    // the ELF's symbols. All of them for an active thread: the old cap (top 80 plus every pc seen twice) dropped
+    // 20-45 % of the main and ring threads' running samples, and not at random. Histogram's std::sort leaves the
+    // single-sample pcs in an order that follows their addresses, so the dropped ones were mostly the lowest
+    // addresses, where the hot-function ordering (SA2_SWITCH_HOT_ORDER) puts the hottest functions (round 4: the
+    // ring's vk_dynamic_graphics_state_copy fell from 12.6 % to 0.4 % of the printed samples while NVK's own
+    // stopwatch still timed it at ~1.1 us per draw, as in round 2).
+    for (size_t k = 0; k < pc_hist.size() && (active || k < 3u); ++k) {
       std::fprintf(f, "   %5.1f%%  pc ", double(pc_hist[k].n) * 100.0 / double(busy));
       PrintAddr(f, pc_hist[k].addr);
       std::fprintf(f, " x%u\n", unsigned(pc_hist[k].n));
@@ -788,27 +775,6 @@ void Report(u64 elapsed_ticks, u64 tick_freq, u64 counters_last[kCounterCount],
       std::fprintf(f, "   %5.1f%%  lr ", double(lr_hist[k].n) * 100.0 / double(busy));
       PrintAddr(f, lr_hist[k].addr);
       std::fputc('\n', f);
-    }
-    // banjo-nx (2026-10-28): who calls the C library's copies (a leaf keeps its caller in lr): the samples whose pc is
-    // in memcpy, memmove or memset (their first 0x800 bytes), by lr, as "lrleaf image+0x... xN" lines.
-    if (active) {
-      static const u64 kLeaf[3] = {reinterpret_cast<u64>(&std::memcpy), reinterpret_cast<u64>(&std::memmove),
-                                   reinterpret_cast<u64>(&std::memset)};
-      std::vector<u64> leaf_lrs;
-      for (auto it = lo; it != hi; ++it) {
-        for (const u64 start : kLeaf) {
-          if (it->pc - start < 0x800) {
-            leaf_lrs.push_back(it->lr);
-            break;
-          }
-        }
-      }
-      const auto leaf_hist = Histogram(leaf_lrs);
-      for (size_t k = 0; k < leaf_hist.size() && k < 30u; ++k) {
-        std::fprintf(f, "   %5.1f%%  lrleaf ", double(leaf_hist[k].n) * 100.0 / double(busy));
-        PrintAddr(f, leaf_hist[k].addr);
-        std::fprintf(f, " x%u\n", unsigned(leaf_hist[k].n));
-      }
     }
 
     // Full stacks, waits included: they say what the thread is waiting for.
@@ -1014,18 +980,33 @@ void ProfilerMain(void*) {
     sample_stacks = true;
     std::fclose(flag);
   }
-  // banjo-nx (as futari-nx): also from the config, so a profiling config works without copying the flag file to
-  // the SD card (the title defines the cvar switch_profile_stacks).
+  // Or the title's cvar switch_profile_stacks: a toml key travels with the configuration, a flag file is easily left
+  // behind when only the NRO is copied. Read by name (rex/cvar.h needs include paths this file is not built with).
+  // When the configuration sets the cvar, it wins: an explicit false turns sampling off even with an old flag file
+  // left on the card (copying a new package over the folder never deletes it), so a verify config stays unsampled.
+  // The flag file only decides while the cvar is at its compiled default (or the title has no such cvar).
   {
-    const std::string value = rex::cvar::GetFlagByName("switch_profile_stacks");
-    if (value == "true" || value == "1") sample_stacks = true;
+    const std::string v = rex::cvar::GetFlagByName("switch_profile_stacks");
+    const bool set_explicitly = static_cast<int>(rex::cvar::GetFlagSource("switch_profile_stacks")) != 0;
+    if (v == "true" || v == "1") {
+      sample_stacks = true;
+    } else if (set_explicitly) {
+      sample_stacks = false;
+    }
   }
+
+  // sa2-nx (2026-10-08): the report file only with the title's cvar switch_profile_report on (read by name like the
+  // one above; a title without it keeps the report). Off, nothing is written to logs/rex/ and nothing is sampled; the
+  // overlay's FPS and resolution keep going.
+  const bool report = rex::cvar::GetFlagByName("switch_profile_report") != "false";
+  if (!report) sample_stacks = false;
 
   u64 counters_last[kCounterCount]{};
   for (unsigned i = 0; i < kCounterCount; ++i) {
     counters_last[i] = g_counters[i].load(std::memory_order_relaxed);
   }
-  if (FILE* f = std::fopen(ReportPath().c_str(), "w")) {
+  if (report) RexSwitchEnsureLogDir();
+  if (FILE* f = report ? std::fopen(ReportPath().c_str(), "w") : nullptr) {
     std::fprintf(f, "image 0x%016" PRIx64 ", code up to 0x%016" PRIx64 "\n\n", g_base,
                  g_text_hi);
     std::fprintf(f, "Stack sampling: %s\n", sample_stacks ? "active (1 ms)" : "disabled");
@@ -1042,7 +1023,7 @@ void ProfilerMain(void*) {
 
   // A short first report just to set the starting CPU time.
   u64 report_start = armGetSystemTick();
-  Report(1, tick_freq, counters_last, "startup");
+  if (report) Report(1, tick_freq, counters_last, "startup");
   report_start = armGetSystemTick();
 
   size_t rr = 0;
@@ -1077,8 +1058,9 @@ void ProfilerMain(void*) {
         if (R_SUCCEEDED(svcQueryMemory(&smi, &spi, ctx.sp)) && (smi.perm & Perm_R)) {
           const u64 lo = smi.addr, hi = smi.addr + smi.size;
           u64 fp = ctx.fp;
-          // banjo-nx (2026-10-20, SASRT's report): x29 can hold anything (recompiled code uses it as a general
-          // register); fp + 16 wrapped past 2^64 for fp near it and passed, and the walk read 0xFFFFFFFFFFFFFFF8.
+          // sa2-nx (2026-10-20, from sasrt-nx): "fp + 16 <= hi" wrapped for a frame pointer near the top of the
+          // address space (recompiled code uses x29 as a general register: 0xFFFFFFFFFFFFFFF0 + 16 = 0 passed, and
+          // [fp + 8] faulted on this thread). The distance to the region's end, which cannot wrap.
           for (size_t k = 0; k < kFrames && fp >= lo && fp < hi && hi - fp >= 16 && (fp & 7) == 0; ++k) {
             out.frames[k] = reinterpret_cast<const u64*>(fp)[1];
             const u64 next = reinterpret_cast<const u64*>(fp)[0];
@@ -1096,7 +1078,7 @@ void ProfilerMain(void*) {
     const u64 now = armGetSystemTick();
     // Once per second, FPS and resolution for the overlay (the profile report runs every 10 s).
     overlay.Step(now, tick_freq, true);
-    if (now - report_start >= kReportSeconds * tick_freq) {
+    if (report && now - report_start >= kReportSeconds * tick_freq) {
       Report(now - report_start, tick_freq, counters_last, kModes[mode_index].name);
       if (g_ab_active.load(std::memory_order_relaxed)) {
         mode_index = (mode_index + 1) % kModeCount;
@@ -1134,22 +1116,11 @@ __attribute__((constructor(102))) void StartProfiler() {
 
 extern "C" {
 
-/*
- * banjo-nx: optional per-thread hooks for an app-side profiler (app/src/profiler, ported from
- * UnleashedRecomp-NX). Weak: titles that do not define them pay one null check per thread event.
- */
-void RexSwitchAppThreadCreated(u32 handle) __attribute__((weak));
-void RexSwitchAppThreadNamed(u32 handle, const char* name) __attribute__((weak));
-void RexSwitchAppThreadClosed(u32 handle) __attribute__((weak));
-
 Result __wrap_threadCreate(Thread* t, ThreadFunc entry, void* arg, void* stack_mem,
                            size_t stack_sz, int prio, int cpuid) {
   const Result rc = __real_threadCreate(t, entry, arg, stack_mem, stack_sz, prio, cpuid);
   if (R_SUCCEEDED(rc) && t) {
     Register(t->handle);
-    if (RexSwitchAppThreadCreated) {
-      RexSwitchAppThreadCreated(t->handle);
-    }
   }
   return rc;
 }
@@ -1157,9 +1128,6 @@ Result __wrap_threadCreate(Thread* t, ThreadFunc entry, void* arg, void* stack_m
 Result __wrap_threadClose(Thread* t) {
   if (t) {
     Unregister(t->handle);
-    if (RexSwitchAppThreadClosed) {
-      RexSwitchAppThreadClosed(t->handle);
-    }
   }
   return __real_threadClose(t);
 }
@@ -1209,7 +1177,7 @@ void __wrap_armDCacheClean(void* addr, size_t size) {
 }
 
 /*
- * The presentation interval (masseffect_interval_swap).
+ * The presentation interval (sa2_interval_swap).
  *
  * It is reapplied on every present, not when the chain is created, on purpose: the WSI sets it to 1
  * when creating the swapchain, and the chain is recreated when switching from docked to handheld.
@@ -1329,9 +1297,6 @@ bool RexSwitchPerfSkip(unsigned bit) {
 void RexSwitchPerfSetThreadName(u32 handle, const char* name) {
   if (!handle || !name) {
     return;
-  }
-  if (RexSwitchAppThreadNamed) {
-    RexSwitchAppThreadNamed(handle, name);
   }
   for (auto& s : g_slots) {
     if (s.handle.load() == handle) {

@@ -25,7 +25,7 @@ constexpr size_t kPageSize  = 0x1000;
  */
 constexpr size_t kBlockSize = 0x200000;
 
-/* kameo-nx (2026-11-05): banjo_window_blocks, see RexGmInit. */
+/* sa2-nx (2026-11-05, from kameo-nx): banjo_window_blocks, see RexGmInit. */
 bool g_window_blocks = true;
 
 constexpr size_t AlignDown(size_t v, size_t a) { return v & ~(a - 1); }
@@ -124,6 +124,7 @@ State& S() {
     return s;
 }
 
+// sa2-nx (2026-10-20): banjo-nx's emulator changes in this file (Proc, EagerViews and their uses), as banjo-nx has them.
 // banjo-nx (2026-10-17): hbloader passes the process handle; an emulator (Ryujinx) runs NROs without a loader, so
 // there is none, and the current-process pseudo-handle stands in for it.
 Handle Proc() {
@@ -377,10 +378,10 @@ uint8_t* RexGmInit(size_t size) {
     if (s.base) return s.base;
 
     /*
-     * kameo-nx (2026-11-05, found by the Torchlight port): the second argument of virtmemFindAslr is a guard, not an
-     * alignment. So the window was never on a 2 MB boundary, its 2 MB chunks never lined up with their physical
-     * addresses, and the kernel used 4 KB pages for all of the game's memory. 2 MB more is asked for and the base rounded
-     * up. The view at 0xE0000000 maps 0x1000 further on (xmemory.cpp), so it can never line up and stays on 4 KB pages.
+     * sa2-nx (2026-11-05, from kameo-nx, found by the Torchlight port): the second argument of virtmemFindAslr is a
+     * guard, not an alignment. So the window was never on a 2 MB boundary, its 2 MB chunks never lined up with their
+     * physical addresses, and the kernel used 4 KB pages for all of the game's memory. 2 MB more is asked for and the
+     * base rounded up.
      */
     virtmemLock();
     {
@@ -814,7 +815,7 @@ void* RexGmShadowFor(uint64_t window_address) {
 }  // extern "C"
 
 /*
- * kameo-nx (2026-11-05): how much the TLB costs, on the console (banjo_tlb_test_s). From the Torchlight port's method: the
+ * sa2-nx (2026-11-05, from kameo-nx): how much the TLB costs, on the console (banjo_tlb_test_s). From the Torchlight port's method: the
  * same number of cache lines in random order, first one to a page over thousands of pages, then packed into a few pages.
  * Both come mostly from the L2 cache, so the difference is the cost of finding the page. A regular order would measure
  * the prefetcher and the L2 instead. svcQueryPhysicalAddress refuses these mappings, so this is the evidence there is. An

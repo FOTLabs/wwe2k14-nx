@@ -261,10 +261,10 @@ X_RESULT MnkInputDriver::GetDeviceState(DeviceId id, X_INPUT_STATE* out_state) {
     return X_ERROR_DEVICE_NOT_CONNECTED;
   }
 
-  // Mass Effect test harness (host only): MASSEFFECT_AUTO_INPUT="T:BTN[:SECONDS];..." scripts the pad
+  // Mass Effect test harness (host only): SA2_AUTO_INPUT="T:BTN[:SECONDS];..." scripts the pad
   // from the first poll, ignoring window focus, so unattended runs can get past menus and move.
   // BTN: A B X Y START BACK LB RB LT RT UP DOWN LEFT RIGHT LX+ LX- LY+ LY- RX+ RX- RY+ RY-.
-  if (const char* script = std::getenv("MASSEFFECT_AUTO_INPUT"); script && *script) {
+  if (const char* script = std::getenv("SA2_AUTO_INPUT"); script && *script) {
     static const auto start = std::chrono::steady_clock::now();
     const double t = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
     uint16_t b = 0; uint8_t lt = 0, rt = 0; int32_t lx = 0, ly = 0, rx = 0, ry = 0;

@@ -4,12 +4,12 @@
  *          submit and present.
  */
 #include <algorithm>
-#include <array>
-#include <bit>
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <condition_variable>
 #include <cstdlib>
+#include <cstring>
 #include <mutex>
 #include <string>
 
@@ -47,12 +47,14 @@ REXCVAR_DEFINE_STRING(banjo_renut_diag_show_texture, "", "Banjo/Renut",
 REXCVAR_DEFINE_DOUBLE(banjo_renut_diag_show_gamma, 1.0, "Banjo/Renut",
                       "Diagnostic: banjo_renut_diag_show_texture's exponent (depth near 1 shows with 64 or so)");
 
-// banjo-nx (2026-10-20): see GameGamma below.
-// kameo-nx (2026-11-02): on by default: without it the picture is darker than the reference at every midtone (Kameo: RePowered
-// measured the same difference, its kameo_gfx_gamma: median 30 against the reference's 55).
-REXCVAR_DEFINE_BOOL(banjo_renut_game_gamma, true, "Banjo/Renut",
-                    "Apply the gamma ramp the game loads to the output, as the Xbox 360's display does. Off: Renut's "
-                    "output without it, darker than the reference");
+// sa2-nx (2026-10-20): SA2's display gamma ramp at scan-out. Its Direct3D sets the ramp once at boot through the
+// display's curve (VdGetCurrentDisplayGamma: [64] = 193, [128] = 462 of 1023, not the identity), and the Xbox 360's
+// display controller applies it to every pixel it sends; the emulated GPU and sa2-nx's native renderer do the same
+// (DC_LUT registers). Renut presented without it: every frame came out lighter than both (12-16 levels in the
+// midtones, renut-renderer.md). Same lookup as theirs: each channel's 8-bit value picks its entry.
+REXCVAR_DEFINE_BOOL(sa2_renut_gamma_ramp, true, "SA2/Renderer",
+                    "Renut's renderer: apply the game's display gamma ramp at scan-out, as the Xbox 360's display "
+                    "controller, the emulated GPU and the native renderer do (off: the frame as rendered, lighter)");
 
 REXCVAR_DEFINE_BOOL(renut_vsync, true, "Nuts&Bolts/Graphics",
                     "Show each frame at the display's refresh: no tearing, and the game runs at "
@@ -122,87 +124,87 @@ FrameFit FitFrame(uint32_t out_w, uint32_t out_h, uint32_t src_w, uint32_t src_h
   return fit;
 }
 
-// banjo-nx (2026-10-20, banjo_renut_game_gamma): the gamma ramp the game loads, which the 360's display applies to
-// every 8-bit value it scans out (N&B's is about x^1.17: entries [64] = 192, [128] = 459, [255] = 1019 of 1023) and
-// Renut's present never did. Off by default (it changes the picture); on, the present looks the ramp up by the value.
-struct GameGamma {
+// sa2-nx (2026-10-20, sa2_renut_gamma_ramp): the game's display gamma ramp (Video::SetGammaRamp), a 256 x 1 float
+// texture in a bindless slot that the present shader reads.
+struct GammaRamp {
+  // The game thread's last copy (SetGammaRamp's compare, that thread only).
+  uint8_t seen[1536] = {};
+  bool seen_any = false;
+  // Handed to the render thread.
   std::mutex mutex;
-  std::array<uint16_t, 768> ramp{};  // 10-bit entries: red, green, blue
-  uint32_t version = 0;
-  // Render thread.
-  uint32_t uploaded = 0;
-  uint32_t uploads = 0;  // kameo-nx (2026-11-03, banjo_renut_gamma_upload_once): copies of the ramp so far
-  std::unique_ptr<plume::RenderTexture> texture;  // 256 x 3, R32F: a row per channel (kameo-nx: PrepareGameGammaLocked)
+  uint8_t words[1536] = {};
+  std::atomic<uint64_t> version{0};
+  // Render thread, under State().mutex.
+  uint64_t uploaded = 0;  // the version the texels below hold
+  float texels[256 * 4] = {};
+  std::unique_ptr<plume::RenderTexture> texture;
   std::unique_ptr<plume::RenderTextureView> view;
   uint32_t slot = kInvalidDescriptor;
-  float param = 0.0f;  // UtilityPush::param1 of the scan-outs: the slot as raw bits, 0 = no ramp
 };
-GameGamma g_gamma;
+GammaRamp g_gamma;
 
-// Before the frame's passes (a copy may not be recorded inside one). Caller holds s.mutex.
-void PrepareGameGammaLocked(VideoState &s) {
-  g_gamma.param = 0.0f;
-  if (!REXCVAR_GET(banjo_renut_game_gamma))
+constexpr plume::RenderFormat kGammaRampFormat = plume::RenderFormat::R32G32B32A32_FLOAT;
+
+// Before the frame's scan-out: the ramp goes to the texture. Every frame (4 KB), not only when the game changes it
+// (SA2: once, at boot): banjo-nx found a frame's command list can be dropped at start-up, and its one upload with it
+// (its run 78: black output until the ramp changed again).
+void UpdateGammaRampLocked(VideoState &s) {
+  GammaRamp &g = g_gamma;
+  const uint64_t version = g.version.load(std::memory_order_acquire);
+  if (!version || !REXCVAR_GET(sa2_renut_gamma_ramp))
     return;
-  std::array<uint16_t, 768> ramp;
-  uint32_t version;
-  {
-    std::lock_guard lock(g_gamma.mutex);
-    ramp = g_gamma.ramp;
-    version = g_gamma.version;
-  }
-  if (!version || !Video::EnsureCommandListLocked())
-    return;
-  // kameo-nx (2026-11-03): a row of one 32-bit float per channel, not four to a texel: a quarter of the bytes for each of a
-  // pixel's three fetches, and the same floats. Not 8-bit levels computed here: that was tried, and three entries near a
-  // rounding tie came out a level lower than the float does through the render output (emu56gpu against emu54gpu: every
-  // capture's level 163 became 160, in all channels). The GPU's own conversion stays the one that rounds them.
-  constexpr plume::RenderFormat kFormat = plume::RenderFormat::R32_FLOAT;
-  if (!g_gamma.texture) {
-    g_gamma.texture = s.device->createTexture(plume::RenderTextureDesc::Texture2D(256, 3, 1, kFormat));
-    if (!g_gamma.texture)
+  if (!g.texture) {
+    g.texture = s.device->createTexture(plume::RenderTextureDesc::Texture2D(256, 1, 1, kGammaRampFormat));
+    if (!g.texture)
       return;
-    g_gamma.texture->setName("banjo game gamma ramp");
-    g_gamma.view = g_gamma.texture->createTextureView(plume::RenderTextureViewDesc::Texture2D(kFormat));
-    g_gamma.slot = g_gamma.view ? Video::AllocateTextureSlotLocked() : kInvalidDescriptor;
-    if (g_gamma.slot == kInvalidDescriptor) {
-      g_gamma.view.reset();
-      g_gamma.texture.reset();
+    g.texture->setName("sa2-nx gamma ramp");
+    g.view = g.texture->createTextureView(plume::RenderTextureViewDesc::Texture2D(kGammaRampFormat));
+    g.slot = Video::AllocateTextureSlotLocked();
+    if (!g.view || g.slot == kInvalidDescriptor) {
+      g.view.reset();
+      g.texture.reset();
+      g.slot = kInvalidDescriptor;
       return;
     }
-    Video::SetTextureSlotLocked(g_gamma.slot, g_gamma.texture.get(), g_gamma.view.get());
-    g_gamma.uploaded = 0;
-    g_gamma.uploads = 0;
+    Video::SetTextureSlotLocked(g.slot, g.texture.get(), g.view.get());
   }
-  // Every frame at first: a frame's list can be dropped at start-up (run 78's first upload never arrived: black output).
-  // kameo-nx (2026-11-03, banjo_renut_gamma_upload_once): after that, when it changes. The copy, every frame, cost a full
-  // barrier before it and a full barrier with an L2 invalidate after it, right before the scan-out reads the frame.
-  const bool upload = !banjo::renut_gpu::GammaUploadOnceOn() || g_gamma.uploaded != version || g_gamma.uploads < 300;
-  if (upload) {
-    ++g_gamma.uploads;
-    UploadAllocation staging = s.uploads[s.frame].Allocate(256 * 3 * 4, 512);
-    if (!staging)
-      return;
-    auto *texels = static_cast<float *>(staging.cpu);
-    for (uint32_t i = 0; i < 768; ++i)  // red, green and blue, as the ramp holds them
-      texels[i] = float(ramp[i]) / 1023.0f;
-    plume::RenderCommandList *cmd = s.command_list;
-    cmd->barriers(plume::RenderBarrierStage::COPY,
-                  plume::RenderTextureBarrier(g_gamma.texture.get(), plume::RenderTextureLayout::COPY_DEST));
-    cmd->copyTextureRegion(plume::RenderTextureCopyLocation::Subresource(g_gamma.texture.get(), 0, 0),
-                           plume::RenderTextureCopyLocation::PlacedFootprint(staging.ref.ref, kFormat, 256, 3, 1, 256,
-                                                                             staging.ref.offset),
-                           0, 0, 0, nullptr);
-    cmd->barriers(plume::RenderBarrierStage::GRAPHICS,
-                  plume::RenderTextureBarrier(g_gamma.texture.get(), plume::RenderTextureLayout::SHADER_READ));
-    if (g_gamma.uploaded != version) {
-      REXLOG_INFO("[renut] game gamma ramp applied (banjo_renut_game_gamma): [0]={}/{}/{} [64]={}/{}/{} [128]={}/{}/{} "
-                  "[255]={}/{}/{}", ramp[0], ramp[256], ramp[512], ramp[64], ramp[320], ramp[576], ramp[128], ramp[384],
-                  ramp[640], ramp[255], ramp[511], ramp[767]);
+  if (!Video::EnsureCommandListLocked())
+    return;
+  UploadAllocation staging = s.uploads[s.frame].Allocate(256 * 16, 512);
+  if (!staging)
+    return;
+  const bool changed = version != g.uploaded;
+  if (changed) {
+    uint8_t words[1536];
+    {
+      std::lock_guard lock(g.mutex);
+      std::memcpy(words, g.words, sizeof(words));
     }
-    g_gamma.uploaded = version;
+    // The native renderer's table (sa2_native_targets.cpp RecomputeRamp): the 10-bit value / 1023, alpha 1.
+    for (uint32_t i = 0; i < 256; ++i) {
+      for (uint32_t c = 0; c < 3; ++c) {
+        const uint8_t *w = words + (c * 256 + i) * 2;
+        const uint32_t value = ((uint32_t(w[0]) << 8 | w[1]) >> 6) & 0x3FF;
+        g.texels[i * 4 + c] = float(value) / 1023.0f;
+      }
+      g.texels[i * 4 + 3] = 1.0f;
+    }
   }
-  g_gamma.param = std::bit_cast<float>(g_gamma.slot);  // the slot's bits (present_ps.hlsl); never 0, a dynamic slot
+  std::memcpy(staging.cpu, g.texels, sizeof(g.texels));
+  const float *texels = g.texels;
+  plume::RenderCommandList *cmd = s.command_list;
+  cmd->barriers(plume::RenderBarrierStage::COPY,
+                plume::RenderTextureBarrier(g.texture.get(), plume::RenderTextureLayout::COPY_DEST));
+  cmd->copyTextureRegion(plume::RenderTextureCopyLocation::Subresource(g.texture.get(), 0),
+                         plume::RenderTextureCopyLocation::PlacedFootprint(staging.ref.ref, kGammaRampFormat, 256, 1,
+                                                                           1, 256, staging.ref.offset));
+  cmd->barriers(plume::RenderBarrierStage::GRAPHICS,
+                plume::RenderTextureBarrier(g.texture.get(), plume::RenderTextureLayout::SHADER_READ));
+  if (changed)
+    RGPU_INFO("sa2-nx: the game's display gamma ramp at scan-out (sa2_renut_gamma_ramp): [0] {:.0f}, [64] {:.0f}, "
+              "[128] {:.0f}, [255] {:.0f} of 1023 (red)",
+              texels[0] * 1023.0f, texels[64 * 4] * 1023.0f, texels[128 * 4] * 1023.0f, texels[255 * 4] * 1023.0f);
+  g.uploaded = version;
 }
 
 void RecordScanOut(VideoState &s, const PresentImage &image, uint32_t out_w, uint32_t out_h) {
@@ -236,18 +238,14 @@ void RecordScanOut(VideoState &s, const PresentImage &image, uint32_t out_w, uin
   push.translate[1] = frame_v * (1.0f - fit.visible[1]) * 0.5f;
   push.texture_index = image.descriptor;
   push.sampler_index = kLinearClampSamplerSlot;
-  // kameo-nx (2026-11-03, banjo_renut_present_texel_load): one texel for each output pixel, from the texture's corner: the
-  // texel itself, which is what filtering at its centre gives. All ones in the sampler index (present_ps.hlsl).
-  if (banjo::renut_gpu::PresentTexelLoadOn() && image.width == src_w && image.height == src_h && vp.x == 0.0f &&
-      vp.y == 0.0f && vp.width == float(src_w) && vp.height == float(src_h) && fit.visible[0] == 1.0f &&
-      fit.visible[1] == 1.0f)
-    push.sampler_index = UINT32_MAX;
   push.param0 = image.gamma > 0.0f ? image.gamma : s.output_gamma;
-  // kameo-nx (2026-11-03, banjo_renut_present_no_pow): the shader skips an exponent of exactly 1; a negative one is its size
-  // with the pow kept (the key off).
-  if (push.param0 == 1.0f && !banjo::renut_gpu::PresentNoPowOn())
-    push.param0 = -1.0f;
-  push.param1 = image.gamma > 0.0f ? 0.0f : g_gamma.param;  // banjo-nx: not on banjo_renut_diag_show_texture's views
+  // sa2-nx: the game's gamma ramp (not on banjo_renut_diag_show_texture's texture): its slot as param1's bits, 0 =
+  // none (slots 0-2 are the null textures, never the ramp's).
+  const uint32_t ramp_slot = image.gamma <= 0.0f && g_gamma.uploaded && g_gamma.slot != kInvalidDescriptor &&
+                                     REXCVAR_GET(sa2_renut_gamma_ramp)
+                                 ? g_gamma.slot
+                                 : 0u;
+  push.param1 = std::bit_cast<float>(ramp_slot);
   cmd->setGraphicsPushConstants(0, &push, 0, sizeof(push));
   cmd->drawInstanced(3, 1, 0, 0);
 }
@@ -423,7 +421,7 @@ void PresentLocked(VideoState &s, const PresentImage *image) {
   ApplyVsync(s);
   if (s.swap_chain->needsResize() || s.resize_requested.exchange(false, std::memory_order_acq_rel))
     RebuildSwapChain(s);
-  PrepareGameGammaLocked(s);     // banjo-nx (2026-10-20, banjo_renut_game_gamma)
+  UpdateGammaRampLocked(s);  // sa2-nx (2026-10-20): before the capture and the scan-out, which both apply it
   ServeCaptureLocked(s, image);  // banjo-nx: test captures (banjo_renut_capture.h)
   if (s.swap_framebuffers.empty()) {
     // Minimized or failed resize: keep the frame ring moving without a present.
@@ -533,6 +531,25 @@ PresentFence g_present_fences[kPresentFences];
 std::atomic<uint64_t> g_present_count{0};
 } // namespace
 
+void Video::SetGammaRamp(const uint8_t *big_endian_words) {
+  GammaRamp &g = g_gamma;
+  if (!big_endian_words || (g.seen_any && std::memcmp(g.seen, big_endian_words, sizeof(g.seen)) == 0))
+    return;
+  // A device that has no ramp yet (all zero) would black the picture out: the emulated display starts linear.
+  bool any = false;
+  for (uint32_t i = 0; i < sizeof(g.seen) && !any; ++i)
+    any = big_endian_words[i] != 0;
+  if (!any)
+    return;
+  std::memcpy(g.seen, big_endian_words, sizeof(g.seen));
+  g.seen_any = true;
+  {
+    std::lock_guard lock(g.mutex);
+    std::memcpy(g.words, big_endian_words, sizeof(g.words));
+  }
+  g.version.fetch_add(1, std::memory_order_acq_rel);
+}
+
 uint64_t Video::PresentCount() {
   return g_present_count.load(std::memory_order_acquire);
 }
@@ -555,19 +572,6 @@ int Video::PresentDone(uint64_t index) {
   (void)index;
   return -1;
 #endif
-}
-
-void Video::NoteGameGamma(const uint8_t *ramp) {
-  if (!ramp || !REXCVAR_GET(banjo_renut_game_gamma))
-    return;
-  std::array<uint16_t, 768> r;
-  for (uint32_t i = 0; i < 768; ++i)
-    r[i] = uint16_t(((uint32_t(ramp[i * 2]) << 8 | ramp[i * 2 + 1]) >> 6) & 0x3FF);
-  std::lock_guard lock(g_gamma.mutex);
-  if (r != g_gamma.ramp || !g_gamma.version) {
-    g_gamma.ramp = r;
-    ++g_gamma.version;
-  }
 }
 
 void Video::Present(const PresentImage *image) {
@@ -626,6 +630,21 @@ bool CaptureFrame(rex::ui::RawImage &out, int timeout_ms) {
   std::unique_lock lock(c.mutex);
   const uint64_t ticket = c.requested.fetch_add(1, std::memory_order_acq_rel) + 1;
   if (!c.cv.wait_for(lock, std::chrono::milliseconds(timeout_ms), [&] { return c.served >= ticket; }) || !c.ok)
+    return false;
+  out = c.image;
+  return true;
+}
+
+// sa2-nx (2026-10-20): the two halves (banjo_renut_capture.h).
+uint64_t RequestFrameCapture() {
+  return g_capture.requested.fetch_add(1, std::memory_order_acq_rel) + 1;
+}
+
+bool WaitFrameCapture(uint64_t ticket, rex::ui::RawImage &out, int timeout_ms) {
+  FrameCapture &c = g_capture;
+  std::unique_lock lock(c.mutex);
+  if (!c.cv.wait_for(lock, std::chrono::milliseconds(timeout_ms), [&] { return c.served >= ticket; }) || !c.ok ||
+      c.served != ticket)
     return false;
   out = c.image;
   return true;
