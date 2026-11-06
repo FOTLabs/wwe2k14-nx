@@ -7,8 +7,11 @@
 
 // The store cards' host-side counters (banjo-nx's runtime, PC diagnostics): none.
 extern "C" uint64_t RexStoreCardsHostBytes(int) { return 0; }
-// WWE 2K14 (first boot): the plain codegen has no store-card marks, so Renut hashes its cached copies.
-extern "C" const bool g_banjo_store_cards = false;
+// WWE 2K14 (2026-11-06): the classic codegen marks the store cards too (tools/post_codegen.py runs store_cards.py on
+// it), so Renut proves its cached texture, vertex and index copies by them instead of hashing them (43 % of the render
+// thread in a console bout). A build with SA2_GEN_STORE_CARDS=OFF (no marks) must set this false; at run time
+// banjo_renut_store_cards = false goes back to hashing.
+extern "C" const bool g_banjo_store_cards = true;
 
 // Keys of banjo-nx's own native renderer (its src/me) that Renut's tuning reads too: defined here with banjo-nx's
 // defaults and descriptions.

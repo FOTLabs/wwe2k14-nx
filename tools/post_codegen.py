@@ -188,6 +188,11 @@ def main():
         for tree in trees:
             run(tool('store_cards.py'), '--gen', os.path.join(gen, tree),
                 *(['--hot', os.path.join(gen, 'hot')] if tree == 'default' else ['--hot', '-']))
+    else:
+        # wwe2k14 (2026-11-06): the classic codegen gets the store cards too (Renut proved its texture and stream copies
+        # by hashing them: 43 % of the render thread in a console bout). No localized copies here.
+        for tree in trees:
+            run(tool('store_cards.py'), '--gen', os.path.join(gen, tree), '--hot', '-')
     if scratch:
         print(f'post_codegen: {flavor} codegen steps done on {gen}')
         return

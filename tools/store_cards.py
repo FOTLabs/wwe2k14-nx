@@ -41,6 +41,8 @@ STORE = re.compile(r'\b(REX_STORE_D_U(?:8|16|32|64)|REX_STORE_U(?:8|16|32|64)|RE
 VEC = 'simde_mm_store_si128((simde__m128i*)REX_RAW_ADDR(ea),'
 DCBZ = re.compile(r'(?<![\w,] )\bmemset\(\(void\*\)REX_RAW_ADDR\(ea\), 0, (?:32|128)\);')
 CAS = 'REX_GUEST_CAS(reinterpret_cast<'
+# wwe2k14 (2026-11-06): the classic codegen's stwcx. (no REX_GUEST_CAS).
+SYNC_CAS = '__sync_bool_compare_and_swap(reinterpret_cast<'
 EA_SET = re.compile(r'^\s*ea = (.*);\s*$')
 INSN = re.compile(r'^\s*// ')
 
@@ -72,6 +74,7 @@ MACROS = MARKER + '''
 #define REX_MM_STORE_U32_C(a, v) do { REX_MM_STORE_U32(a, v); REX_CARD(a); } while (0)
 #define REX_MM_STORE_U64_C(a, v) do { REX_MM_STORE_U64(a, v); REX_CARD(a); } while (0)
 #define REX_GUEST_CAS_C(ea, p, e, d) (REX_CARD(ea), REX_GUEST_CAS(p, e, d))
+#define REX_SYNC_CAS_C(ea, ...) (REX_CARD(ea), __sync_bool_compare_and_swap(__VA_ARGS__))
 #endif  // REX_CARD
 ''' + END
 
@@ -153,6 +156,12 @@ def apply_line(lines, k, counts):
         else:
             line = line.replace(CAS, 'REX_GUEST_CAS_C(ea, reinterpret_cast<')
             counts['cas'] += 1
+    if SYNC_CAS in line and 'REX_RAW_ADDR(ea)' in line:
+        if stack_ea(lines, k):
+            counts['stack'] += 1
+        else:
+            line = line.replace(SYNC_CAS, 'REX_SYNC_CAS_C(ea, reinterpret_cast<')
+            counts['cas'] += 1
     return line
 
 
@@ -161,6 +170,7 @@ UNDO = [
                 r'REX_MM_STORE_U(?:8|16|32|64)|BANJO_HOT_STORE_(?:D_)?U(?:8|16|32|64))_C\('), r'\1('),
     (re.compile(r'REX_CARD\(ea\), (?=simde_mm_store_si128|memset\()'), ''),
     (re.compile(r'REX_GUEST_CAS_C\(ea, '), 'REX_GUEST_CAS('),
+    (re.compile(r'REX_SYNC_CAS_C\(ea, '), '__sync_bool_compare_and_swap('),
 ]
 
 
