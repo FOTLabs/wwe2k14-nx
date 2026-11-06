@@ -123,6 +123,7 @@ namespace plume {
         framebuffer = nullptr;
         viewportCount = scissorCount = 0;
         indexAddress = 0;
+        boundRestart = -2;
         boundIndexFormat = DkIdxFormat_Uint16;
         boundTexCount[0] = boundTexCount[1] = boundTexCount[2] = 0;
         sharedBase = 0;
@@ -408,6 +409,19 @@ namespace plume {
         if (graphicsPipeline->boundTextures)
             bindTextures();
         flushBarriers();
+        // wwe2k14 (2026-11-06, glossy fighters): indexed strips restart at the all-ones index, as the Vulkan back end
+        // (primitiveRestartEnable for line and triangle strips). deko3d leaves it off: WWE 2K14's sky light cube (a grid
+        // of restarted strips) came out as long triangles joining the rows, and the fighters reflected it.
+        {
+            const DkPrimitive p = graphicsPipeline->primitive;
+            const bool strip = p == DkPrimitive_LineStrip || p == DkPrimitive_TriangleStrip;
+            const int64_t want = !strip ? -1 : indexFormat == DkIdxFormat_Uint32 ? int64_t(0xFFFFFFFFu)
+                                         : indexFormat == DkIdxFormat_Uint8 ? int64_t(0xFF) : int64_t(0xFFFF);
+            if (want != boundRestart) {
+                dkCmdBufSetPrimitiveRestart(cmd, want >= 0, want >= 0 ? uint32_t(want) : 0u);
+                boundRestart = want;
+            }
+        }
         dkCmdBufDrawIndexed(cmd, graphicsPipeline->primitive, indexCount, instanceCount, startIndex, baseVertex, startInstance);
         ++statDraws;
     }

@@ -2187,6 +2187,9 @@ void ExpandIndices(u32 primitive) {
     out.resize(n * 6);
     for (size_t i = 0, o = 0; i + 3 < g_indices.size(); i += 4, o += 6) {
       const u32 a = g_indices[i], b = g_indices[i + 1], c = g_indices[i + 2], d = g_indices[i + 3];
+// wwe2k14 (2026-11-06): a strip restart in g_indices (BuildGeometry).
+constexpr u32 kRestartIndex = UINT32_MAX;
+
       out[o] = a;
       out[o + 1] = b;
       out[o + 2] = c;
@@ -2314,11 +2317,11 @@ void TrackIndices(const IndexKey &key, u32 lo, u32 max_index) {
   if (wide) {
     auto *out = reinterpret_cast<u32 *>(copy.cpu);
     for (size_t i = 0; i < g_indices.size(); ++i)
-      out[i] = g_indices[i] - lo;
+      out[i] = g_indices[i] == kRestartIndex ? 0xFFFFFFFFu : g_indices[i] - lo;
   } else {
     auto *out = reinterpret_cast<uint16_t *>(copy.cpu);
     for (size_t i = 0; i < g_indices.size(); ++i)
-      out[i] = uint16_t(g_indices[i] - lo);
+      out[i] = g_indices[i] == kRestartIndex ? uint16_t(0xFFFF) : uint16_t(g_indices[i] - lo);
   }
   c.copy = copy;
   c.bytes = bytes;
@@ -2402,6 +2405,16 @@ bool PrepareGeometry(const GuestDevice &device, const DrawCall &call, Geometry &
   if (call.indexed || expand) {
     // The host indices are rebased to the range rather than drawn with a base
     // vertex of -lo: D3D12's SV_VertexID leaves the base vertex out (Vulkan's
+    // wwe2k14 (2026-11-06, glossy fighters): a strip's all-ones index restarts it (the guest's reset index). It stays
+    // all-ones in the host indices (kRestartIndex here; the host back ends restart strips at all-ones) and is left out
+    // of the range. Rebased like a vertex, it made the indices 32-bit and drew vertex 0xFFFF: WWE 2K14's sky light cube
+    // (60 restarted strips) fanned from a zero vertex on deko3d, and lost its triangles on Vulkan.
+    if (!expand && (call.primitive == kLineStrip || call.primitive == kTriangleStrip)) {
+      const u32 reset = is32 ? 0xFFFFFFFFu : 0xFFFFu;
+      for (u32 &index : g_indices)
+        if (index == reset)
+          index = kRestartIndex;
+    }
     // vertex index includes it), and vertex shaders that fetch by address
     // take the guest index from the vertex ID (renutVertexRegisters).
     // 16-bit when every index fits, like the guest's own format mostly is.
@@ -2409,15 +2422,19 @@ bool PrepareGeometry(const GuestDevice &device, const DrawCall &call, Geometry &
     const u32 bytes = u32(g_indices.size()) * (wide ? 4 : 2);
     UploadAllocation alloc = Video::UploadsLocked().Allocate(bytes, 16);
     if (!alloc)
+      if (index == kRestartIndex)
+        continue;
       return false;
     if (wide) {
       auto *out = static_cast<u32 *>(alloc.cpu);
+    if (lo == UINT32_MAX)
+      return false;
       for (size_t i = 0; i < g_indices.size(); ++i)
-        out[i] = g_indices[i] - lo;
+        out[i] = g_indices[i] == kRestartIndex ? 0xFFFFFFFFu : g_indices[i] - lo;
     } else {
       auto *out = static_cast<uint16_t *>(alloc.cpu);
       for (size_t i = 0; i < g_indices.size(); ++i)
-        out[i] = uint16_t(g_indices[i] - lo);
+        out[i] = g_indices[i] == kRestartIndex ? uint16_t(0xFFFF) : uint16_t(g_indices[i] - lo);
     }
     g.indexed = true;
     g.index_count = u32(g_indices.size());

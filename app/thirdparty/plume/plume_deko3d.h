@@ -353,6 +353,7 @@ namespace plume {
         const Deko3DFramebuffer *framebuffer = nullptr;
         // Bound textures: the handles last bound per graphics stage, and the buffer the shared constants were last
         // found in (GPU range and CPU address).
+        int64_t boundRestart = -2;  // wwe2k14: the primitive restart state set (-1 off, else the index; -2 unknown)
         DkResHandle boundTex[3][32]{};
         uint32_t boundTexCount[3] = {};
         DkGpuAddr sharedBase = 0;
