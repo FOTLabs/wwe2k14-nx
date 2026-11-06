@@ -1336,6 +1336,12 @@ ConstantFolding::opnd(Instruction *i, ImmediateValue &imm0, int s)
          assert(!isFloatType(si->dType));
          ccZ = reverseCondCode(ccZ);
       }
+      // wwe2k14-nx (2026-11-06): an origin SET_AND / SET_OR / SET_XOR (the compare combined with a predicate) folds
+      // only when the test keeps its result (bool > 0, bool != 0). Inverting just its condition is not its inverse
+      // (!(a && p) is !a || !p), and bool >= 0 is true, not "cond && p". It turned !(0 < c && c <= 0.5) into c > 0.5:
+      // WWE 2K14's font vertex shader (D4FEAC17) set its colour-fill flag for c = 0, drawing text as white blocks.
+      if (si->op != OP_SET && ccZ != CC_GT && ccZ != CC_NE)
+         return false;
       switch (ccZ) {
       case CC_LT: cc = CC_FL; break; // bool < 0 -- this is never true
       case CC_GE: cc = CC_TR; break; // bool >= 0 -- this is always true

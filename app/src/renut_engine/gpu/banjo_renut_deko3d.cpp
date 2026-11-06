@@ -145,9 +145,10 @@ Found Find(Packages &all, uint64_t hash) {
 
 // ---- the DKSH cache next to the NRO: "BDKC", version, the compiler's tag, then records (u64 key, u32 size, DKSH)
 // uam 1.1.0 with SwitchWakerHD's 8 patches and banjo-nx's passes (bnx3, 2026-10-18: with the value numbering).
+// wwe2k14-nx (2026-11-06): bnx5, uam no longer folds an inverted test of a SET_AND / SET_OR (nv50_ir_peephole.cpp).
 // banjo-nx (2026-10-20): bnx4 with uam banjo flag 1024 (the 128-bit bone rows) in the default flags: a cache
 // compiled before is another compiler's.
-constexpr char kCacheTag[16] = "uam110-sw8-bnx4";
+constexpr char kCacheTag[16] = "uam110-sw8-bnx5";
 
 constexpr uint32_t kDkshMagic = 0x48534B44u;  // "DKSH", the first word of every record's data
 
