@@ -37,7 +37,65 @@ REXCVAR_DEFINE_INT32(wwe2k14_linear_trace, 0, "WWE2K14",
                      "and content change, and each distinct draw state that samples one, up to this many lines "
                      "(0 = none). Compares the PC and the console");
 
+REXCVAR_DEFINE_INT32(wwe2k14_linear_trace_height, 64, "WWE2K14",
+                     "wwe2k14_linear_trace: the tallest texture it follows, in texels (64: a line of menu text; 512: "
+                     "the font atlases)");
+
+REXCVAR_DEFINE_STRING(wwe2k14_tex_dump, "", "WWE2K14",
+                      "A texture's guest address (hex, as wwe2k14_bind_log's va) or, below 20000, its base page (the second "
+                      "fetch word >> 12, stable across runs where addresses are not): its first 8 uploads of level 0 write "
+                      "texdump_<va>_<n>_guest.bin (the guest bytes as read), _staging.bin (the upload buffer as the "
+                      "GPU copies it) and, at the next present, _gpu.bin (the host image copied back), beside the "
+                      "executable. Finds the step that changes the texture between the PC and the console");
+
 namespace renut::gpu {
+
+// wwe2k14_tex_dump: the address (0 = off), the uploads written so far, and whether a readback waits for the present.
+u32 TexDumpVa() {
+  static const u32 va = [] {
+    const std::string v = REXCVAR_GET(wwe2k14_tex_dump);
+    return v.empty() || v.find('x') != std::string::npos ? 0u : u32(std::strtoul(v.c_str(), nullptr, 16));
+  }();
+  return va;
+}
+// wwe2k14_tex_dump given as WIDTHxHEIGHT (decimal): every texture of that size (0x0 when not).
+struct TexDumpSize {
+  u32 width = 0, height = 0;
+};
+const TexDumpSize &TexDumpSizeKey() {
+  static const TexDumpSize size = [] {
+    TexDumpSize k;
+    const std::string v = REXCVAR_GET(wwe2k14_tex_dump);
+    if (const size_t x = v.find('x'); x != std::string::npos) {
+      k.width = u32(std::strtoul(v.c_str(), nullptr, 10));
+      k.height = u32(std::strtoul(v.c_str() + x + 1, nullptr, 10));
+    }
+    return k;
+  }();
+  return size;
+}
+static int g_tex_dump_count = 0;
+static u32 g_tex_dump_va = 0;  // the guest address of the texture uploaded last (a page names no one address)
+static bool g_tex_dump_readback_due = false;
+
+void WriteTextureDump(int n, const char *kind, const void *data, size_t size) {
+  const std::string path =
+      banjo::renut_gpu::NextToExecutable(fmt::format("texdump_{}_{}.bin", n, kind)).string();
+  if (FILE *f = std::fopen(path.c_str(), "wb")) {
+    std::fwrite(data, 1, size, f);
+    std::fclose(f);
+  }
+  RGPU_WARN("[texdump] {} upload {}: {} bytes to {}", kind, n, size, path);
+}
+
+bool TakeTextureDumpReadback(u32 &va, int &n) {
+  if (!g_tex_dump_readback_due)
+    return false;
+  g_tex_dump_readback_due = false;
+  va = g_tex_dump_va;
+  n = g_tex_dump_count - 1;
+  return true;
+}
 
 namespace {
 
@@ -411,8 +469,20 @@ struct PendingFill {
   uint32_t blocks_w, blocks_h, depth;
   uint8_t *dst;
   uint32_t row_pitch, slice_pitch;
+  int dump = -1;  // wwe2k14_tex_dump: the upload's number, when this fill is the one dumped
 };
 std::vector<PendingFill> g_pending_fills;
+
+// wwe2k14_tex_dump: the guest bytes a fill reads (before the endian swap) and the staging it wrote.
+void DumpFill(const PendingFill &f) {
+  if (!f.fetch.Tiled())
+    WriteTextureDump(f.dump, "guest", f.src.base, size_t(f.src.pitch_blocks) * f.info.guest_block_bytes * f.blocks_h);
+  WriteTextureDump(f.dump, "staging", f.dst, size_t(f.slice_pitch) * f.depth);
+  RGPU_WARN("[texdump] upload {}: fmt {} blocks {}x{} guest pitch {} blocks, staging row pitch {}, endian {}, "
+            "tiled {}, host format {}, frame {}, page {:05X} {}x{}",
+            f.dump, int(f.fetch.Format()), f.blocks_w, f.blocks_h, f.src.pitch_blocks, f.row_pitch,
+            int(f.fetch.Endian()), f.fetch.Tiled(), int(f.info.host), g_frame, f.fetch.BasePage(), f.blocks_w * 4, f.blocks_h * 4);
+}
 
 // Records the copies of every level into 't'. The guest data is read now, or
 // when the command list is submitted if 'defer_read'.
@@ -475,10 +545,24 @@ bool Upload(HostTexture &t, const TextureFetch &fetch, bool defer_read) {
       if (!staging)
         return false;
       auto *dst = static_cast<uint8_t *>(staging.cpu);
-      if (defer_read)
-        g_pending_fills.push_back({t.info, fetch, src, blocks_w, blocks_h, d, dst, row_pitch, slice_pitch});
-      else
+      int dump = -1;
+      const TexDumpSize &dump_size = TexDumpSizeKey();
+      const bool dump_key = dump_size.width ? t.width == dump_size.width && t.height == dump_size.height
+                            : TexDumpVa() ? (TexDumpVa() < 0x20000 ? fetch.BasePage() == TexDumpVa()
+                                                                   : t.guest_va == TexDumpVa())
+                                          : false;
+      if (level == 0 && slice == 0 && dump_key && g_tex_dump_count < 8) {
+        dump = g_tex_dump_count++;
+        g_tex_dump_va = t.guest_va;
+        g_tex_dump_readback_due = true;
+      }
+      if (defer_read) {
+        g_pending_fills.push_back({t.info, fetch, src, blocks_w, blocks_h, d, dst, row_pitch, slice_pitch, dump});
+      } else {
         ReadLevel(t.info, fetch, src, blocks_w, blocks_h, d, dst, row_pitch, slice_pitch);
+        if (dump >= 0)
+          DumpFill({t.info, fetch, src, blocks_w, blocks_h, d, dst, row_pitch, slice_pitch, dump});
+      }
       // Footprints are in texels, block-aligned for compressed formats. Decoded
       // blocks are plain texels, so a level smaller than a block (a small mip)
       // takes only its own part of the decoded block.
@@ -871,7 +955,10 @@ int &LinearTraceLeft() {
   return left;
 }
 
-bool LinearTraced(const HostTexture &t) { return LinearTraceLeft() > 0 && !t.gpu_written && t.height <= 64; }
+bool LinearTraced(const HostTexture &t) {
+  static const int max_height = REXCVAR_GET(wwe2k14_linear_trace_height);
+  return LinearTraceLeft() > 0 && !t.gpu_written && int(t.height) <= max_height;
+}
 
 void TraceLinearLocked(const HostTexture &t, const TextureFetch &fetch, const char *path, bool uploaded,
                        uint64_t old_hash) {
@@ -1093,6 +1180,8 @@ void FlushTextureFillsLocked() {
   for (const PendingFill &f : g_pending_fills) {
     ReadLevel(f.info, f.fetch, f.src, f.blocks_w, f.blocks_h, f.depth, f.dst, f.row_pitch,
               f.slice_pitch);
+    if (f.dump >= 0)
+      DumpFill(f);
   }
   g_pending_fills.clear();
 }
@@ -1157,7 +1246,27 @@ bool LinearTraceLineLocked() {
   return true;
 }
 
+// wwe2k14 (2026-11-06, glossy fighters): the GPU-written textures the watched pixel shaders sample
+// (wwe2k14_const_dump_ps) are read back once each at the next present, to compare their contents across platforms.
+static std::unordered_set<u32> g_texgpu_ps, g_texgpu_seen;
+static std::vector<u32> g_texgpu_queue;
+void WatchTexGpuPs(u32 pixel_shader) { g_texgpu_ps.insert(pixel_shader); }
+bool TakeTexGpuReadback(u32 &va) {
+  if (g_texgpu_queue.empty())
+    return false;
+  va = g_texgpu_queue.back();
+  g_texgpu_queue.pop_back();
+  return true;
+}
 void LogTextureBindLocked(u32 slot_index, u32 texture_va, const TextureFetch &fetch, uint32_t host_slot, u32 pixel_shader) {
+  if (texture_va && g_texgpu_ps.count(pixel_shader) && g_texgpu_seen.size() < 32) {
+    const HostTexture *g = TextureSlot(texture_va).get();
+    if (g && g->gpu_written && g_texgpu_seen.insert(texture_va).second) {
+      g_texgpu_queue.push_back(texture_va);
+      RGPU_INFO("[texgpu] ps {:08X} slot {} va {:08X} {}x{}x{} dim {} fmt {}", pixel_shader, slot_index, texture_va,
+                g->alloc_width, g->alloc_height, g->depth, int(g->dimension), int(g->host_format));
+    }
+  }
   if (LinearTraceLeft() > 0 && texture_va) {
     const HostTexture *traced = TextureSlot(texture_va).get();
     if (traced && LinearTraced(*traced) && !fetch.Tiled()) {

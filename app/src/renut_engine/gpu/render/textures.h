@@ -280,6 +280,13 @@ HostTexture *GetDepthResolveTextureLocked(u32 texture_va, RenderScale scale,
 // Existing host texture for a guest texture VA, or nullptr.
 HostTexture *FindHostTextureLocked(u32 texture_va);
 
+// wwe2k14_tex_dump (textures.cpp): whether the traced texture was uploaded since the last present, and its address and
+// upload number then (once each); and the writer of a dump file beside the executable.
+bool TakeTextureDumpReadback(u32 &va, int &n);
+void WatchTexGpuPs(u32 pixel_shader);
+bool TakeTexGpuReadback(u32 &va);
+void WriteTextureDump(int n, const char *kind, const void *data, size_t size);
+
 void ReleaseHostTextureLocked(u32 texture_va);
 
 // The game freed the guest memory at physical address 'physical' ('size'

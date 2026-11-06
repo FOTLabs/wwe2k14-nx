@@ -59,6 +59,11 @@ REXCVAR_DEFINE_BOOL(banjo_renut_diag_no_stream_convert, false, "Banjo/Renut",
                     "Diagnostic: exported streams reach their draws through the CPU (no stream_convert_cs)");
 // banjo-nx (2026-10-17, a diagnostic for the depth of field that banjo_gpu_blend_skip breaks): pixel shaders (their
 // 16-digit hashes, comma separated) left out of the blend skip.
+REXCVAR_DECLARE(int32_t, wwe2k14_bind_log);  // render/textures.cpp
+REXCVAR_DEFINE_STRING(wwe2k14_const_dump_ps, "", "WWE2K14",
+                      "Pixel shader hashes (hex, comma-separated): each distinct set of their draws' float constants "
+                      "is logged once ([constfull], the non-zero VS and PS registers), up to 24 a shader: material "
+                      "constants to compare across platforms (2026-11-06, the glossy fighters)");
 REXCVAR_DEFINE_STRING(banjo_renut_diag_stream_dump_vs, "", "Banjo/Renut",
                       "Diagnostic: log the vertex streams of draws with this vertex shader (hex hash): guest and "
                       "converted words of the first vertices ([streamdump], first 16 binds)");
@@ -402,10 +407,41 @@ bool SameReference(const plume::RenderBufferReference &a, const plume::RenderBuf
   return a.ref == b.ref && a.offset == b.offset;
 }
 
+// wwe2k14 (2026-11-06, glossy fighters): the viewports and scissors of the last draws (runs of the same one counted),
+// logged at each resolve into a cube ([cuberes]), to compare the cube face renders across platforms.
+struct VpRec {
+  plume::RenderViewport v;
+  plume::RenderRect r;
+  uint32_t n;
+};
+static VpRec g_vp_ring[16];
+static uint32_t g_vp_head = 0;
+static void RecordViewport(const plume::RenderViewport &v, const plume::RenderRect &r) {
+  VpRec &last = g_vp_ring[(g_vp_head + 15) % 16];
+  if (g_vp_head && last.v.x == v.x && last.v.y == v.y && last.v.width == v.width && last.v.height == v.height &&
+      last.r.left == r.left && last.r.top == r.top && last.r.right == r.right && last.r.bottom == r.bottom) {
+    ++last.n;
+    return;
+  }
+  g_vp_ring[g_vp_head++ % 16] = {v, r, 1};
+}
+static std::string TakeViewportLog() {
+  std::string out;
+  const uint32_t n = std::min<uint32_t>(g_vp_head, 16);
+  for (uint32_t i = g_vp_head - n; i < g_vp_head; ++i) {
+    const VpRec &e = g_vp_ring[i % 16];
+    out += fmt::format("[{}x vp {},{} {}x{} z{}-{} sc {},{}-{},{}] ", e.n, e.v.x, e.v.y, e.v.width, e.v.height,
+                       e.v.minDepth, e.v.maxDepth, e.r.left, e.r.top, e.r.right, e.r.bottom);
+  }
+  g_vp_head = 0;
+  return out;
+}
+
 // plume's Vulkan pipelines have one viewport and scissor per color target
 // (all dynamic), each of which a draw must have set; they all get the same.
 void SetViewport(plume::RenderCommandList *cmd, const plume::RenderViewport &viewport,
                  const plume::RenderRect &scissor, uint32_t color_count) {
+  RecordViewport(viewport, scissor);
   // Every index set so far is rewritten, so none keeps an older value.
   uint32_t count = std::clamp(color_count, 1u, uint32_t(d3d::kMaxRenderTargets));
   if (g_bound.viewport_set)
@@ -2151,6 +2187,9 @@ struct Geometry {
 };
 
 // Reads 'count' guest indices into g_indices.
+// wwe2k14 (2026-11-06): a strip restart in g_indices (BuildGeometry).
+constexpr u32 kRestartIndex = UINT32_MAX;
+
 bool ReadIndices(const u8 *src, u32 count, bool is32, u32 endian) {
   if (!src || count > kMaxDrawIndices)
     return false;
@@ -2187,9 +2226,6 @@ void ExpandIndices(u32 primitive) {
     out.resize(n * 6);
     for (size_t i = 0, o = 0; i + 3 < g_indices.size(); i += 4, o += 6) {
       const u32 a = g_indices[i], b = g_indices[i + 1], c = g_indices[i + 2], d = g_indices[i + 3];
-// wwe2k14 (2026-11-06): a strip restart in g_indices (BuildGeometry).
-constexpr u32 kRestartIndex = UINT32_MAX;
-
       out[o] = a;
       out[o + 1] = b;
       out[o + 2] = c;
@@ -2369,6 +2405,16 @@ bool PrepareGeometry(const GuestDevice &device, const DrawCall &call, Geometry &
     }
     if (!ReadIndices(src, call.count, is32, endian))
       return false;
+    // wwe2k14 (2026-11-06, glossy fighters): a strip's all-ones index restarts it (the guest's reset index). It stays
+    // all-ones in the host indices (kRestartIndex here; the host back ends restart strips at all-ones) and is left out
+    // of the range. Rebased like a vertex, it made the indices 32-bit and drew vertex 0xFFFF: WWE 2K14's sky light cube
+    // (60 restarted strips) fanned from a zero vertex on deko3d, and lost its triangles on Vulkan.
+    if (!expand && (call.primitive == kLineStrip || call.primitive == kTriangleStrip)) {
+      const u32 reset = is32 ? 0xFFFFFFFFu : 0xFFFFu;
+      for (u32 &index : g_indices)
+        if (index == reset)
+          index = kRestartIndex;
+    }
     if (expand)
       ExpandIndices(call.primitive);
     if (g_indices.empty())
@@ -2376,9 +2422,13 @@ bool PrepareGeometry(const GuestDevice &device, const DrawCall &call, Geometry &
     lo = UINT32_MAX;
     u32 hi = 0;
     for (u32 index : g_indices) {
+      if (index == kRestartIndex)
+        continue;
       lo = std::min(lo, index);
       hi = std::max(hi, index);
     }
+    if (lo == UINT32_MAX)
+      return false;
     if (hi - lo >= kMaxDrawVertices)
       return false;
     g.first_vertex = u32(int64_t(call.base_vertex) + lo);
@@ -2405,16 +2455,6 @@ bool PrepareGeometry(const GuestDevice &device, const DrawCall &call, Geometry &
   if (call.indexed || expand) {
     // The host indices are rebased to the range rather than drawn with a base
     // vertex of -lo: D3D12's SV_VertexID leaves the base vertex out (Vulkan's
-    // wwe2k14 (2026-11-06, glossy fighters): a strip's all-ones index restarts it (the guest's reset index). It stays
-    // all-ones in the host indices (kRestartIndex here; the host back ends restart strips at all-ones) and is left out
-    // of the range. Rebased like a vertex, it made the indices 32-bit and drew vertex 0xFFFF: WWE 2K14's sky light cube
-    // (60 restarted strips) fanned from a zero vertex on deko3d, and lost its triangles on Vulkan.
-    if (!expand && (call.primitive == kLineStrip || call.primitive == kTriangleStrip)) {
-      const u32 reset = is32 ? 0xFFFFFFFFu : 0xFFFFu;
-      for (u32 &index : g_indices)
-        if (index == reset)
-          index = kRestartIndex;
-    }
     // vertex index includes it), and vertex shaders that fetch by address
     // take the guest index from the vertex ID (renutVertexRegisters).
     // 16-bit when every index fits, like the guest's own format mostly is.
@@ -2422,13 +2462,9 @@ bool PrepareGeometry(const GuestDevice &device, const DrawCall &call, Geometry &
     const u32 bytes = u32(g_indices.size()) * (wide ? 4 : 2);
     UploadAllocation alloc = Video::UploadsLocked().Allocate(bytes, 16);
     if (!alloc)
-      if (index == kRestartIndex)
-        continue;
       return false;
     if (wide) {
       auto *out = static_cast<u32 *>(alloc.cpu);
-    if (lo == UINT32_MAX)
-      return false;
       for (size_t i = 0; i < g_indices.size(); ++i)
         out[i] = g_indices[i] == kRestartIndex ? 0xFFFFFFFFu : g_indices[i] - lo;
     } else {
@@ -4138,6 +4174,14 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
   auto *vs = FindShaderLocked(vs_va, RecordKind::VertexShader);
   const u32 declaration_va = device.U32(d3d::kDeviceOffsetVertexDeclaration);
   auto *ps = FindShaderLocked(device.U32(d3d::kDeviceOffsetPixelShader), RecordKind::PixelShader);
+  // wwe2k14 (2026-11-06): with wwe2k14_bind_log, each distinct pixel and vertex shader pair once, with their guest
+  // addresses, so a shader hash (deko3d GLSL, tint diagnostics) finds its [bind] lines (which name the address).
+  if (static const int bind_log = REXCVAR_GET(wwe2k14_bind_log); bind_log > 0 && ps && vs) {
+    static std::unordered_set<uint64_t> seen;
+    if (seen.size() < 4096 && seen.insert(ps->hash ^ (vs->hash * 0x9E3779B97F4A7C15ull)).second)
+      RGPU_WARN("[shaders] frame {} ps {:016X} at {:08X} vs {:016X} at {:08X}", TextureFrameLocked(), ps->hash,
+                device.U32(d3d::kDeviceOffsetPixelShader), vs->hash, vs_va);
+  }
   // Without a declaration set, the shader fetches as D3DVertexShader_Bind
   // bound it, or else as its own vfetches describe (bundle meshes).
   const VertexDeclarationRecord *declaration = nullptr;
@@ -4189,6 +4233,74 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
   // (WaitForExportsLocked may submit the list: before anything is recorded).
   const FloatConstants vs_constants = DrawFloatConstants(device_state, replay, false);
   const FloatConstants ps_constants = DrawFloatConstants(device_state, replay, true);
+  // wwe2k14 (2026-11-06, fighters): wwe2k14_const_dump_ps's draws, every distinct constant set once.
+  if (ps) {
+    static const std::vector<uint64_t> want = [] {
+      std::vector<uint64_t> v;
+      const std::string list = REXCVAR_GET(wwe2k14_const_dump_ps);
+      for (size_t i = 0; i < list.size();) {
+        const size_t j = std::min(list.find(',', i), list.size());
+        if (j > i)
+          v.push_back(std::strtoull(list.substr(i, j - i).c_str(), nullptr, 16));
+        i = j + 1;
+      }
+      return v;
+    }();
+    if (!want.empty() && std::find(want.begin(), want.end(), ps->hash) != want.end()) {
+      static std::unordered_map<uint64_t, std::unordered_set<uint64_t>> seen;
+      auto dump = [](const FloatConstants &c) {
+        std::string out;
+        for (u32 r = 0; r < 256; ++r) {
+          u32 w[4];
+          std::memcpy(w, c.Register(r), 16);
+          if (!(w[0] | w[1] | w[2] | w[3]))
+            continue;
+          float f[4];
+          for (int i = 0; i < 4; ++i) {
+            const u32 h = std::byteswap(w[i]);
+            std::memcpy(&f[i], &h, 4);
+          }
+          out += fmt::format("c{}=({:g},{:g},{:g},{:g}) ", r, f[0], f[1], f[2], f[3]);
+        }
+        return out;
+      };
+      const std::string v = dump(vs_constants), p = dump(ps_constants);
+      const uint64_t key = std::hash<std::string>{}(v) ^ (std::hash<std::string>{}(p) * 0x9E3779B97F4A7C15ull);
+      WatchTexGpuPs(device.U32(d3d::kDeviceOffsetPixelShader));
+      auto &set = seen[ps->hash];
+      if (set.size() < 24 && set.insert(key).second)
+        RGPU_INFO("[constfull] frame {} ps {:016X} vs {:016X} | vs {}| ps {}", TextureFrameLocked(), ps->hash, vs->hash, v,
+                  p);
+    }
+  }
+  // wwe2k14 (2026-11-06, white text): banjo_renut_diag_stream_dump_vs's draws log their VS c0-c5 and PS c0-c3 as the
+  // host has them (byte-swapped floats): the constants the font shaders branch on, to compare across platforms.
+  {
+    static const uint64_t want = [] {
+      const std::string v = REXCVAR_GET(banjo_renut_diag_stream_dump_vs);
+      return v.empty() ? 0ull : uint64_t(std::strtoull(v.c_str(), nullptr, 16));
+    }();
+    static uint32_t const_logged = 0;
+    if (want && vs->hash == want && const_logged < 64) {
+      ++const_logged;
+      auto regs = [](const FloatConstants &c, u32 n) {
+        std::string out;
+        for (u32 r = 0; r < n; ++r) {
+          u32 w[4];
+          std::memcpy(w, c.Register(r), 16);
+          float f[4];
+          for (int i = 0; i < 4; ++i) {
+            const u32 h = std::byteswap(w[i]);
+            std::memcpy(&f[i], &h, 4);
+          }
+          out += fmt::format("c{}=({:g},{:g},{:g},{:g}) ", r, f[0], f[1], f[2], f[3]);
+        }
+        return out;
+      };
+      RGPU_INFO("[constdump] frame {} vs {:016X} ps {:016X} | vs {}| ps {}", TextureFrameLocked(), vs->hash,
+                ps ? ps->hash : 0ull, regs(vs_constants, 6), regs(ps_constants, 4));
+    }
+  }
   // banjo-nx (2026-10-19, render-thread proposal 4): the draw's memexport streams, gathered once here (they were
   // gathered for each pass of the loop below and again for the draw: the same constants each time).
   MemExportStream exports[kMaxMemExportStreams];
@@ -6045,6 +6157,17 @@ void ResolveStateLocked(const u8 *device_state, u32 flags, const ClearRect *sour
       const uint32_t z = volume ? dest_slice : 0;
       const bool fits = fit(dest, src);
       const uint64_t sig = fits ? ResolveSignature(surface, src, dest_x, dest_y, dest_level, dest_slice) : 0;
+      if (dest->depth == 6 && dest->dimension == TextureDimension::Cube) {
+        static int cube_logged = 0;
+        if (REXCVAR_GET(wwe2k14_bind_log) > 0 && cube_logged < 80) {
+          ++cube_logged;
+          RGPU_INFO("[cuberes] {:08X} ({}x{} fmt {} scale {}) -> {:08X} slice {} at ({},{}) rect ({},{})-({},{}) fits {} "
+                    "sig {} | {}",
+                    source_va, surface->width, surface->height, u32(surface->format), surface->scale.Coord(1000),
+                    dest_texture_va, dest_slice, dest_x, dest_y, src.x1, src.y1, src.x2, src.y2, fits,
+                    fits && dest->resolve_signature == sig, TakeViewportLog());
+        }
+      }
       if (fits && banjo::renut_gpu::ResolveSkipOn() && dest->resolve_signature == sig) {
         // banjo-nx (2026-10-19, banjo_renut_resolve_skip): the same resolve of an unchanged source is in dest already.
         banjo::renut_gpu::CountSkippedResolve(false);

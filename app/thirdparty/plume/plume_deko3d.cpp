@@ -711,7 +711,15 @@ namespace plume {
         e.size = uint32_t(std::min<uint64_t>(size, 0xFFFFFFFFull));
     }
 
+    int64_t g_deko3dWatchDescriptor = -1;
+    Deko3DDescriptorWatch g_deko3dDescriptorWatch = nullptr;
+
     void Deko3DDescriptorSet::setTexture(uint32_t descriptorIndex, const RenderTexture *texture, RenderTextureLayout, const RenderTextureView *textureView) {
+        if (g_deko3dDescriptorWatch && int64_t(descriptorIndex) == g_deko3dWatchDescriptor) {
+            const Deko3DTexture *w = static_cast<const Deko3DTexture *>(texture);
+            g_deko3dDescriptorWatch(descriptorIndex, (w && w->valid) ? w : nullptr, w ? w->desc.width : 0,
+                                    w ? w->desc.height : 0, w ? int(w->desc.format) : -1, __builtin_return_address(0));
+        }
         if (!imageBlock || descriptorIndex < imageFirst || descriptorIndex - imageFirst >= imageCount)
             return;
         DkImageDescriptor *d = static_cast<DkImageDescriptor *>(dkMemBlockGetCpuAddr(imageBlock)) + (descriptorIndex - imageFirst);

@@ -1,19 +1,18 @@
+# Never close the game by itself (the build's own defaults close it at 300 s, or 120 s without a draw).
+wwe2k14_watch_exit_s = 0
+wwe2k14_watch_no_draw_exit_s = 0
 # WWE 2K14 test settings, read at start. Set up to measure, so logging and the profiler are on.
 
 # The game as a game_root folder beside the NRO. Also the built-in value from the next rebuild.
 asset_pack = false
 
 # Ends a stuck run by itself: 5 minutes at most, or 2 minutes without a draw. Thread dumps every 15 s while not drawing.
-wwe2k14_watch_exit_s = 300
-wwe2k14_watch_no_draw_exit_s = 120
 wwe2k14_watch_dump_s = 15
 
 log_level = "info"
 log_to_file = true
 # Each file open and read, with the guest call stack, up to this many lines.
 sa2_io_debug_log = 3000
-# Each distinct texture binding once, up to this many: text compared with the PC.
-wwe2k14_bind_log = 1500
 # Off: the watchdog logs where each guest thread is, and both known console locks with a known config had the profiler on.
 switch_profile_stacks = false
 switch_profile_report = false
@@ -27,3 +26,4 @@ input_xbox_layout = true
 
 # true: a frame that misses 60 fps is shown as soon as it is ready instead of dropping to 30.
 sa2_vsync_relaxed = true
+

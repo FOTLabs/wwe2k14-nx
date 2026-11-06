@@ -42,6 +42,10 @@
 #include <plume_deko3d.h>  // banjo-nx (2026-10-20, banjo_deko3d_latency_trim): fence copies
 #endif
 
+REXCVAR_DEFINE_INT32(wwe2k14_slot_watch, -1, "WWE2K14",
+                     "A bindless texture slot (as wwe2k14_bind_log's 'slot'): each allocation, write, free and drain "
+                     "of it is logged, and on deko3d each descriptor write, with the writer (-1 = off)");
+
 #include "host_shaders/depth_resolve_ms_ps.spirv.h"
 #include "host_shaders/depth_resolve_ps.spirv.h"
 #include "host_shaders/present_ps.spirv.h"
@@ -440,6 +444,26 @@ bool BuildSwapChainTargets(VideoState &s) {
   return count != 0;
 }
 
+namespace {
+int SlotWatch() {
+  static const int watch = [] {
+    const int w = REXCVAR_GET(wwe2k14_slot_watch);
+#if defined(PLUME_DEKO3D)
+    if (w >= 0) {
+      plume::g_deko3dWatchDescriptor = w;
+      plume::g_deko3dDescriptorWatch = [](uint32_t index, const void *texture, uint32_t width, uint32_t height,
+                                          int format, const void *caller) {
+        RGPU_WARN("[slotwatch] deko3d descriptor {}: texture {} {}x{} format {} by {}", index, texture, width, height,
+                  format, caller);
+      };
+    }
+#endif
+    return w;
+  }();
+  return watch;
+}
+}  // namespace
+
 void DrainSlot(VideoState &s, uint32_t slot) {
   s.retired_framebuffers[slot].clear();
   s.retired_views[slot].clear();
@@ -452,6 +476,8 @@ void DrainSlot(VideoState &s, uint32_t slot) {
   s.memexport_scratch_used[slot] = 0;
   for (uint32_t index : s.retired_texture_slots[slot]) {
     if (index >= kFirstDynamicTextureSlot && index < kTextureDescriptorCount) {
+      if (int(index) == SlotWatch())
+        RGPU_WARN("[slotwatch] slot {} drained with frame slot {} (was used: {})", index, slot, bool(s.texture_slot_used[index]));
       // banjo-nx: banjo_renut_diag_poison_slots points it at magenta instead.
       const bool poison = s.poison_texture != nullptr;
       s.texture_set->setTexture(index, poison ? s.poison_texture.get() : s.null_texture.get(),
@@ -1160,12 +1186,16 @@ UploadRing &Video::UploadsLocked() {
   return s.uploads[s.frame];
 }
 
+
 uint32_t Video::AllocateTextureSlotLocked() {
   auto &s = State();
+  const int watch = detail::SlotWatch();
   for (uint32_t i = kFirstDynamicTextureSlot; i < kTextureDescriptorCount; ++i) {
     if (!s.texture_slot_used[i]) {
       s.texture_slot_used[i] = true;
       ++s.texture_slots_in_use;
+      if (int(i) == watch)
+        RGPU_WARN("[slotwatch] slot {} allocated (frame slot {}) by {}", i, s.frame, __builtin_return_address(0));
       return i;
     }
   }
@@ -1177,6 +1207,9 @@ void Video::SetTextureSlotLocked(uint32_t slot, plume::RenderTexture *texture,
                                  plume::RenderTextureView *view) {
   if (slot >= kTextureDescriptorCount)
     return;
+  if (int(slot) == detail::SlotWatch())
+    RGPU_WARN("[slotwatch] slot {} set to texture {} view {} by {}", slot, static_cast<void *>(texture), static_cast<void *>(view),
+              __builtin_return_address(0));
   State().texture_set->setTexture(slot, texture, plume::RenderTextureLayout::SHADER_READ, view);
 }
 
@@ -1186,6 +1219,8 @@ uint32_t Video::TextureSlotsInUseLocked() {
 
 void Video::FreeTextureSlotLocked(uint32_t slot) {
   auto &s = State();
+  if (int(slot) == detail::SlotWatch())
+    RGPU_WARN("[slotwatch] slot {} freed (frame slot {}) by {}", slot, s.frame, __builtin_return_address(0));
   if (slot >= kFirstDynamicTextureSlot && slot < kTextureDescriptorCount)
     s.retired_texture_slots[s.frame].push_back(slot);
 }

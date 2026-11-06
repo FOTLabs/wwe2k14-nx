@@ -43,6 +43,13 @@ namespace plume {
     using Deko3DShaderCacheStore = std::function<void(uint64_t sourceHash, const std::vector<uint8_t> &dksh)>;
     void SetDeko3DShaderCache(Deko3DShaderCacheLookup lookup, Deko3DShaderCacheStore store);
 
+    // wwe2k14 (2026-11-06, wwe2k14_slot_watch): called at each image descriptor write of g_deko3dWatchDescriptor with
+    // the index, the texture (null for a zeroed descriptor), its size and format, and the writer's return address.
+    using Deko3DDescriptorWatch = void (*)(uint32_t index, const void *texture, uint32_t width, uint32_t height,
+                                           int format, const void *caller);
+    extern int64_t g_deko3dWatchDescriptor;
+    extern Deko3DDescriptorWatch g_deko3dDescriptorWatch;
+
     // Counters for the renderer's reports.
     struct Deko3DStats {
         std::atomic<uint64_t> shaderCompiles{0}, shaderCompileNs{0}, shaderCacheHits{0}, shaderCompileFailures{0};
@@ -346,6 +353,7 @@ namespace plume {
         uint8_t computePush[256]{};
         uint32_t computePushSize = 0;
         DkIdxFormat indexFormat = DkIdxFormat_Uint16, boundIndexFormat = DkIdxFormat_Uint16;
+        int64_t boundRestart = -2;  // wwe2k14: the primitive restart state set (-1 off, else the index; -2 unknown)
         uint32_t indexSize = 2;
         DkGpuAddr indexAddress = 0;
         bool descriptorsInvalidated = false;
@@ -353,7 +361,6 @@ namespace plume {
         const Deko3DFramebuffer *framebuffer = nullptr;
         // Bound textures: the handles last bound per graphics stage, and the buffer the shared constants were last
         // found in (GPU range and CPU address).
-        int64_t boundRestart = -2;  // wwe2k14: the primitive restart state set (-1 off, else the index; -2 unknown)
         DkResHandle boundTex[3][32]{};
         uint32_t boundTexCount[3] = {};
         DkGpuAddr sharedBase = 0;

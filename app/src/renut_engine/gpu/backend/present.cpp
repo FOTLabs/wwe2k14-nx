@@ -372,6 +372,77 @@ bool CaptureFrameLocked(VideoState &s, const PresentImage &image, rex::ui::RawIm
   return true;
 }
 
+// wwe2k14_tex_dump: the traced texture's host level 0 copied back from the GPU, after its upload, as the GPU holds it.
+void ServeTextureDumpLocked(VideoState &s) {
+  u32 va;
+  int n;
+  if (!TakeTextureDumpReadback(va, n) || !Video::EnsureCommandListLocked())
+    return;
+  HostTexture *t = FindHostTextureLocked(va);
+  if (!t || !t->texture || t->dimension != TextureDimension::Tex2D) {
+    RGPU_WARN("[texdump] gpu upload {}: no 2D host texture at {:08X}", n, va);
+    return;
+  }
+  const uint32_t bs = t->info.block_size, hbpb = t->info.host_block_bytes;
+  const uint32_t blocks_w = (t->alloc_width + bs - 1) / bs, blocks_h = (t->alloc_height + bs - 1) / bs;
+  const uint32_t row_pitch = (blocks_w * hbpb + 255) / 256 * 256;
+  const uint32_t row_texels = row_pitch / hbpb * bs;
+  auto buffer = s.device->createBuffer(plume::RenderBufferDesc::ReadbackBuffer(uint64_t(row_pitch) * blocks_h));
+  if (!buffer)
+    return;
+  plume::RenderCommandList *cmd = s.command_list;
+  cmd->barriers(plume::RenderBarrierStage::COPY,
+                plume::RenderTextureBarrier(t->texture.get(), plume::RenderTextureLayout::COPY_SOURCE));
+  t->layout = plume::RenderTextureLayout::COPY_SOURCE;
+  cmd->copyTextureRegion(plume::RenderTextureCopyLocation::PlacedFootprint(buffer.get(), t->host_format, t->alloc_width,
+                                                                          t->alloc_height, 1, row_texels),
+                         plume::RenderTextureCopyLocation::Subresource(t->texture.get()));
+  detail::SubmitAndWaitLocked(s);
+  if (const void *data = buffer->map()) {
+    WriteTextureDump(n, "gpu", data, size_t(row_pitch) * blocks_h);
+    buffer->unmap();
+  }
+  RGPU_WARN("[texdump] gpu upload {}: {}x{} host format {}, row pitch {}", n, t->alloc_width, t->alloc_height,
+            int(t->host_format), row_pitch);
+}
+
+// wwe2k14 (2026-11-06): read back the queued GPU-written textures (render/textures.cpp, [texgpu]), every layer of mip 0.
+void ServeTexGpuReadbackLocked(VideoState &s) {
+  u32 va;
+  for (int k = 0; k < 4 && TakeTexGpuReadback(va); ++k) {
+    if (!Video::EnsureCommandListLocked())
+      return;
+    HostTexture *t = FindHostTextureLocked(va);
+    if (!t || !t->texture || t->dimension == TextureDimension::Tex3D || t->dimension == TextureDimension::Tex1D)
+      continue;
+    const uint32_t bs = t->info.block_size, hbpb = t->info.host_block_bytes;
+    const uint32_t blocks_w = (t->alloc_width + bs - 1) / bs, blocks_h = (t->alloc_height + bs - 1) / bs;
+    const uint32_t row_pitch = (blocks_w * hbpb + 255) / 256 * 256;
+    const uint32_t row_texels = row_pitch / hbpb * bs;
+    const uint32_t layers = std::max<uint32_t>(t->depth, 1);
+    const uint64_t layer_bytes = uint64_t(row_pitch) * blocks_h;
+    auto buffer = s.device->createBuffer(plume::RenderBufferDesc::ReadbackBuffer(layer_bytes * layers));
+    if (!buffer)
+      continue;
+    plume::RenderCommandList *cmd = s.command_list;
+    cmd->barriers(plume::RenderBarrierStage::COPY,
+                  plume::RenderTextureBarrier(t->texture.get(), plume::RenderTextureLayout::COPY_SOURCE));
+    t->layout = plume::RenderTextureLayout::COPY_SOURCE;
+    for (uint32_t l = 0; l < layers; ++l)
+      cmd->copyTextureRegion(plume::RenderTextureCopyLocation::PlacedFootprint(buffer.get(), t->host_format, t->alloc_width,
+                                                                              t->alloc_height, 1, row_texels, layer_bytes * l),
+                             plume::RenderTextureCopyLocation::Subresource(t->texture.get(), 0, l));
+    detail::SubmitAndWaitLocked(s);
+    if (const void *data = buffer->map()) {
+      char kind[96];
+      std::snprintf(kind, sizeof(kind), "texgpu_%08X_%ux%ux%u_p%u_f%d", va, t->alloc_width, t->alloc_height, layers,
+                    row_pitch, int(t->host_format));
+      WriteTextureDump(-1, kind, data, size_t(layer_bytes * layers));
+      buffer->unmap();
+    }
+  }
+}
+
 // From PresentLocked: one relaxed load when nobody asked.
 void ServeCaptureLocked(VideoState &s, const PresentImage *image) {
   FrameCapture &c = g_capture;
@@ -422,6 +493,8 @@ void PresentLocked(VideoState &s, const PresentImage *image) {
   if (s.swap_chain->needsResize() || s.resize_requested.exchange(false, std::memory_order_acq_rel))
     RebuildSwapChain(s);
   UpdateGammaRampLocked(s);  // sa2-nx (2026-10-20): before the capture and the scan-out, which both apply it
+  ServeTextureDumpLocked(s);  // wwe2k14_tex_dump
+  ServeTexGpuReadbackLocked(s);  // wwe2k14_const_dump_ps
   ServeCaptureLocked(s, image);  // banjo-nx: test captures (banjo_renut_capture.h)
   if (s.swap_framebuffers.empty()) {
     // Minimized or failed resize: keep the frame ring moving without a present.
