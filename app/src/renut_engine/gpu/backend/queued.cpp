@@ -32,6 +32,7 @@
 #include "renut_engine/gpu/backend/video.h"
 #include "renut_engine/gpu/render/draw.h"
 #include "renut_engine/gpu/render/textures.h"
+#include "wwe2k14_stage_prof.h"  // wwe2k14 (2026-11-08): the capture stage's time
 #if defined(SA2_D3D_CENSUS_BUILD)
 #include "me/sa2_d3d_api.h"  // sa2-nx (2026-10-28): the setter census (census builds only)
 #endif
@@ -970,6 +971,7 @@ std::string SnapshotDeltaReport() {
 }
 
 void QueueDraw(u32 device_va, const DrawCall &call, u32 up_vertex_bytes, u32 up_index_bytes) {
+  const ::wwe2k14::stageprof::CaptureScope stage_scope;  // wwe2k14 (2026-11-08): wwe2k14_stage_prof
   FlushDeferredVertices(device_va);
   RunReadyCallbacks();
   // sa2-nx (2026-10-20, sa2_renut_snapshot_deltas): made and queued under the chain's lock.

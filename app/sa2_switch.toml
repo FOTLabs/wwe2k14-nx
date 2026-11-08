@@ -33,3 +33,4 @@ wwe2k14_resolve_census = 0
 wwe2k14_msaa_max = 0
 # The main game thread on core 0 alone, light threads may share it (wwe2k14_main_core; -1 = off). Needs the 10 s report.
 wwe2k14_main_core = 10
+wwe2k14_stage_prof = 10  # 2026-11-08: per-stage frame costs by draws a frame ([stages] in the log)

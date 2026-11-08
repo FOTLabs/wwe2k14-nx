@@ -23,6 +23,8 @@
 #include <rex/ppc/context.h>
 #include <rex/system/xmemory.h>
 
+#include "wwe2k14_stage_prof.h"
+
 REXCVAR_DEFINE_INT32(wwe2k14_cmd_census, 0, "WWE2K14",
                      "Diagnostics: report the Direct3D thread's render commands every this many seconds (0 off)");
 
@@ -107,5 +109,6 @@ REX_HOOK_RAW(sub_82BB53D0) {
     op = __builtin_bswap32(op);
     ++g.ops[op & 127];
   }
+  ::wwe2k14::stageprof::OnCommand();
   __imp__sub_82BB53D0(ctx, base);
 }

@@ -46,6 +46,7 @@
 #include <rex/types.h>
 
 #include "renut_engine/perf/frame_stats.h"
+#include "wwe2k14_stage_prof.h"  // wwe2k14 (2026-11-08)
 #include "renut_engine/gpu/guest/callbacks.h"
 #include "renut_engine/gpu/guest/command_buffers.h"
 #include "renut_engine/gpu/d3d/d3d.h"
@@ -1427,6 +1428,7 @@ BANJO_RENUT_HOOK(sub_82CB5D80, Sa2NewSegment_hook);  // SA2's ring segment alloc
 BANJO_RENUT_HOOK(sub_82CB7228, D3DDevice_SetRingBufferParameters_hook);  // D3DDevice_SetRingBufferParameters [0x82657508]
 REX_EXTERN(__imp__sub_82CB37C0);
 extern "C" REX_FUNC(sub_82CB37C0) {  // D3DDevice_Swap; the frame count and stats under either renderer
+  ::wwe2k14::stageprof::OnSwap();  // wwe2k14 (2026-11-08): per-stage frame costs
   if (::banjo::renut_gpu::Active()) {
     ::rex::ppc::HostToGuestFunction<D3DDevice_Swap_hook>(ctx, base);
     ::wwe2k14::stats::OnFrame(g_sa2_game_frames.load(std::memory_order_relaxed), true);
