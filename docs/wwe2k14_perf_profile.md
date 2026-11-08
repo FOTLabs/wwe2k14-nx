@@ -122,4 +122,7 @@ Conclusions:
   wait there.
 - `wwe2k14_group_flip = "4"` (entry 4 to the worker): main 1.49-1.63 ms, worker 1.25-1.45 (base 2.0-2.26 / 1.0-1.19);
   no hang over gameplay, frames correct. Flipping entry 2 instead saved only ~0.2 ms (group 24's wait grows).
-- Console estimate (PC x ~2.7, plus the 0.9 ms wait leaving main): main ~1.3-1.9 ms shorter a frame. Not yet measured.
+- Console42 (flip on) vs console41b, medium / heavy: main cpu 14.08 -> 13.31 / 14.83 -> 13.86, but main wait jobs
+  2.17 -> 2.86 / 2.49 -> 3.35 and frame 19.47 -> 19.92 / 21.71 -> 22.20: no gain. Main now waits for the worker at the
+  job list's end: group 24's wait on the async object moved with it (and starts earlier), so the chain async object ->
+  group 24 -> end of the task phase is the critical path wherever group 24 runs. Flip off again (toml).

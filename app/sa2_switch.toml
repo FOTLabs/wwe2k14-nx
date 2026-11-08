@@ -37,4 +37,4 @@ wwe2k14_stage_prof = 10  # 2026-11-08: per-stage frame costs by draws a frame ([
 wwe2k14_pace_after_release = false  # 2026-11-08: console41 stuck on a loading screen with it on; A/B
 # Render task group table entry 4 (groups 24-26) recorded by the job worker, not main (wwe2k14_group_flip): PC
 # 2026-11-08 main ~2.0 -> ~1.55 ms of group work a frame, the worker ~1.1 -> ~1.4 (still done first); no hang, frames OK.
-wwe2k14_group_flip = "4"
+wwe2k14_group_flip = ""  # "4" on console42: main cpu -0.8 ms but its job wait +0.7-0.9, frame no faster
