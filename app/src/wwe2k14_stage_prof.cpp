@@ -39,6 +39,7 @@ REX_EXTERN(__imp__sub_82C3B908);
 REX_EXTERN(__imp__sub_82C3BC60);
 REX_EXTERN(__imp__sub_82C3BAE0);
 REX_EXTERN(__imp__sub_82BB27D8);
+REX_EXTERN(__imp__sub_82260588);
 
 namespace wwe2k14::stageprof {
 
@@ -47,15 +48,15 @@ namespace {
 enum Role : uint8_t { kNone, kMain, kD3D };
 thread_local Role t_role = kNone;
 
-enum Val { kFrame, kMainCpu, kWaitJobs, kWaitB908, kWaitD3D, kMainOther, kD3DCpu, kD3DWait, kCapture, kInterp,
+enum Val { kFrame, kMainCpu, kWaitJobs, kWaitB908, kWaitD3D, kMainOther, kD3DCpu, kD3DWait, kPace, kCapture, kInterp,
            kRenderCpu, kRenderBusy, kGpu, kDraws, kWritten, kCmds, kVals };
 const char *const kNames[kVals] = {"frame", "main cpu", "main wait jobs", "main wait B908", "main wait d3d",
-                                   "main other", "d3d cpu", "d3d wait main", "capture", "d3d other", "render cpu",
+                                   "main other", "d3d cpu", "d3d wait main", "d3d pace sleep", "capture", "d3d other", "render cpu",
                                    "render busy", "gpu", "draws", "written", "cmds"};
 constexpr int kBuckets = 4;
 const char *const kBucketNames[kBuckets] = {"menu (<300)", "light (<=750)", "medium (<=1200)", "heavy (>1200)"};
 
-std::atomic<uint64_t> g_wait_jobs{0}, g_wait_b908{0}, g_wait_d3d{0}, g_d3d_wait{0}, g_capture{0}, g_draws{0},
+std::atomic<uint64_t> g_pace{0}, g_wait_jobs{0}, g_wait_b908{0}, g_wait_d3d{0}, g_d3d_wait{0}, g_capture{0}, g_draws{0},
     g_written{0}, g_cmds{0}, g_render_busy_us{0}, g_render_frames{0}, g_gpu_us{0}, g_gpu_frames{0};
 std::atomic<uint32_t> g_main_handle{0}, g_d3d_handle{0}, g_render_handle{0};
 
@@ -69,7 +70,7 @@ struct Fit {
 struct Frame {  // only the Direct3D thread (OnSwap)
   bool started = false;
   uint64_t t = 0, main_cpu = 0, d3d_cpu = 0, render_cpu = 0;
-  uint64_t wait_jobs = 0, wait_b908 = 0, wait_d3d = 0, d3d_wait = 0, capture = 0, draws = 0, written = 0, cmds = 0,
+  uint64_t pace = 0, wait_jobs = 0, wait_b908 = 0, wait_d3d = 0, d3d_wait = 0, capture = 0, draws = 0, written = 0, cmds = 0,
            render_us = 0, render_n = 0, gpu_us = 0, gpu_n = 0;
   Acc acc[kBuckets];
   Fit fit;
@@ -166,6 +167,8 @@ void AddCapture(uint64_t t) {
   g_draws.fetch_add(1, std::memory_order_relaxed);
 }
 
+void AddPace(uint64_t t) { g_pace.fetch_add(t, std::memory_order_relaxed); }
+
 void OnCommand() {
   if (!On()) return;
   if (t_role == kNone) [[unlikely]] {
@@ -202,6 +205,7 @@ void OnSwap() {
   v[kD3DCpu] = TicksToMs(d3d_cpu - g.d3d_cpu);
   v[kD3DWait] = TicksToMs(Delta(g_d3d_wait, g.d3d_wait));
   v[kCapture] = TicksToMs(Delta(g_capture, g.capture));
+  v[kPace] = TicksToMs(Delta(g_pace, g.pace));
   v[kRenderCpu] = TicksToMs(render_cpu - g.render_cpu);
   const uint64_t rus = Delta(g_render_busy_us, g.render_us), rn = Delta(g_render_frames, g.render_n);
   const uint64_t gus = Delta(g_gpu_us, g.gpu_us), gn = Delta(g_gpu_frames, g.gpu_n);
@@ -245,16 +249,18 @@ void OnSwap() {
 
 using namespace wwe2k14::stageprof;
 
-// The draw-command writer (opcode 21): the main thread builds the render commands; its first caller is the main thread.
+// The draw-command writer (opcode 21; more than one thread calls it): counted.
 REX_HOOK_RAW(sub_82BB27D8) {
-  if (On()) {
-    if (t_role == kNone) [[unlikely]] {
-      t_role = kMain;
-      g_main_handle.store(CurHandle());
-    }
-    g_written.fetch_add(1, std::memory_order_relaxed);
-  }
+  if (On()) g_written.fetch_add(1, std::memory_order_relaxed);
   __imp__sub_82BB27D8(ctx, base);
+}
+// The main thread: the one that arrives at the frame barrier through sub_82260588 (console40's wait stacks).
+REX_HOOK_RAW(sub_82260588) {
+  if (On() && t_role != kMain) [[unlikely]] {
+    t_role = kMain;
+    g_main_handle.store(CurHandle());
+  }
+  __imp__sub_82260588(ctx, base);
 }
 REX_HOOK_RAW(sub_82261F38) { Timed(g_wait_jobs, kMain, [&] { __imp__sub_82261F38(ctx, base); }); }
 REX_HOOK_RAW(sub_82C3B908) { Timed(g_wait_b908, kMain, [&] { __imp__sub_82C3B908(ctx, base); }); }

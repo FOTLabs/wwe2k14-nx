@@ -47,6 +47,7 @@
 
 #include "renut_engine/perf/frame_stats.h"
 #include "wwe2k14_stage_prof.h"  // wwe2k14 (2026-11-08)
+namespace wwe2k14 { void PaceAtSwap(uint32_t device_va); }
 #include "renut_engine/gpu/guest/callbacks.h"
 #include "renut_engine/gpu/guest/command_buffers.h"
 #include "renut_engine/gpu/d3d/d3d.h"
@@ -892,7 +893,7 @@ void D3DDevice_Swap_hook(u32 device_va, u32 front_buffer, u32 /*parameters*/) {
 #endif
   }
   // sa2-nx: the console's vertical blank paced SA2's frames (its game speed follows them): sa2_renut_pacing.cpp.
-  sa2::renut::PaceSwap(device_va);
+  ::wwe2k14::PaceAtSwap(device_va);  // wwe2k14 (2026-11-08): PaceSwap, or after the frame barrier's release
   // sa2-nx: SA2's game frame count (src/sa2_d3d_trace.cpp: the flip, which only the GPU's vblank interrupt reaches).
   const uint64_t game_frame = g_sa2_game_frames.fetch_add(1, std::memory_order_relaxed) + 1;
   // sa2-nx (1.0.3.1): the PC's docked / handheld test toggles (sa2_render_test_toggle_at; nothing on the Switch).

@@ -10,6 +10,7 @@ namespace wwe2k14::stageprof {
 bool On();
 uint64_t Ticks();           // a cheap monotonic clock (the Switch's system tick; ns on the PC)
 void AddCapture(uint64_t);  // ticks spent in one QueueDraw (one draw)
+void AddPace(uint64_t);     // ticks in the vblank pacer's sleep (PaceSwap)
 void OnCommand();           // one render command interpreted (the Direct3D thread)
 void OnSwap();              // a game frame ends (D3DDevice_Swap, the Direct3D thread)
 void OnRenderFrame(double busy_ms);  // the render thread (its handle is taken here)
