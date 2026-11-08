@@ -33,6 +33,9 @@ wwe2k14_resolve_census = 0
 wwe2k14_msaa_max = 0
 # The main game thread on core 0 alone, light threads may share it (wwe2k14_main_core; -1 = off). Needs the 10 s report.
 wwe2k14_main_core = 10  # 0 (plain exclusive) tested 2026-11-08: worse, the workers main waits on slowed (frame 19.5 -> 20.6 ms at ~1,100 draws)
+# The pinned main thread above the light threads sharing core 0 (0 = unchanged 0x3B; 0x3A to test): console
+# profiles had it runnable-but-not-running 0.4-1.1 ms a frame and waking 0.56-0.95 ms after the rope thread (PC ~0.1).
+wwe2k14_main_priority = 0
 wwe2k14_stage_prof = 10  # 2026-11-08: per-stage frame costs by draws a frame ([stages] in the log)
 wwe2k14_pace_after_release = false  # 2026-11-08: console41 stuck on a loading screen with it on; A/B
 # Render task group table entry 4 (groups 24-26) recorded by the job worker, not main (wwe2k14_group_flip): PC

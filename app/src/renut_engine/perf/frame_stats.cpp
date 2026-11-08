@@ -21,8 +21,12 @@ extern "C" void RexSwitchPerfCount(unsigned id);
 // console32: the main thread was ready but not running for 7 % of its frame (all guest threads at one priority).
 REXCVAR_DEFINE_INT32(wwe2k14_main_core, -1, "WWE2K14",
                      "Pins the main game thread to this core alone (-1 off; K, 10+K light threads share it; Switch)");
+REXCVAR_DEFINE_INT32(wwe2k14_main_priority, 0, "WWE2K14",
+                     "Horizon priority of the main game thread once wwe2k14_main_core pins it (0 = unchanged, 0x3B; "
+                     "0x3A: above the light threads sharing its core)");
 #if defined(__SWITCH__)
 extern "C" void RexSwitchPerfExclusiveCore(int core);
+extern "C" void RexSwitchPerfMainPriority(int priority);
 #endif
 
 #include "profiler/profiler.h"                      // the on-screen profiler's GPU, present and render thread rows
@@ -118,6 +122,7 @@ void OnRenderThreadFrame(double busy_ms) {
   RexSwitchPerfCount(0);
 #if defined(__SWITCH__)
   static const bool core_set = [] {
+    RexSwitchPerfMainPriority(REXCVAR_GET(wwe2k14_main_priority));
     RexSwitchPerfExclusiveCore(REXCVAR_GET(wwe2k14_main_core));  // negative: nothing
     return true;
   }();

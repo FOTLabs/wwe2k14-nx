@@ -133,6 +133,7 @@ Slot g_slots[kMaxThreads];
 // Exclusive core for the hottest guest thread (the game's main thread): -1 = off. See ApplyExclusiveCore.
 std::atomic<int> g_exclusive_core{-1};
 std::atomic<bool> g_light_core{false};
+std::atomic<int> g_main_priority{0};  // RexSwitchPerfMainPriority: the pinned main thread's priority (0 = unchanged)
 std::atomic<bool> g_core_render{false};
 
 struct Sample {
@@ -369,6 +370,13 @@ void ApplyExclusiveCore(FILE* f, const std::vector<size_t>& order) {
       if (R_SUCCEEDED(svcSetThreadCoreMask(s.handle.load(), k, bit))) {
         pinned = s.handle.load();
         std::fprintf(f, "-- exclusive core %d for \"%s\" (CPU %.1f%%)\n", k, s.name, s.cpu);
+        // Above the light threads sharing K (RexSwitchPerfMainPriority): at the same 0x3B, Horizon lets a light
+        // thread keep K until it blocks or the 10 ms tick while the main thread waits to run. They still get K
+        // whenever the main thread waits.
+        if (const int prio = g_main_priority.load(std::memory_order_relaxed); prio > 0) {
+          const bool ok = R_SUCCEEDED(svcSetThreadPriority(pinned, static_cast<u32>(prio)));
+          std::fprintf(f, "-- priority 0x%X for \"%s\" (%s)\n", prio, s.name, ok ? "ok" : "FAILED");
+        }
       }
       break;
     }
@@ -1238,6 +1246,11 @@ void RexSwitchPerfExclusiveCore(int core) {
   g_core_render.store(core >= 20, std::memory_order_relaxed);
   g_light_core.store((core % 20) >= 10, std::memory_order_relaxed);
   g_exclusive_core.store(core % 10, std::memory_order_relaxed);
+}
+
+// The pinned main thread's priority (RexSwitchPerfExclusiveCore), applied when it is pinned; 0 = unchanged.
+void RexSwitchPerfMainPriority(int priority) {
+  g_main_priority.store(priority, std::memory_order_relaxed);
 }
 
 void RexSwitchPerfResolution(unsigned w, unsigned h) {
