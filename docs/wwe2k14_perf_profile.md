@@ -94,3 +94,18 @@ Conclusions:
   main would save under 1 ms at 1,100 draws. Not worth it.
 - "Other": with `wwe2k14_main_core = 10` the light guest threads (< 35 %, about 55 % of a core together, mask 0xF) keep
   core 0 at main's priority and time-slice with it. Test: `wwe2k14_main_core = 0` (plain exclusive), toml only.
+
+## Main-thread waits on workers, sized (console41b, ~1,100 draws, 19.5 ms frame)
+
+| main waits at | ms a frame | on | that work |
+|---|---|---|---|
+| `82C302A0` -> `82C3B908` | ~1.3 | the job pool (`82C3B640` workers; `XThread40E02F20` builds render lists: `825185B0`, `82512F70`, `82BB27D8`) | 15 % + several 4-8 % threads |
+| `825D0438` -> `82261F38` | ~0.9 | not identified | |
+| `825047B0` -> `82261F38` | ~0.6 | under `82A2CB80` / `825227F8` | |
+| `825051A8` -> `82261F38` (+944) | ~0.6 | the physics worker `XThread43E08040` (`82506A50`, same job manager), a synchronous fork-join | ~5.6 ms a frame |
+
+- `wwe2k14_main_core = 0` (the light workers off core 0): these waits grew 1.6 ms, more than main gained (0.6 ms).
+- Each wait is only the part of the worker's job still running when main arrives; the physics job is ~5.6 ms but costs
+  main 0.6 ms. A worker speedup saves at most its wait: realistic 0.5-1.5 ms in total.
+- Even with every worker wait gone: main CPU ~14.1 + barrier ~0.8 + preemption ~0.8 = ~15.7 ms, just under 16.7.
+  60 fps at ~1,100 draws needs main's own CPU (13.2 ms fixed) cut as well.
