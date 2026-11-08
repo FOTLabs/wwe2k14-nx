@@ -47,3 +47,31 @@ Model: ~17 ms fixed (mostly main-thread execution) + ~2-3 us per draw on the cri
 
 Per-stage timing (main command generation, D3D interpretation, capture/queue, native render) bucketed by
 draws/frame, to find which per-draw costs lie on the critical path before any template work.
+
+## Stage profile (console40, 2026-11-08; CPU 1581, GPU 460.8, memory 1600; ~8,100 gameplay frames)
+
+Fit over gameplay frames, fixed ms + us a draw:
+
+| stage | fixed ms | us/draw | light 710 | medium 900 | heavy 1555 |
+|---|---|---|---|---|---|
+| frame | 17.96 | 1.29 | 19.15 | 19.13 | 19.91 |
+| D3D thread CPU | 4.74 | 3.60 | 8.39 | 7.92 | 10.51 |
+| - of it Renut capture (QueueDraw) | 0.62 | 1.78 | 2.06 | 2.22 | 3.38 |
+| D3D thread waiting for main | 9.81 | -2.92 | 6.82 | 7.23 | 5.09 |
+| render thread CPU | 4.22 | 6.05 | 9.07 | 9.63 | 13.77 |
+| GPU (460 MHz) | 12.19 | 3.25 | 16.29 | 15.05 | 17.46 |
+
+Main thread (profile wait stacks, XThreadE80C9EC0): ~75 % running (~14.5 ms a frame), waiting ~4 ms:
+D3D-thread sync `sub_82C3BC60` (from `sub_82260588`) 8.9 % (~1.7 ms), `sub_82C3B908` (from `sub_82C302A0`) 5.2 % (~1.0 ms),
+job events `sub_82261F38` ~7.4 % (~1.4 ms).
+
+The stage profiler's "main" numbers are wrong in this build: the draw writer `sub_82BB27D8` is called by more than one
+thread, so the "main" role went to a thread with ~2 ms CPU. Fix before relying on main cpu from [stages].
+
+Conclusions:
+- Per-draw cost on the frame is only ~1.3 us/draw (0.7-2 ms a frame); the frame is ~18 ms at zero draws. Removing all
+  per-draw cost (templates) would take a 1,000-draw frame from ~19.2 to ~18 ms (52 -> ~55 fps), not 60.
+- The D3D thread is off the critical path: idle 5-7 ms a frame waiting for main. Its capture cost does not gate the frame.
+- Render thread and GPU are under the frame time (GPU closest at heavy; 768 MHz earlier gave no fps).
+- The critical path is the main thread: ~14.5 ms running plus ~2.7 ms blocked in the two D3D-thread syncs and ~1.4 ms on
+  jobs. The syncs alone are about the gap to 60 fps.
