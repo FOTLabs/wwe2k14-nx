@@ -138,3 +138,12 @@ Conclusions:
 - All guest threads are priority 0x3B; cores 1-3 carry ~260 % of 0x3B load in gameplay, and Horizon preempts equal
   priority only on a 10 ms tick: hypothesis, the helpers start late. wwe2k14_rope_log measures it on console (kick ->
   rope start, phase start -> worker start); wwe2k14_helper_boost raises the helpers (0x3A, cores 1-3) for the A/B.
+- Console43 (diag on, boost off), gameplay: rope kick->start 1.0-1.5 ms (PC 9 us), rope work ~1.1 ms, main's wait at
+  group 24 0.85-1.24 ms; job worker phase start->start 2.0-2.6 ms (PC 12-25 us), run 2.8-3.2 ms; main wakes 0.56-0.83 ms
+  after the rope's end (its own core 0 shared with ~65 % of a core of 0x3B "light" threads, mask 0xF).
+- Console43b (wwe2k14_helper_boost = "rope,jobs,physics": 0x3A, mask 0xE): rope start 0.5-0.63 ms, its wait 0.5-0.68,
+  job worker start ~0.9 ms but its run 3.4-4.0 ms; main wakes 0.73-0.95 ms after. At 1,100 draws (fits): frame 20.07 ->
+  20.20, main wait jobs 1.79 -> 1.26, main cpu 15.01 -> 15.55: no gain. Off again.
+- Guest load in gameplay is ~3 cores (main 74 %, render thread 61 % pinned core 1 at 0x2C, D3D thread 47 %, a 31 %
+  thread, physics 24 %, audio events 16 %, job worker 12 %, ~35 % of small ones): with cores 1-3 near full, priorities
+  only move the waits around. The lever left is the total load (the render and D3D threads are the emulator's own).
