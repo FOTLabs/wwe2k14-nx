@@ -35,3 +35,6 @@ wwe2k14_msaa_max = 0
 wwe2k14_main_core = 10  # 0 (plain exclusive) tested 2026-11-08: worse, the workers main waits on slowed (frame 19.5 -> 20.6 ms at ~1,100 draws)
 wwe2k14_stage_prof = 10  # 2026-11-08: per-stage frame costs by draws a frame ([stages] in the log)
 wwe2k14_pace_after_release = false  # 2026-11-08: console41 stuck on a loading screen with it on; A/B
+# Render task group table entry 4 (groups 24-26) recorded by the job worker, not main (wwe2k14_group_flip): PC
+# 2026-11-08 main ~2.0 -> ~1.55 ms of group work a frame, the worker ~1.1 -> ~1.4 (still done first); no hang, frames OK.
+wwe2k14_group_flip = "4"

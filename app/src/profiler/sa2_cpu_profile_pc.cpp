@@ -47,8 +47,10 @@ REXCVAR_DEFINE_INT32(sa2_stack_dump_s, 0, "SA2",
 namespace nfsmw::perfil_pc {
 namespace {
 
-constexpr size_t kCandidatos = 6;     // stack addresses that fall inside a known module
-constexpr size_t kPalabrasPila = 64;  // how many stack words are inspected per sample
+constexpr size_t kCandidatos = 48;    // stack addresses that fall inside a known module (wwe2k14 2026-11-08: 6 -> 48,
+                                      // deep enough for the main thread's task dispatcher)
+constexpr size_t kPalabrasPila = 2048;  // how many stack words are inspected per sample (wwe2k14: 64 -> 2048, read
+                                        // in 1 KB pieces up to the stack's end)
 
 struct Modulo {
   uint64_t base = 0;
@@ -66,6 +68,12 @@ struct Hilo {
   uint64_t muestras = 0;
   double cpu_max = 0.0;
 };
+
+// wwe2k14 (2026-11-08): the sample's stack unwound with the module unwind tables (RtlVirtualUnwind, as the stack dump
+// does) instead of the stack words that look like code addresses (stale return addresses gave false callers).
+struct Modulo;
+std::vector<uint64_t> DesenrollarMuestra(const CONTEXT &ctx, const uint8_t *pila, size_t bytes,
+                                         const std::vector<Modulo> &modulos);
 
 struct Muestra {
   uint32_t hilo = 0;
@@ -253,8 +261,14 @@ void Bucle(int desde_s, int duracion_s) {
       uint64_t pila[kPalabrasPila] = {};
       SIZE_T leidos = 0;
       if (ok) {
-        ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<LPCVOID>(uintptr_t(ctx.Rsp)), pila,
-                          sizeof(pila), &leidos);
+        // In 1 KB pieces: ReadProcessMemory reads all or nothing, and the stack may end before the buffer does.
+        for (size_t off = 0; off < sizeof(pila); off += 1024) {
+          SIZE_T got = 0;
+          if (!ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<LPCVOID>(uintptr_t(ctx.Rsp) + off),
+                                 reinterpret_cast<uint8_t *>(pila) + off, 1024, &got) || got != 1024)
+            break;
+          leidos += got;
+        }
       }
       ResumeThread(h.h);
       if (!ok) {
@@ -264,11 +278,9 @@ void Bucle(int desde_s, int duracion_s) {
       m.hilo = uint32_t(i);
       m.pc = ctx.Rip;
       size_t n = 0;
-      for (size_t k = 0; k < leidos / sizeof(uint64_t) && n < kCandidatos; ++k) {
-        if (ModuloDe(modulos, pila[k]) >= 0) {
-          m.cand[n++] = pila[k];
-        }
-      }
+      const std::vector<uint64_t> marcos =
+          DesenrollarMuestra(ctx, reinterpret_cast<const uint8_t *>(pila), size_t(leidos), modulos);
+      for (size_t k = 1; k < marcos.size() && n < kCandidatos; ++k) m.cand[n++] = marcos[k];
       muestras.push_back(m);
       ++h.muestras;
     }
@@ -460,6 +472,16 @@ std::vector<uint64_t> Desenrollar(const PilaCopiada& p, const std::vector<Modulo
     trasladar();  // non-volatile registers restored from the stack hold values from the original stack
   }
   return marcos;
+}
+
+std::vector<uint64_t> DesenrollarMuestra(const CONTEXT &ctx, const uint8_t *pila, size_t bytes,
+                                         const std::vector<Modulo> &modulos) {
+  PilaCopiada p;
+  p.ctx = ctx;
+  p.datos.assign(pila, pila + bytes);
+  p.bytes = bytes;
+  p.ok = bytes > 0;
+  return Desenrollar(p, modulos);
 }
 
 }  // namespace

@@ -109,3 +109,17 @@ Conclusions:
   main 0.6 ms. A worker speedup saves at most its wait: realistic 0.5-1.5 ms in total.
 - Even with every worker wait gone: main CPU ~14.1 + barrier ~0.8 + preemption ~0.8 = ~15.7 ms, just under 16.7.
   60 fps at ~1,100 draws needs main's own CPU (13.2 ms fixed) cut as well.
+
+## Render task groups: main vs the job worker (PC, 2026-11-08)
+
+- Main's frame runs a 2-job list (sub_82C3B4B8): job 0 inline on main, job 1 on a worker, both the task executor
+  sub_82C2FA10 over ~72 render task groups (passes). A group goes to a thread through the D3D device's group table
+  (+136; claim sub_82BB4F90, entries {thread, first group, segment, segment size / 512}); each entry records into its own
+  ordered command segment. Null table (menus): every group on main. Gameplay: static table 0x83625190.
+- Per-group cost (PC, us a frame), by entry: e0 0-12 main 806, e1 13-21 worker 130, e2 22 main 616, e3 23 worker 23,
+  e4 24-26 main 498, e5 27-31 worker 626, e6 32 main 1, e7 33-49 worker 170, e8 50-71 main 65: main ~2.0 ms, worker ~1.0.
+- Group 24 (sub_825D0438) waits on an async object's event (+56 of [0x836F4CC8], sub_824FAF70): console main's ~0.9 ms
+  wait there.
+- `wwe2k14_group_flip = "4"` (entry 4 to the worker): main 1.49-1.63 ms, worker 1.25-1.45 (base 2.0-2.26 / 1.0-1.19);
+  no hang over gameplay, frames correct. Flipping entry 2 instead saved only ~0.2 ms (group 24's wait grows).
+- Console estimate (PC x ~2.7, plus the 0.9 ms wait leaving main): main ~1.3-1.9 ms shorter a frame. Not yet measured.

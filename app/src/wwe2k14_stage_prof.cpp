@@ -17,6 +17,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <cstring>
 #include <string>
 
 #include <fmt/format.h>
@@ -25,6 +26,7 @@
 #include <rex/hook.h>
 #include <rex/logging/macros.h>
 #include <rex/ppc/context.h>
+#include <rex/system/xmemory.h>
 
 #if defined(__SWITCH__)
 #include <switch.h>
@@ -266,3 +268,130 @@ REX_HOOK_RAW(sub_82261F38) { Timed(g_wait_jobs, kMain, [&] { __imp__sub_82261F38
 REX_HOOK_RAW(sub_82C3B908) { Timed(g_wait_b908, kMain, [&] { __imp__sub_82C3B908(ctx, base); }); }
 REX_HOOK_RAW(sub_82C3BC60) { Timed(g_wait_d3d, kMain, [&] { __imp__sub_82C3BC60(ctx, base); }); }
 REX_HOOK_RAW(sub_82C3BAE0) { Timed(g_d3d_wait, kD3D, [&] { __imp__sub_82C3BAE0(ctx, base); }); }
+
+// wwe2k14 (2026-11-08, diagnostics): the job pool's job objects as they are made (sub_82C3B230: this r3, name r4,
+// index? r6, function r8 at +60, inline flag r10 at +28: run on the creating thread by sub_82C3B4B8, its object put in
+// that thread's TLS slot r13+1048, which the draw writer reads), logged with the creating thread.
+REXCVAR_DEFINE_BOOL(wwe2k14_job_log, false, "WWE2K14", "Diagnostics: log the job pool's job objects as they are made");
+REX_EXTERN(__imp__sub_82C3B230);
+REX_HOOK_RAW(sub_82C3B230) {
+  static const bool on = REXCVAR_GET(wwe2k14_job_log);
+  const uint32_t self = ctx.r3.u32, r4 = ctx.r4.u32, r5 = ctx.r5.u32, r6 = ctx.r6.u32, r7 = ctx.r7.u32,
+                 r8 = ctx.r8.u32, r9 = ctx.r9.u32, r10 = ctx.r10.u32;
+  __imp__sub_82C3B230(ctx, base);
+  if (on)
+    REXLOG_INFO("[jobs] job {:08X}: r4 {:08X} r5 {:08X} r6 {:08X} r7 {:08X} function {:08X} r9 {:08X} inline {} "
+                "(thread {:X})",
+                self, r4, r5, r6, r7, r8, r9, r10, uint64_t(CurHandle()) ? uint64_t(CurHandle()) : uint64_t(t_role));
+}
+
+// wwe2k14 (2026-11-08, diagnostics): the job list sub_82C3B4B8 runs or waits for (r3: +8 count, +4 array of job
+// objects; a job: +28 inline flag, +32 index, +60 function, +44/+48 its worker's start/done events), logged once a
+// while (wwe2k14_job_log), with the calling thread: which jobs the main thread runs itself.
+REX_EXTERN(__imp__sub_82C3B4B8);
+REX_EXTERN(__imp__sub_82C3B200);
+std::atomic<int> g_claim_log{0};
+std::atomic<uint32_t> g_claims[2][2];  // [arg 0/1][refused/claimed], over the current window
+constexpr uint32_t Lis(int hi, int lo) { return (uint32_t(hi) << 16) + uint32_t(lo); }
+uint32_t GuestU32(uint8_t *base, uint32_t a) {
+  uint32_t v;
+  std::memcpy(&v, rex::memory::GuestPtr<const uint8_t *>(base, a), 4);
+  return __builtin_bswap32(v);
+}
+// The task executor's claim of a task group (sub_82C3B200: r3 pool, r4 group, r5 the executor's argument): counted by
+// argument and result over a window of job-list runs (the D3D device's group table, +136, splits the groups between
+// the threads; null: all to argument 0).
+constexpr int kGroups = 128;
+std::atomic<uint64_t> g_group_ticks[kGroups];
+std::atomic<uint32_t> g_group_runs[kGroups];
+thread_local uint64_t t_claimed_at = 0;
+REX_EXTERN(__imp__sub_82C3B218);
+// A group's run: from its claim to its done call (sub_82C3B218, the pool's +24: r4 group).
+REX_HOOK_RAW(sub_82C3B218) {
+  const uint32_t group = ctx.r4.u32;
+  if (t_claimed_at && group < kGroups) {
+    g_group_ticks[group].fetch_add(wwe2k14::stageprof::Ticks() - t_claimed_at, std::memory_order_relaxed);
+    g_group_runs[group].fetch_add(1, std::memory_order_relaxed);
+  }
+  t_claimed_at = 0;
+  __imp__sub_82C3B218(ctx, base);
+}
+REX_HOOK_RAW(sub_82C3B200) {
+  const uint32_t group = ctx.r4.u32, arg = ctx.r5.u32;
+  __imp__sub_82C3B200(ctx, base);
+  if (arg < 2) g_claims[arg][ctx.r3.u32 ? 1 : 0].fetch_add(1, std::memory_order_relaxed);
+  t_claimed_at = ctx.r3.u32 ? wwe2k14::stageprof::Ticks() : 0;
+  if (g_claim_log.load(std::memory_order_relaxed) > 0 && g_claim_log.fetch_sub(1) > 0)
+    REXLOG_INFO("[jobs] claim group {} arg {:X} -> {:X}", group, arg, ctx.r3.u32);
+}
+REX_HOOK_RAW(sub_82C3B4B8) {
+  static const bool on = REXCVAR_GET(wwe2k14_job_log);
+  if (on) {
+    static std::atomic<uint32_t> calls{0};
+    const uint32_t n = ++calls;
+    if (n % 1000 == 0) {
+      const uint32_t dev = GuestU32(base, Lis(-31853, -9800)), t136 = dev ? GuestU32(base, dev + 136) : 0;
+      const uint32_t mode = GuestU32(base, Lis(-31854, 18228));
+      REXLOG_INFO("[jobs] call {}: claims arg0 {}/{} arg1 {}/{} (claimed/refused); table {:08X} pending {:08X} remap {} "
+                  "mode+1584 {:X}",
+                  n, g_claims[0][1].exchange(0), g_claims[0][0].exchange(0), g_claims[1][1].exchange(0),
+                  g_claims[1][0].exchange(0), t136, dev ? GuestU32(base, dev + 140) : 0,
+                  GuestU32(base, Lis(-31852, 288)), mode ? GuestU32(base, mode + 1584) : 0xFFFFFFFF);
+      if (t136) {  // per-group cost (us a run) over this window
+        std::string line;
+        for (int g = 0; g < 80; ++g) {
+          const uint64_t t = g_group_ticks[g].exchange(0);
+          const uint32_t r = g_group_runs[g].exchange(0);
+          line += fmt::format(" {}:{:.0f}", g, r ? double(t) / r / 1000.0 : 0.0);
+        }
+        REXLOG_INFO("[jobs] group us a run:{}", line);
+      } else {
+        for (int g = 0; g < kGroups; ++g) g_group_ticks[g].store(0), g_group_runs[g].store(0);
+      }
+      static bool groups_dumped = false;
+      if (t136 && !groups_dumped && n >= 12000) {  // each group's pass object and items (their vtable +4)
+        groups_dumped = true;
+        const uint32_t mgr = GuestU32(base, Lis(-31853, 80));
+        const uint32_t g0 = GuestU32(base, mgr + 44), g1 = GuestU32(base, mgr + 52), passes = GuestU32(base, mgr + 56);
+        for (uint32_t g = 0; g < (g1 - g0) / 16 && g < 80; ++g) {
+          const uint32_t b = GuestU32(base, g0 + g * 16), e = GuestU32(base, g0 + g * 16 + 8);
+          const uint32_t pass = GuestU32(base, passes + g * 4);
+          std::string items;
+          uint32_t on = 0;
+          for (uint32_t p = b; p < e; p += 4) {
+            const uint32_t o = GuestU32(base, p);
+            if (o == 0xFFFFFFFF || !GuestU32(base, o + 8)) continue;
+            if (++on <= 4) items += fmt::format(" {:08X}", GuestU32(base, GuestU32(base, o) + 4));
+          }
+          REXLOG_INFO("[jobs] group {}: pass {:08X} ({:08X}), {} items, {} on:{}", g, pass,
+                      pass ? GuestU32(base, GuestU32(base, pass) + 4) : 0, (e - b) / 4, on, items);
+        }
+      }
+      static bool dumped = false;
+      if (t136 && !dumped) {
+        dumped = true;
+        for (uint32_t e = t136; e < t136 + 16 * 40; e += 16) {
+          REXLOG_INFO("[jobs]   table {:08X}: {:08X} {:08X} {:08X} {:08X}", e, GuestU32(base, e), GuestU32(base, e + 4),
+                      GuestU32(base, e + 8), GuestU32(base, e + 12));
+          if (GuestU32(base, e + 8) == 0xFFFFFFFF) break;
+        }
+      }
+    }
+    if (n == 3000 || n == 20000) {
+      auto u32 = [&](uint32_t a) {
+        uint32_t v;
+        std::memcpy(&v, rex::memory::GuestPtr<const uint8_t *>(base, a), 4);
+        return __builtin_bswap32(v);
+      };
+      const uint32_t list = ctx.r3.u32, count = u32(list + 8), arr = u32(list + 4);
+      REXLOG_INFO("[jobs] list {:08X} (call {}): {} jobs", list, n, count);
+      for (uint32_t i = 0; i < count && i < 64; ++i) {
+        const uint32_t j = u32(arr + i * 4);
+        if (!j) continue;
+        REXLOG_INFO("[jobs]   {:2}: job {:08X} inline {} index {} function {:08X} runs {}", i, j, u32(j + 28),
+                    u32(j + 32), u32(j + 60), u32(j + 24));
+      }
+    }
+  }
+  __imp__sub_82C3B4B8(ctx, base);
+}
