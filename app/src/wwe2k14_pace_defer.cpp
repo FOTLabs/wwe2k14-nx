@@ -21,7 +21,7 @@
 #include "renut_engine/gpu/sa2_renut_pacing.h"
 #include "wwe2k14_stage_prof.h"
 
-REXCVAR_DEFINE_BOOL(wwe2k14_pace_after_release, true, "WWE2K14",
+REXCVAR_DEFINE_BOOL(wwe2k14_pace_after_release, false, "WWE2K14",
                     "The vblank pacer's sleep after the Direct3D thread's frame barrier releases the game threads, not "
                     "inside it (the main thread then builds its next frame meanwhile)");
 

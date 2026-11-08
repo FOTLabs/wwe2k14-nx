@@ -32,5 +32,6 @@ wwe2k14_resolve_census = 0
 # Most samples for the main scene and other multisampled targets: 0 = the game's 4x; 2 = 2x; 1 = off (same resolution).
 wwe2k14_msaa_max = 0
 # The main game thread on core 0 alone, light threads may share it (wwe2k14_main_core; -1 = off). Needs the 10 s report.
-wwe2k14_main_core = 10
+wwe2k14_main_core = 0  # 2026-11-08 test: plain exclusive (10 let <35% threads keep core 0; main lost 1.4-2.7 ms a frame)
 wwe2k14_stage_prof = 10  # 2026-11-08: per-stage frame costs by draws a frame ([stages] in the log)
+wwe2k14_pace_after_release = false  # 2026-11-08: console41 stuck on a loading screen with it on; A/B

@@ -75,3 +75,22 @@ Conclusions:
 - Render thread and GPU are under the frame time (GPU closest at heavy; 768 MHz earlier gave no fps).
 - The critical path is the main thread: ~14.5 ms running plus ~2.7 ms blocked in the two D3D-thread syncs and ~1.4 ms on
   jobs. The syncs alone are about the gap to 60 fps.
+
+## console41 (2026-11-08)
+
+- `wwe2k14_pace_after_release` (the vblank pacer's sleep after the frame barrier's release) hung a loading screen: the
+  main thread stayed in `sub_82C3BC60` while the Direct3D thread kept looping. Off (default false); the gameplay gain it
+  targeted was small anyway (pace sleep 0.54 ms a frame at medium).
+- Stage profile with the main thread fixed (deferral off; medium 1,107 / heavy 2,153 draws):
+
+| ms a frame | medium | heavy | fit |
+|---|---|---|---|
+| frame | 19.47 | 21.71 | 17.07 + 2.18 us/draw |
+| main CPU | 14.08 | 14.83 | 13.22 + 0.77 us/draw |
+| main waits: jobs / B908 / barrier | 2.17 / 0.99 / 0.83 | 2.49 / 1.12 / 0.60 | |
+| main runnable, not running ("other") | 1.40 | 2.67 | 0.44 + 0.93 us/draw |
+
+- Main is the whole critical path (CPU + waits + other = frame). Its own per-draw cost is 0.77 us: command templates on
+  main would save under 1 ms at 1,100 draws. Not worth it.
+- "Other": with `wwe2k14_main_core = 10` the light guest threads (< 35 %, about 55 % of a core together, mask 0xF) keep
+  core 0 at main's priority and time-slice with it. Test: `wwe2k14_main_core = 0` (plain exclusive), toml only.
