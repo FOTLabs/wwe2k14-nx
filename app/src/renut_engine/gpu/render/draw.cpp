@@ -5794,6 +5794,88 @@ void ColourReleaseHeldLocked(HostTexture &d) {
   d.colour_held.reset();
 }
 
+// wwe2k14 (2026-11-06): a multisampled colour resolve drawn into the destination (shaders/host/resolve_ms_ps.hlsl: the
+// texel's samples averaged) instead of the 2D engine's blit of the region, which plume deko3d fences with full barriers
+// (the 3D engine idle around it). WWE 2K14 resolves its 4x main scene as four 320-wide strips a frame. Same format both
+// sides, 2D level 0, slice 0; 'rect' is the source rect and (host_x, host_y) its place in the destination, host pixels.
+bool DrawResolveMS(HostSurface *surface, HostTexture *dest, const plume::RenderRect &rect, uint32_t host_x,
+                   uint32_t host_y) {
+  auto &s = State();
+  if (!s.resolve_ms_ps || !dest->texture || !dest->render_target || dest->host_format != surface->format ||
+      dest->dimension != TextureDimension::Tex2D || dest->stacked)
+    return false;
+  switch (surface->format) {  // unsigned-normalised and float formats: the average is a value of the format
+  case plume::RenderFormat::R8G8B8A8_UNORM:
+  case plume::RenderFormat::B8G8R8A8_UNORM:
+  case plume::RenderFormat::R16G16B16A16_UNORM:
+  case plume::RenderFormat::R16G16B16A16_FLOAT:
+  case plume::RenderFormat::R16G16_UNORM:
+  case plume::RenderFormat::R8G8_UNORM:
+  case plume::RenderFormat::R8_UNORM:
+  case plume::RenderFormat::R16_UNORM:
+  case plume::RenderFormat::R16_FLOAT:
+  case plume::RenderFormat::R16G16_FLOAT:
+  case plume::RenderFormat::R32_FLOAT:
+  case plume::RenderFormat::R32G32_FLOAT:
+  case plume::RenderFormat::R32G32B32A32_FLOAT:
+    break;
+  default:
+    return false;
+  }
+  const uint32_t samples = uint32_t(surface->samples);
+  const uint32_t source_slot = SurfaceSampleSlotLocked(surface);
+  if (source_slot == kInvalidDescriptor || samples < 2)
+    return false;
+  auto &pipeline = s.resolve_ms_pipelines[uint32_t(surface->format)];
+  if (!pipeline) {
+    plume::RenderGraphicsPipelineDesc desc;
+    desc.pipelineLayout = s.utility_layout.get();
+    desc.vertexShader = s.present_vs.get();
+    desc.pixelShader = s.resolve_ms_ps.get();
+    desc.primitiveTopology = plume::RenderPrimitiveTopology::TRIANGLE_LIST;
+    desc.cullMode = plume::RenderCullMode::NONE;
+    desc.renderTargetCount = 1;
+    desc.renderTargetFormat[0] = surface->format;
+    desc.renderTargetBlend[0] = plume::RenderBlendDesc::Copy();
+    desc.depthTargetFormat = plume::RenderFormat::UNKNOWN;
+    pipeline = s.device->createGraphicsPipeline(desc);
+    if (!pipeline)
+      return false;
+    pipeline->setName("renut resolve multisampled");
+  }
+  if (!dest->copy_framebuffer) {
+    const plume::RenderTexture *targets[] = {dest->texture.get()};
+    dest->copy_framebuffer = s.device->createFramebuffer(plume::RenderFramebufferDesc(targets, 1));
+    if (!dest->copy_framebuffer)
+      return false;
+  }
+  plume::RenderCommandList *cmd = s.command_list;
+  TransitionSurfaceLocked(surface, plume::RenderTextureLayout::SHADER_READ);
+  TransitionTextureLocked(dest, plume::RenderTextureLayout::COLOR_WRITE);
+  cmd->setFramebuffer(dest->copy_framebuffer.get());
+  cmd->setViewports(plume::RenderViewport(0.0f, 0.0f, float(dest->alloc_width), float(dest->alloc_height)));
+  cmd->setScissors(plume::RenderRect(int32_t(host_x), int32_t(host_y), int32_t(host_x) + (rect.right - rect.left),
+                                     int32_t(host_y) + (rect.bottom - rect.top)));
+  cmd->setGraphicsPipelineLayout(s.utility_layout.get());
+  cmd->setPipeline(pipeline.get());
+  cmd->setGraphicsDescriptorSet(s.texture_set.get(), 0);
+  cmd->setGraphicsDescriptorSet(s.sampler_set.get(), 1);
+  UtilityPush push{};
+  push.scale[0] = push.scale[1] = 1.0f;
+  push.translate[0] = float(rect.left - int32_t(host_x));
+  push.translate[1] = float(rect.top - int32_t(host_y));
+  push.texture_index = source_slot;
+  push.sampler_index = samples;  // resolve_ms_ps: the sample count
+  cmd->setGraphicsPushConstants(0, &push, 0, sizeof(push));
+  cmd->drawInstanced(3, 1, 0, 0);
+  banjo::renut_gpu::CountDrawnResolve();
+  g_bound.framebuffer = nullptr;
+  g_bound.pipeline = nullptr;
+  g_bound.layout = false;
+  g_bound.viewport_set = false;
+  return true;
+}
+
 // The resolve's copy as ResolveStateLocked makes it for a single-sampled source, 'rect' of the source (host pixels) to
 // (host_x, host_y) of level 0: drawn (deko3d) or copied, then the destination's host levels.
 void CopyColourResolveLocked(HostSurface *surface, HostTexture *dest, const plume::RenderRect &rect, uint32_t host_x,
@@ -5883,6 +5965,65 @@ bool ColourMaterialiseLocked(HostTexture &d) {
 
 // A resolve into 'd' left in the target's image when it can be (true). Otherwise (false: the caller copies) a
 // destination still holding other content gets it first when the resolve does not cover it.
+// wwe2k14 (2026-11-06, resolve copies): wwe2k14_resolve_census > 0 counts the colour resolves the hand-over refuses,
+// by source, destination, rect and slice, with the failed conditions, and logs them every that many frames
+// ([rescensus], most frequent first): which copies are left and why.
+REXCVAR_DEFINE_INT32(wwe2k14_resolve_census, 0, "WWE2K14",
+                     "Colour resolves the hand-over refuses, counted with the reason, logged every this many frames "
+                     "(0 = off)");
+struct ResolveCensusEntry {
+  uint64_t count = 0;
+  std::string desc;
+};
+static void ResolveCensusLocked(const HostSurface *s, const HostTexture *d, const ClearRect &src, i32 dest_x,
+                                i32 dest_y, u32 slice, u32 z, bool whole) {
+  static const int every = REXCVAR_GET(wwe2k14_resolve_census);
+  if (every <= 0)
+    return;
+  static std::unordered_map<uint64_t, ResolveCensusEntry> census;
+  static uint64_t last_dump = 0;
+  uint64_t key = s->guest_va ^ (uint64_t(d->guest_va) << 32);
+  for (int64_t v : {int64_t(src.x1), int64_t(src.y1), int64_t(src.x2), int64_t(src.y2), int64_t(dest_x),
+                    int64_t(dest_y), int64_t(slice), int64_t(z)})
+    key = key * 0x100000001B3ull ^ uint64_t(v);
+  ResolveCensusEntry &e = census[key];
+  if (!e.count++) {
+    std::string why;
+    auto need = [&](bool ok, const char *name) {
+      if (!ok)
+        why += std::string(why.empty() ? "" : ",") + name;
+    };
+    need(whole, "part");
+    need(slice == 0 && z == 0, "slice");
+    need(s->samples == plume::RenderSampleCount::COUNT_1, "msaa");
+    need(d->width == s->width && d->height == s->height, "size");
+    need(d->scale == s->scale, "scale");
+    need(d->host_format == s->format && d->view_desc.format == s->format, "format");
+    need(d->dimension == TextureDimension::Tex2D && !d->stacked, "dim");
+    need(d->mip_levels == 1 + d->extra_levels, "levels");
+    need(!d->words, "words");
+    e.desc = fmt::format("{:08X} {}x{} f{} s{} -> {:08X} {}x{} f{}/{} dim {} lv {}+{} | rect ({},{})-({},{}) at ({},{}) "
+                         "slice {} z {} | {}",
+                         s->guest_va, s->width, s->height, u32(s->format), u32(s->samples), d->guest_va, d->width,
+                         d->height, u32(d->host_format), u32(d->view_desc.format), u32(d->dimension), d->mip_levels,
+                         d->extra_levels, src.x1, src.y1, src.x2, src.y2, dest_x, dest_y, slice, z, why);
+  }
+  const uint64_t frame = TextureFrameLocked();
+  if (frame >= last_dump + uint64_t(every)) {
+    std::vector<const ResolveCensusEntry *> all;
+    for (auto &[k, v] : census)
+      all.push_back(&v);
+    std::sort(all.begin(), all.end(), [](auto *a, auto *b) { return a->count > b->count; });
+    const double frames = double(frame - last_dump);
+    RGPU_INFO("[rescensus] frame {}: {} distinct refused colour resolves over {} frames", frame, all.size(),
+              frame - last_dump);
+    for (size_t i = 0; i < all.size() && i < 40; ++i)
+      RGPU_INFO("[rescensus]   {:.2f}/frame  {}", double(all[i]->count) / frames, all[i]->desc);
+    census.clear();
+    last_dump = frame;
+  }
+}
+
 bool ColourHandOverResolveLocked(HostSurface *s, HostTexture *d, const ClearRect &src, i32 dest_x, i32 dest_y,
                                  u32 slice, u32 z) {
   const bool whole = src.x1 == 0 && src.y1 == 0 && src.x2 == int32_t(s->width) && src.y2 == int32_t(s->height) &&
@@ -5894,6 +6035,8 @@ bool ColourHandOverResolveLocked(HostSurface *s, HostTexture *d, const ClearRect
                    d->view_desc.format == s->format && d->dimension == TextureDimension::Tex2D && !d->stacked &&
                    d->mip_levels == 1 + d->extra_levels && !d->words;  // one guest level (and its host levels)
   if (!can) {
+    if (!s->depth)
+      ResolveCensusLocked(s, d, src, dest_x, dest_y, slice, z, whole);
     if (d->colour_from || d->colour_current) {
       const bool covers = dest_x == 0 && dest_y == 0 && slice == 0 && z == 0 &&
                           src.x2 - src.x1 >= int32_t(d->width) && src.y2 - src.y1 >= int32_t(d->height);
@@ -6192,8 +6335,14 @@ void ResolveStateLocked(const u8 *device_state, u32 flags, const ClearRect *sour
         if (ColourHandOverResolveLocked(surface, dest, src, dest_x, dest_y, slice, z)) {
           // banjo::renut_gpu::CountHandOver(0) counted it
         } else if (!multisampled) {
+          // wwe2k14 (2026-11-06): the resolve kinds' GPU time apart in the GPU profile.
+          static const uint32_t kCubeLabel = gpu_profile::Label("resolves: cube face copies");
+          static const uint32_t kCopyLabel = gpu_profile::Label("resolves: colour copies");
+          gpu_profile::Mark(s, dest->dimension == TextureDimension::Cube ? kCubeLabel : kCopyLabel);
           CopyColourResolveLocked(surface, dest, rect, host_x, host_y, slice, z);
         } else {
+          static const uint32_t kMsaaLabel = gpu_profile::Label("resolves: multisampled");
+          gpu_profile::Mark(s, kMsaaLabel);
           if (dest->extra_levels && IsVulkan()) {
             // A destination with host levels takes it through a single-level
             // target (ResolveStagingLocked): plume's Vulkan resolve writes every
@@ -6214,6 +6363,9 @@ void ResolveStateLocked(const u8 *device_state, u32 flags, const ClearRect *sour
                   plume::RenderTextureCopyLocation::Subresource(staging->texture.get()), host_x,
                   host_y, z, &box);
             }
+          } else if (IsDeko3D() && banjo::renut_gpu::DrawResolvesOn() && slice == 0 && z == 0 &&
+                     DrawResolveMS(surface, dest, rect, host_x, host_y)) {
+            // wwe2k14 (2026-11-06): drawn, not blitted (deko3d).
           } else {
             TransitionSurfaceLocked(surface, plume::RenderTextureLayout::RESOLVE_SOURCE);
             TransitionTextureLocked(dest, plume::RenderTextureLayout::RESOLVE_DEST);

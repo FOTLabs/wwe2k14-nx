@@ -48,6 +48,7 @@ if (Test-Path $build) {
 if ($moved) { "$moved file(s) moved from out\nx to $Out" }
 $count = (Get-ChildItem -Path $Out -Filter *.gcda -File).Count
 if (-not $count) { throw "no .gcda file in $Out after merging: the streams name another folder (merge on the PC that built the instrumented NRO)" }
-& python (Join-Path $root 'tools\pgo_summary.py') $Out $files.Count
+# The Windows Python launcher: on a PATH with devkitPro first, 'python' is its MSYS Python, which reads no F:\ paths.
+& py -3 (Join-Path $root 'tools\pgo_summary.py') $Out $files.Count
 if ($LASTEXITCODE) { throw 'pgo_summary.py failed' }
 "$($files.Count) session(s) merged into $count file(s) in $Out"

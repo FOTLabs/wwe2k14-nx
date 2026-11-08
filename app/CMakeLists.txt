@@ -71,6 +71,8 @@ set(SA2_SOURCES
     src/wwe2k14_renderer_stats.cpp
     # WWE 2K14: the job dispatcher's lost "done" event with few cores (from Jarrodfeng's port).
     src/wwe2k14_job_dispatch_fix.cpp
+    src/wwe2k14_native_skin.cpp
+    src/wwe2k14_cmd_census.cpp
     # Test builds: ends a stuck run by itself and logs every guest thread.
     src/wwe2k14_debug_watch.cpp
     # Stage 2: the native renderer (src/me, masseffect-nx's PM4-ring Vulkan renderer as adapted by banjo-nx). It
@@ -101,9 +103,16 @@ set(SA2_SOURCES
     # Native replacements of hot guest functions (src/cpu/hot), each with a self-check guard and its own key.
     # sa2-nx (2026-10-28): the bulk localized copies (app/src/cpu/hot/localized_bulk.txt), in four shards so they
     # compile in parallel (tools/localize_native.py --bulk writes their hook files).
+    # wwe2k14 (2026-11-07): back in, with WWE 2K14's list (the maths library and memcpy).
+    src/cpu/sa2_hot_guest.cpp
+    src/cpu/sa2_hot_bulk_0.cpp
+    src/cpu/sa2_hot_bulk_1.cpp
+    src/cpu/sa2_hot_bulk_2.cpp
+    src/cpu/sa2_hot_bulk_3.cpp
 )
 # The files of localized copies and natives: the game code's compile rules apply to all of them (below).
-set(SA2_HOT_SOURCES)
+set(SA2_HOT_SOURCES src/cpu/sa2_hot_guest.cpp src/cpu/sa2_hot_bulk_0.cpp src/cpu/sa2_hot_bulk_1.cpp
+    src/cpu/sa2_hot_bulk_2.cpp src/cpu/sa2_hot_bulk_3.cpp)
 # Diagnostic builds only (e.g. the Direct3D census: out/census/sa2_d3d_census_all.cpp): extra sources, empty by default.
 set(SA2_EXTRA_SOURCES "" CACHE STRING "Extra source files for diagnostic builds (empty for normal builds)")
 if(SA2_EXTRA_SOURCES MATCHES "census")

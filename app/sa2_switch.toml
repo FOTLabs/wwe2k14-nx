@@ -14,8 +14,8 @@ log_to_file = true
 # Each file open and read, with the guest call stack, up to this many lines.
 sa2_io_debug_log = 3000
 # Off: the watchdog logs where each guest thread is, and both known console locks with a known config had the profiler on.
-switch_profile_stacks = false
-switch_profile_report = false
+switch_profile_stacks = true
+switch_profile_report = true
 # Off: the first console run stopped 2 ms after this layout took effect (the suspect, not proven).
 sa2_renut_core_layout = false
 renut_memory_report = 10.0
@@ -27,3 +27,9 @@ input_xbox_layout = true
 # true: a frame that misses 60 fps is shown as soon as it is ready instead of dropping to 30.
 sa2_vsync_relaxed = true
 
+# Colour resolves the hand-over refuses, with the reason ([rescensus]; 0 = off).
+wwe2k14_resolve_census = 0
+# Most samples for the main scene and other multisampled targets: 0 = the game's 4x; 2 = 2x; 1 = off (same resolution).
+wwe2k14_msaa_max = 0
+# The main game thread on core 0 alone, light threads may share it (wwe2k14_main_core; -1 = off). Needs the 10 s report.
+wwe2k14_main_core = 10

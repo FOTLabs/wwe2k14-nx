@@ -1,1 +1,134 @@
-# WWE 2K14: empty until this game's console profile.
+# WWE 2K14 bulk localized copies (tools/localize_native.py --bulk), 2026-11-07: the game's maths library (matrix,
+# quaternion, trig: 0x82C30000-0x82C41000) and the CRT memcpy, ranked by their samples over all guest threads in the
+# console profile of a 1v1 (console28: 16,863 guest samples). One per line: <address> <share of the guest samples>
+82C32A88 2.35 % of the guest samples
+82C32DE0 1.94 % of the guest samples
+82C79000 1.49 % of the guest samples
+82C40E60 1.26 % of the guest samples
+82C32EC8 1.11 % of the guest samples
+82C32BC0 0.84 % of the guest samples
+82C32CF8 0.82 % of the guest samples
+82C3AEA0 0.79 % of the guest samples
+82C40B58 0.63 % of the guest samples
+82C40450 0.60 % of the guest samples
+82C302A0 0.34 % of the guest samples
+82C40150 0.31 % of the guest samples
+82C330D8 0.31 % of the guest samples
+82C31CB0 0.30 % of the guest samples
+82C32FB0 0.29 % of the guest samples
+82C30518 0.28 % of the guest samples
+82C338E8 0.20 % of the guest samples
+82C40D98 0.20 % of the guest samples
+82C32590 0.18 % of the guest samples
+82C33DE8 0.14 % of the guest samples
+82C40570 0.14 % of the guest samples
+# 2026-11-07, batch 2: the physics/animation job worker's top 20 (the main thread waits for its job: 12 % of its frame in
+# console32), ranked by its samples in console28 + console32.
+832919C8 physics worker
+83285938 physics worker
+83250E70 physics worker
+831C0D70 physics worker
+8323AA28 physics worker
+8329A910 physics worker
+8312B6D0 physics worker
+8324F760 physics worker
+83252C98 physics worker
+83115B38 physics worker
+83250020 physics worker
+832B9430 physics worker
+83282648 physics worker
+83226E70 physics worker
+831B7730 physics worker
+826EA478 physics worker
+8252C3E0 physics worker
+82634AA8 physics worker
+830D6928 physics worker
+83238F50 physics worker
+# Batch 3 (2026-11-07, console32 profile: the hottest functions per thread, by samples): main thread tail
+82C04DF0 main
+82261340 main and workers
+82C01FE0 main
+82BDED40 main
+825D0618 main and skinning
+827ED278 main
+82BD30E8 main and workers
+827F70D0 main
+82BD35B0 main and workers
+8260C6B0 main
+82BE06B8 main
+82BFE998 main
+82C24128 main
+# the Direct3D thread's game code
+# 82BB53D0 d3d thread: the command interpreter; its copy was slower (106 calls), and wwe2k14_cmd_census hooks it
+82BB5BE8 d3d thread
+82C25E68 d3d thread
+82CAEA30 d3d thread
+82BB2348 d3d thread
+82BB4180 d3d thread
+82C1A2A8 d3d thread
+82BAE370 d3d thread
+82CA8B40 d3d thread
+82C246F8 d3d thread
+82CAB960 d3d thread
+82BB1868 d3d thread
+82BB52E8 d3d thread
+82CABCF8 d3d thread
+82CA6E50 d3d thread
+82508528 d3d thread
+82CB0BB8 d3d thread
+82CAA858 d3d thread
+82BB22F8 d3d thread
+82BB5248 d3d thread
+82507F68 d3d thread
+# the skinning worker
+8250E110 skinning
+823ABD30 skinning
+8250BAF0 skinning
+82508C08 skinning
+823A8148 skinning
+823AC458 skinning
+823A7F78 skinning
+82509CB8 skinning
+823ACA40 skinning
+# physics worker
+83202A80 physics worker
+8329AD18 physics worker
+# the audio engine (AK::EventManager)
+82F24960 audio
+82F2FC40 audio
+82F27A68 audio
+82F290A8 audio
+82F257E0 audio
+82F3D668 audio
+82F05028 audio
+82F2F000 audio
+82F274C8 audio
+82F0B2E0 audio
+82F503E0 audio
+82F271A0 audio
+82F0B608 audio
+82F2C338 audio
+# other workers
+82518340 worker
+8250E7E0 worker
+82BD7B50 worker
+82BD7630 worker
+82418688 worker
+823E3000 worker
+82C40878 worker
+823D9A40 worker
+82C411E8 worker
+823DB1C0 worker
+823E3860 worker
+823D26C8 worker
+824FAFC8 worker
+824FB290 worker
+824AD5B0 worker
+824495F0 worker
+82C337E8 worker
+8274EC60 worker
+82BD5A98 worker
+83420708 worker
+823A4FB8 worker
+82626FE8 worker
+8262B2F0 worker

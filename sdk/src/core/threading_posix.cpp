@@ -92,6 +92,13 @@ REXCVAR_DEFINE_BOOL(thread_wait_blocking, true, "Threading",
                     "Event-driven waits: WaitMultiple parks on a wake point instead of polling every 1 ms, "
                     "and alertable waits are woken by the queued APC hint instead of a 1 ms poll slice. "
                     "false = the original 1 ms polling (A/B; also the fallback if a hang is suspected)");
+// wwe2k14 (2026-11-06): Set of an event that is still signalled returns without the event's mutex. On Horizon a
+// waiter that a Set woke owns that mutex from the wake (the kernel hands it over) until it is scheduled and has taken
+// the signal; a second Set in that window blocked the setter behind it (WWE 2K14's main thread: 8.7 % of its time in
+// NtSetEvent in multi-fighter matches). Setting a signalled event changes nothing, so the early return is the Set
+// taking effect at the load.
+REXCVAR_DEFINE_BOOL(thread_event_set_fast, true, "Threading",
+                    "Set of an event that is already signalled returns without taking its lock");
 REXCVAR_DEFINE_BOOL(thread_signal_skip_idle, true, "Threading",
                     "Setting an event or releasing a semaphore that no thread is blocked on does not call the "
                     "condition variable's notify (on Horizon always a syscall, svcSignalProcessWideKey, even with "
@@ -665,10 +672,14 @@ class PosixCondition<Event> : public PosixConditionBase {
   virtual ~PosixCondition() = default;
 
   bool Signal() override {
+    static const bool fast = REXCVAR_GET(thread_event_set_fast);
+    if (fast && signal_.load(std::memory_order_acquire)) {
+      return true;  // already signalled: no change (see thread_event_set_fast)
+    }
     uint32_t waiters;
     {
       auto lock = std::unique_lock<std::mutex>(mutex_);
-      signal_ = true;
+      signal_.store(true, std::memory_order_release);
       waiters = cond_waiters_;
     }
     // Notified after the lock is released: a woken waiter (on Horizon the XMA decoder runs above the guest
@@ -680,17 +691,17 @@ class PosixCondition<Event> : public PosixConditionBase {
 
   void Reset() {
     auto lock = std::unique_lock<std::mutex>(mutex_);
-    signal_ = false;
+    signal_.store(false, std::memory_order_relaxed);
   }
 
  private:
-  inline bool signaled() const override { return signal_; }
+  inline bool signaled() const override { return signal_.load(std::memory_order_relaxed); }
   inline void post_execution() override {
     if (!manual_reset_) {
-      signal_ = false;
+      signal_.store(false, std::memory_order_relaxed);
     }
   }
-  bool signal_;
+  std::atomic<bool> signal_;  // written under mutex_; read without it by Signal's fast path
   const bool manual_reset_;
 };
 

@@ -37,6 +37,7 @@
 #include "renut_engine/gpu/backend/render_thread.h"
 #include "renut_engine/gpu/render/surfaces.h"
 #include "renut_engine/gpu/backend/video.h"
+#include "renut_engine/gpu/sa2_setter_marks.h"  // wwe2k14 (2026-11-08): MarkPendingTags
 
 using namespace renut::gpu;
 
@@ -665,6 +666,17 @@ BANJO_RENUT_HOOK_RAW(sub_82CB7C50) {
   }
 }
 
+// wwe2k14 (2026-11-08, sa2_renut_setter_marks): the clear and the resolve consume dirty tags they find (their packets),
+// so the chunks of the tags pending at their start are marked for the chain's next draw, as SA2's clear hook does.
+static inline void MarkPendingTags(uint8_t *base, u32 device) {
+  if (device != sa2::renut::MarkedDevice())
+    return;
+  uint64_t tags[3];
+  std::memcpy(tags, base + device + 16, sizeof(tags));
+  sa2::renut::Mark(device, sa2::renut::TagChunks(__builtin_bswap64(tags[0]), __builtin_bswap64(tags[1]),
+                                                 __builtin_bswap64(tags[2])));
+}
+
 // void D3DDevice_ClearF(D3DDevice*, DWORD Flags, const D3DRECT *pRect, const D3DVECTOR4 *pColor, float Z,
 //     DWORD Stencil) [sub_82CB4B00; N&B 0x822811A0]: Z in f1 (r7's slot), Stencil in r8.
 WWE_RENUT_HOOK_RAW_TIMED(sub_82CB4B00, kClear) {
@@ -675,6 +687,7 @@ WWE_RENUT_HOOK_RAW_TIMED(sub_82CB4B00, kClear) {
   if (color_va)
     ReadVector4(color_va, color);
   QueueHostClear(device, flags, has_rect ? &rect : nullptr, color, float(ctx.f1.f64), ctx.r8.u32);
+  MarkPendingTags(base, device);
   __imp__sub_82CB4B00(ctx, base);
 }
 
@@ -697,5 +710,6 @@ WWE_RENUT_HOOK_RAW_TIMED(sub_82CAFB88, kResolve) {
   }
   QueueHostResolve(device, flags, has_rect ? &rect : nullptr, dest_texture, dest_x, dest_y, dest_level, dest_slice,
                    color_va, float(ctx.f1.f64), clear_stencil);
+  MarkPendingTags(base, device);  // wwe2k14 (2026-11-08)
   __imp__sub_82CAFB88(ctx, base);
 }

@@ -176,6 +176,8 @@ struct VideoState {
   std::unique_ptr<plume::RenderShader> depth_resolve_ps[2];
   std::unique_ptr<plume::RenderShader> resolve_copy_ps;  // banjo-nx (2026-10-18): DrawResolveCopy
   std::unordered_map<uint32_t, std::unique_ptr<plume::RenderPipeline>> resolve_copy_pipelines;  // by format
+  std::unique_ptr<plume::RenderShader> resolve_ms_ps;  // wwe2k14 (2026-11-06): DrawResolveMS
+  std::unordered_map<uint32_t, std::unique_ptr<plume::RenderPipeline>> resolve_ms_pipelines;  // by format
   std::unique_ptr<plume::RenderPipeline> depth_resolve_pipeline[2];
   // banjo-nx (2026-10-19, banjo_renut_depth_words_lazy): the same with the words target's writes masked off.
   std::unique_ptr<plume::RenderPipeline> depth_resolve_float_pipeline[2];
@@ -307,6 +309,8 @@ public:
   // kick to the GPU, and the open list ends here when it holds enough draws. And a draw recorded into the open list.
   static void KickLocked();
   static void NoteDrawLocked();
+  // wwe2k14 (2026-11-07, wwe2k14_draw_kick): the open command list's draws so far.
+  static uint32_t ListDrawsLocked();
   static plume::RenderCommandList *CommandListLocked();
   static UploadRing &UploadsLocked();
 

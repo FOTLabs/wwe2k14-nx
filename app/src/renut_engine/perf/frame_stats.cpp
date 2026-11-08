@@ -12,6 +12,19 @@
 // profiler's "game N fps" are made from (sdk/src/ui/switch_perf.cpp; a stub on the PC, me_pc_stubs.cpp).
 extern "C" void RexSwitchPerfCount(unsigned id);
 
+#include <rex/cvar.h>
+
+// wwe2k14 (2026-11-07): the main thread's core (sdk/src/ui/switch_perf.cpp, ApplyExclusiveCore): once the hottest guest
+// thread uses more than 60 % of a core it is pinned to core K alone and the other threads lose K. -1 = off; K (0-2);
+// 10 + K: light guest threads (under 35 %) may use K while the main thread waits; 20 + K: the second-hottest guest
+// thread raised too. Applied by the profiler's 10 s report (switch_profile_report on; stack sampling may stay off).
+// console32: the main thread was ready but not running for 7 % of its frame (all guest threads at one priority).
+REXCVAR_DEFINE_INT32(wwe2k14_main_core, -1, "WWE2K14",
+                     "Pins the main game thread to this core alone (-1 off; K, 10+K light threads share it; Switch)");
+#if defined(__SWITCH__)
+extern "C" void RexSwitchPerfExclusiveCore(int core);
+#endif
+
 #include "profiler/profiler.h"                      // the on-screen profiler's GPU, present and render thread rows
 #include "renut_engine/gpu/banjo_renut_tuning.h"  // the [renut] report and its in-run A/B
 
@@ -100,6 +113,13 @@ void OnRenderThreadFrame(double busy_ms) {
   // Package 27c: the presented frame for the console's FPS. Only banjo-nx's own renderer (and the SDK's) counted
   // them, so with Renut's renderer the Status Monitor kept an old value (19.7) and the profile said "game 0.0 fps".
   RexSwitchPerfCount(0);
+#if defined(__SWITCH__)
+  static const bool core_set = [] {
+    RexSwitchPerfExclusiveCore(REXCVAR_GET(wwe2k14_main_core));  // negative: nothing
+    return true;
+  }();
+  (void)core_set;
+#endif
   State& s = S();
   std::lock_guard lock(s.mutex);
   s.render_sum += busy_ms;

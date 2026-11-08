@@ -29,6 +29,9 @@
 #include "renut_engine/gpu/banjo_renut_tuning.h"
 #include "renut_engine/gpu/sa2_line_compare.h"
 #include "renut_engine/gpu/sa2_setter_marks.h"
+#include "renut_engine/gpu/backend/video.h"
+#include "renut_engine/gpu/render/draw.h"
+#include "renut_engine/gpu/render/textures.h"
 #if defined(SA2_D3D_CENSUS_BUILD)
 #include "me/sa2_d3d_api.h"  // sa2-nx (2026-10-28): the setter census (census builds only)
 #endif
@@ -73,6 +76,9 @@ REXCVAR_DEFINE_BOOL(sa2_renut_snapshot_deltas_verify, false, "SA2/Renderer",
                     "counts the draws whose rebuilt device differs from it in any byte (the 10 s \"[renut] device "
                     "snapshots\" line)")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// wwe2k14 (2026-11-07): DrawKickLocked below.
+REXCVAR_DEFINE_INT32(wwe2k14_draw_kick, 200, "WWE2K14",
+                     "Renut deko3d: a kick (the command list so far to the GPU) every this many draws (0 off)");
 REXCVAR_DEFINE_BOOL(sa2_renut_setter_marks, true, "SA2/Renderer",
                     "Renut's renderer (sa2_renut_snapshot_deltas): a draw of the chain compares only the device chunks "
                     "marked since the previous one (gpu/sa2_setter_marks.h: by the Direct3D setters that store without "
@@ -363,6 +369,14 @@ constexpr sa2::renut::ChunkBits kMarksAlways = sa2::renut::MarkBits(d3d::kDevice
 static_assert(sa2::renut::kMarkHeadChunks == kDeltaHeadChunks && sa2::renut::kMarkTailBegin == kDeltaTailBegin &&
               sa2::renut::kMarkSnapshotEnd == d3d::kDeviceSnapshotSize);
 static_assert(kMarksAlways.w[0] == uint64_t(1) << 63 && kMarksAlways.w[1] == 0);  // chunk 63: 0x2FC0
+// wwe2k14 (2026-11-08): WWE 2K14 has none of SA2's setter hooks (me/sa2_setter_marks.h names SA2's addresses), so the
+// chunks its Direct3D writes without a dirty tag are compared at every draw instead: wwe2k14_marks_untagged (the
+// chunks the PC's checks found, listed in the report as "missed by chunk"). The every-32nd-draw check still compares
+// all 40 and turns the marks off at the first miss.
+// The PC's verify run (2026-11-08): the fetch constants 0x480-0x63F (textures and streams: their tags come from callers
+// SA2 hooked), 0x2780, and 0x3240-0x32FF (85,828 of the 215,812 misses at 0x3240).
+constexpr sa2::renut::ChunkBits kWweUntagged =
+    sa2::renut::MarkBits(0x480, 0x1C0) | sa2::renut::MarkBits(0x2780, 64) | sa2::renut::MarkBits(0x3240, 0xC0);
 // Whether device byte 'at' is one the render thread reads (the verify mode compares those).
 constexpr bool DeltaByteRead(u32 at) {
   return !(at < kDeltaUnreadEnd || (at >= kDeltaPrivateUnreadBegin && at < kDeltaPrivateUnreadEnd));
@@ -448,6 +462,8 @@ struct DeltaChain {
   // sa2-nx (2026-10-28, sa2_renut_setter_marks): chunks compared (the report's), the chain's draws (every 32nd
   // checks), checks and misses (a changed chunk no mark named).
   uint64_t compared = 0, mark_draws = 0, checks = 0, misses = 0;
+  // wwe2k14 (2026-11-08): the session's misses by chunk (the report lists them: the chunks WWE writes untagged).
+  uint32_t miss_by_chunk[128] = {};
   bool marks_off = false;  // the first miss turns the marks off for the session
   // sa2-nx (2026-10-28, sa2_renut_setters_precise): the checks' float constant misses (a group that differs from the
   // render thread's with no dirty bit: the precise setters go off for the session), and the chunks a delta copied as
@@ -603,6 +619,24 @@ const u8 *DeviceForDraw(const DrawCapture &capture) {
   return g_delta_device;
 }
 
+// wwe2k14 (2026-11-07): WWE 2K14 kicks about once a frame, so the frame's command list went to the GPU nearly whole at
+// the present and the GPU idled while the render thread recorded it (the console's handheld 1v1: GPU 17 ms busy in a
+// 20 ms frame). Every this many draws the render thread does what a game kick does (the fills read, then
+// Video::KickLocked, which with banjo_deko3d_eager_kicks ends the list and submits it, at most 6 a frame): the GPU
+// starts on the frame's first part while the rest is recorded. Same commands in the same order. 0: off.
+
+void DrawKickLocked() {
+  static const uint32_t every = uint32_t(std::max(REXCVAR_GET(wwe2k14_draw_kick), 0));
+  if (every == 0)
+    return;
+  const uint32_t draws = Video::ListDrawsLocked();
+  if (draws == 0 || draws % every != 0)
+    return;
+  FlushVertexFillsLocked();
+  FlushTextureFillsLocked();
+  Video::KickLocked();
+}
+
 void QueueCapture(DrawCapture *capture) {
   // sa2-nx (2026-10-20, sa2_renut_prefetch_next): the capture and its device bytes, written on the game thread's core,
   // are fetched into the render thread's cache while it does the item before this one.
@@ -623,6 +657,7 @@ void QueueCapture(DrawCapture *capture) {
     }
     g_chain_hint = {};  // sa2-nx: only for the draw itself
     g_capture_pool.Give(capture, true);
+    DrawKickLocked();  // wwe2k14 (2026-11-07, wwe2k14_draw_kick)
   });
 }
 
@@ -696,7 +731,7 @@ DrawCapture *CaptureDelta(u32 device_va, const DrawCall &call) {
       marked = sa2::renut::TakeMarks() |
                sa2::renut::TagChunks(uint64_t(device->m_Pending[2]), uint64_t(device->m_Pending[3]),
                                      uint64_t(device->m_Pending[4])) |
-               kMarksAlways;
+               kMarksAlways | kWweUntagged;
     }
     // sa2-nx (2026-10-28, sa2_renut_setters_precise): the bits held apart need nothing (the precise setters marked
     // the bytes they changed; their constant groups did not change) and are consumed with the device's.
@@ -792,6 +827,8 @@ DrawCapture *CaptureDelta(u32 device_va, const DrawCall &call) {
           // A change no mark named: the marks are off from here on (this draw keeps it, as every draw will). The
           // verify mode, which checks every draw and so never uses them, keeps counting instead.
           ++c.misses;
+          ++c.misses;
+          ++c.miss_by_chunk[i & 127];
           c.marks_off = !DeltasVerifyOn();
           if (c.marks_off)
             sa2::renut::g_setters_precise = false;  // sa2-nx (sa2_renut_setters_precise): with the marks
@@ -878,6 +915,7 @@ std::string SnapshotDeltaReport() {
     return {};
   uint64_t deltas, rebases, bytes, chunks, groups, whole, compared, checks, misses, copied, const_misses;
   bool marks_off, precise;
+  uint32_t by_chunk[128];  // wwe2k14 (2026-11-08)
   {
     std::lock_guard lock(g_delta.mutex);
     whole = g_delta.whole;
@@ -890,6 +928,7 @@ std::string SnapshotDeltaReport() {
     compared = g_delta.compared;
     checks = g_delta.checks;
     misses = g_delta.misses;  // the session's
+    std::memcpy(by_chunk, g_delta.miss_by_chunk, sizeof(by_chunk));
     marks_off = g_delta.marks_off;
     copied = g_delta.copied;              // sa2-nx (sa2_renut_marks_copy)
     const_misses = g_delta.const_misses;  // sa2-nx (sa2_renut_setters_precise): the session's
@@ -912,6 +951,12 @@ std::string SnapshotDeltaReport() {
                         "marked (sa2_renut_marks_copy) a delta, {} checks, {} unmarked changes this session{}",
                         double(compared) / per_delta, double(copied) / per_delta, checks, misses,
                         marks_off ? " (the marks are off)" : "");
+    if (misses) {  // wwe2k14 (2026-11-08): the chunks the marks missed this session (device offset: count)
+      line += "; missed by chunk:";
+      for (u32 i = 0; i < 128; ++i)
+        if (by_chunk[i])
+          line += fmt::format(" 0x{:X}:{}", DeltaChunkOffset(i), by_chunk[i]);
+    }
     if (SettersPreciseOn())
       line += fmt::format("; precise setters (sa2_renut_setters_precise) {}, {} float constant groups changed "
                           "without a dirty bit this session",

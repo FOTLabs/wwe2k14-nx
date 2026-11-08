@@ -19,5 +19,8 @@ sa2_render_height_docked = 720
 asset_pack = false
 asset_pack_build = false
 
-# SA2's marks name the setters it hooks, which WWE does not have: on the PC the check turned them off a few seconds in.
-sa2_renut_setter_marks = false
+# The delta capture's marks (2026-11-08): WWE has none of SA2's setter hooks, so the dirty tags plus the chunks WWE writes
+# untagged (queued.cpp kWweUntagged, from a PC verify run: 0 misses in 211,994 checks) say what to compare. The precise
+# setters are SA2's hooks only.
+sa2_renut_setter_marks = true
+sa2_renut_setters_precise = false

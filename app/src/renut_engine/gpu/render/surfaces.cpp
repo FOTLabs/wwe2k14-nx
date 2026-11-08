@@ -183,12 +183,24 @@ void RetireTarget(HostSurface &surface) {
   Video::RetireLocked(std::move(surface.texture));
 }
 
+// wwe2k14 (2026-11-07, GPU time): at most this many samples for the game's multisampled targets (colour and depth
+// alike, so the pairs stay matched; same size). WWE 2K14 draws its main scene at 4x: 13.9 of 21 GPU ms a frame in a
+// multi-fighter match on the console. 0 = the game's own count; 1, 2 or 4 = the cap.
+REXCVAR_DEFINE_INT32(wwe2k14_msaa_max, 0, "WWE2K14",
+                     "Most samples for the game's multisampled render targets (0 = the game's count; 1, 2, 4)");
+
 plume::RenderSampleCounts SampleCount(u32 info_word) {
+  static const uint32_t cap = [] {
+    const int32_t n = REXCVAR_GET(wwe2k14_msaa_max);
+    return n <= 0 ? 4u : n >= 4 ? 4u : n >= 2 ? 2u : 1u;
+  }();
   switch ((info_word >> 16) & 3) {
   case 1:
-    return plume::RenderSampleCount::COUNT_2;
+    return cap >= 2 ? plume::RenderSampleCount::COUNT_2 : plume::RenderSampleCount::COUNT_1;
   case 2:
-    return plume::RenderSampleCount::COUNT_4;
+    return cap >= 4   ? plume::RenderSampleCount::COUNT_4
+           : cap >= 2 ? plume::RenderSampleCount::COUNT_2
+                      : plume::RenderSampleCount::COUNT_1;
   default:
     return plume::RenderSampleCount::COUNT_1;
   }
