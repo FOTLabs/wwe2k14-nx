@@ -76,6 +76,7 @@ set(SA2_SOURCES
     src/wwe2k14_stage_prof.cpp
     src/wwe2k14_pace_defer.cpp
     src/wwe2k14_group_balance.cpp
+    src/wwe2k14_helper_threads.cpp
     # Test builds: ends a stuck run by itself and logs every guest thread.
     src/wwe2k14_debug_watch.cpp
     # Stage 2: the native renderer (src/me, masseffect-nx's PM4-ring Vulkan renderer as adapted by banjo-nx). It

@@ -38,3 +38,8 @@ wwe2k14_pace_after_release = false  # 2026-11-08: console41 stuck on a loading s
 # Render task group table entry 4 (groups 24-26) recorded by the job worker, not main (wwe2k14_group_flip): PC
 # 2026-11-08 main ~2.0 -> ~1.55 ms of group work a frame, the worker ~1.1 -> ~1.4 (still done first); no hang, frames OK.
 wwe2k14_group_flip = ""  # "4" on console42: main cpu -0.8 ms but its job wait +0.7-0.9, frame no faster
+# Helper threads main waits on (rope, job worker, physics): their wake latency logged as [rope] (wwe2k14_rope_log),
+# and an optional priority boost above their 0x3B peers (wwe2k14_helper_boost = "rope,jobs,physics"; priority
+# wwe2k14_helper_priority, core mask wwe2k14_helper_mask = 0xE). A/B by this line alone, no rebuild.
+wwe2k14_rope_log = true
+wwe2k14_helper_boost = ""

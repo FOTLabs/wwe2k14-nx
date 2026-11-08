@@ -126,3 +126,15 @@ Conclusions:
   2.17 -> 2.86 / 2.49 -> 3.35 and frame 19.47 -> 19.92 / 21.71 -> 22.20: no gain. Main now waits for the worker at the
   job list's end: group 24's wait on the async object moved with it (and starts earlier), so the chain async object ->
   group 24 -> end of the task phase is the critical path wherever group 24 runs. Flip off again (toml).
+
+## Helper threads main waits on (2026-11-08)
+
+- Console41b main waits a frame (~19.5 ms): job pool B908 ~1.3 ms, rope ~0.9 (group 24, sub_825D0438), frame barrier
+  ~0.8, physics fork-join ~1.25 (sub_825047B0, sub_825051A8). Console42 swapped the rope wait for ~2 ms waiting on the
+  job worker (its CPU 3.1 -> 5 ms a frame).
+- The rope thread ("BaneRopeThread", XThreadA1404EA0, loop sub_824FAF10, simulation sub_826C82E0) is kicked ~40-90 us
+  (PC) before the task phase, needs ~0.4-0.6 ms PC / ~0.9 ms console CPU, and group 24 reaches its wait ~0.4-2 ms (PC)
+  into the phase: on console main should not wait for it at all if it ran on time.
+- All guest threads are priority 0x3B; cores 1-3 carry ~260 % of 0x3B load in gameplay, and Horizon preempts equal
+  priority only on a 10 ms tick: hypothesis, the helpers start late. wwe2k14_rope_log measures it on console (kick ->
+  rope start, phase start -> worker start); wwe2k14_helper_boost raises the helpers (0x3A, cores 1-3) for the A/B.
