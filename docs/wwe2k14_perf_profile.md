@@ -147,3 +147,20 @@ Conclusions:
 - Guest load in gameplay is ~3 cores (main 74 %, render thread 61 % pinned core 1 at 0x2C, D3D thread 47 %, a 31 %
   thread, physics 24 %, audio events 16 %, job worker 12 %, ~35 % of small ones): with cores 1-3 near full, priorities
   only move the waits around. The lever left is the total load (the render and D3D threads are the emulator's own).
+
+## Where the CPU goes in gameplay (console41b/42/43/43b profiles pooled, no new runs)
+
+- Main thread (~74 % of core 0; ~14 ms CPU a frame): flat. 35 % of its running samples in the D3D/engine draw submission
+  (0x82B90000-0x82C30000: sub_82C01FE0 and sub_82C04DF0 drive the command writers sub_82BB27D8 and siblings, ~4.5 us a
+  draw at ~1,100 draws), 12 % in the core library (jobs, sync, maths), the rest game code; 78 % in plain recompiled
+  code over ~190 functions, none above 2.4 %. No spin loops in the hot functions; the waits block (condition variable).
+- Main's CPU barely follows the CPU clock: console37 (1785 MHz) 13.1-15.4 ms a frame vs console38 (1581) 14.2-15.8 at
+  similar fps, ~0.5-1 ms for +13 % clock (compute-bound would be ~1.9). Memory 1331 -> 1600 MHz moved nothing either:
+  main is mostly memory latency bound, and its CPU rises when more threads run beside it (console43 -> 43b +0.5 ms).
+- Render thread (Renut, ~60 % of core 1 at 0x2C): draw replay. DrawStateLocked 19 % of its running leaf samples, the
+  QueueCapture lambda 14 %, PushFloatConstants 7 %, BindStreams 5 %, memmove 4 %, PrepareGeometry 4 %, FillTextures 4 %,
+  ConvertVertices 3 %; Present ~10 % inclusive.
+- D3D thread (~47 %): the game's command interpreter sub_82BB53D0 / sub_82BB5BE8 ~26 %, Renut's capture ~28 %
+  (CaptureDelta 13 %, memmove 9 %, Push 5 %); it waits on main 5-8 ms a frame (not the critical path).
+- The four cores run ~340-360 % in gameplay. Main's frame = ~14 ms of mostly memory-bound CPU + ~5 ms of waits on
+  helpers that start late on full cores. Moving work or priorities shifts time between the two (console42, 43b).
