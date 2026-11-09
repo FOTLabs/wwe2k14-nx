@@ -24,8 +24,16 @@
 #include <rex/ui/keybinds.h>
 #include <rex/ui/ui_event.h>
 #include <rex/ui/virtual_key.h>
+#include <rex/input/rumble_shaper.h>
+
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <mutex>
 
 #include <switch.h>
+
+REXCVAR_DECLARE(bool, input_rumble);  // input_system.cpp
 
 // Face buttons. By position (the default since 2026-10-07, the user's choice): as on the Xbox 360 pad the game was
 // made for, the bottom button (B on Switch controllers) acts as A, the right one (A) as B, the left one (Y) as X and
@@ -385,43 +393,278 @@ struct SwitchInputDriver::Slot {
   RepeatState repeat_state = RepeatState::kIdle;
   uint8_t repeat_index = 0;
   uint32_t repeat_time = 0;
+};
 
-  // Vibration devices are initialized for one controller layout; redone only
-  // when the attached layout changes.
-  HidNpadIdType vibration_npad_id = HidNpadIdType_No1;
-  uint32_t vibration_style = 0;
-  int vibration_count = 0;
-  std::array<HidVibrationDeviceHandle, 2> vibration_handles{};
-  // The last value sent to the controller. Stack sampling put 5.8 % of the thread that prepares
-  // each frame inside SetState: the game calls XInputSetState very often, and every call ended
-  // in hidSendVibrationValues, an IPC request that blocks the thread. With vibration off
-  // (input_rumble = false) it kept sending "zero" over and over. If the requested value is
-  // the same as the controller already has, nothing is sent: the controller is already in that
-  // state.
-  bool vibration_sent = false;
-  uint16_t vibration_left = 0;
-  uint16_t vibration_right = 0;
+// HD rumble. Stack sampling put 5.8 % of the thread that prepares each frame inside SetState when every
+// XInputSetState ended in hidSendVibrationValues, an IPC request that blocks the calling thread. Now the guest call
+// only stores the motor values (atomics) and this thread, ticking every kTickMs while anything rumbles, shapes them
+// (rumble_shaper.h) and sends only when the shaped value changes. It sleeps on a condition variable while every pad
+// is still, so it costs nothing outside rumble.
+//
+// It stops a pad:
+// - when the game sets zero (after the short release),
+// - when the game has not set vibration for input_rumble_hold_ms (a stall, or a pause that stops pad updates),
+// - when input_rumble is turned off, or the SDK's own menus / dialogs take the input (is_active),
+// - at once when the application leaves focus (HOME menu, sleep, an applet over it), with no release,
+// - at exit, in the driver's destructor (thread stopped first, then silence sent to every device it set up).
+struct SwitchInputDriver::Rumble {
+  static constexpr uint32_t kTickMs = 8;
+  static constexpr uint32_t kIdleWaitMs = 250;
+
+  // One per slot: written by the guest thread (SetDeviceVibration), read by the rumble thread.
+  struct Request {
+    std::atomic<uint32_t> motors{0};  // left << 16 | right, as last set
+    std::atomic<uint32_t> peaks{0};   // highest left / right set since the thread last looked
+    std::atomic<uint64_t> last_call_tick{0};
+    std::atomic<uint32_t> calls{0};
+    std::atomic<bool> used{false};    // the game has asked this pad for vibration at least once
+  };
+  // One per slot, the rumble thread's own (and the destructor's, once the thread has stopped).
+  struct Device {
+    HidNpadIdType npad_id = HidNpadIdType_No1;
+    uint32_t style = 0;
+    int count = 0;
+    std::array<HidVibrationDeviceHandle, 2> handles{};
+    rex::input::RumbleShaper shaper;
+    rex::input::RumbleFrame sent;
+    bool sent_valid = false;
+  };
+
+  std::array<Request, kSlotCount> requests;
+  std::array<Device, kSlotCount> devices;
+  ::Thread thread{};
+  bool thread_created = false;
+  std::atomic<bool> stop{false};
+  std::atomic<bool> sleeping{false};
+  std::mutex wake_mutex;
+  std::condition_variable wake;
+  int core = -1;
+
+  // After the guest stored a request. The fences pair with the one before the thread's wait: either the thread sees
+  // the new peaks and does not wait, or this sees it sleeping and wakes it.
+  void Wake() {
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    if (sleeping.load(std::memory_order_relaxed)) {
+      std::lock_guard<std::mutex> lock(wake_mutex);
+      wake.notify_one();
+    }
+  }
+
+  // Which layout is attached to the device's npad id, and its vibration handles. Returns true when they were set up
+  // again (a controller attached or changed): it must be sent the current value.
+  bool Refresh(Device& d) {
+    const uint32_t attached = hidGetNpadStyleSet(d.npad_id);
+    uint32_t style = 0;
+    int count = 0;
+    if (d.npad_id == HidNpadIdType_Handheld) {
+      if (attached & HidNpadStyleTag_NpadHandheld) {
+        style = HidNpadStyleTag_NpadHandheld;
+        count = 2;
+      }
+    } else if (attached & HidNpadStyleTag_NpadFullKey) {
+      style = HidNpadStyleTag_NpadFullKey;
+      count = 2;
+    } else if (attached & HidNpadStyleTag_NpadJoyDual) {
+      style = HidNpadStyleTag_NpadJoyDual;
+      count = 2;
+    } else if (attached & HidNpadStyleTag_NpadJoyLeft) {
+      style = HidNpadStyleTag_NpadJoyLeft;
+      count = 1;
+    } else if (attached & HidNpadStyleTag_NpadJoyRight) {
+      style = HidNpadStyleTag_NpadJoyRight;
+      count = 1;
+    }
+    if (style == d.style) {
+      return false;  // unchanged (a failed set-up is not retried until the layout changes)
+    }
+    d.style = style;
+    d.count = 0;
+    d.sent_valid = false;
+    if (!style) {
+      return false;
+    }
+    const Result rc = hidInitializeVibrationDevices(d.handles.data(), count, d.npad_id,
+                                                    static_cast<HidNpadStyleTag>(style));
+    if (R_FAILED(rc)) {
+      REXLOG_WARN("Rumble: hidInitializeVibrationDevices npad {} style {:#x} failed: 0x{:08X}", int(d.npad_id),
+                  style, rc);
+      return false;
+    }
+    d.count = count;
+    REXLOG_INFO("Rumble: npad {} style {:#x}, {} actuator(s)", int(d.npad_id), style, count);
+    return true;
+  }
+
+  static HidVibrationValue ToHid(const rex::input::RumbleValue& v) {
+    HidVibrationValue out{};
+    out.amp_low = v.amp_low;
+    out.freq_low = v.freq_low;
+    out.amp_high = v.amp_high;
+    out.freq_high = v.freq_high;
+    return out;
+  }
+
+  static bool Send(Device& d, const rex::input::RumbleFrame& frame) {
+    if (!d.count) {
+      return true;
+    }
+    std::array<HidVibrationValue, 2> values{};
+    if (d.count == 2) {
+      // Handheld, Joy-Con pair and Pro Controller: [0] is the left actuator, [1] the right one.
+      values[0] = ToHid(frame.hand[0]);
+      values[1] = ToHid(frame.hand[1]);
+    } else {
+      values[0] = ToHid(frame.single);
+    }
+    return R_SUCCEEDED(hidSendVibrationValues(d.handles.data(), values.data(), d.count));
+  }
+
+  void Main() {
+    const uint64_t tick_hz = armGetSystemTickFreq();
+    uint64_t last_tick = armGetSystemTick();
+    bool logged_failure = false;
+    // One line, a few seconds after the game first rumbles: how often it sets vibration, which decides whether
+    // input_rumble_hold_ms can ever cut a held rumble short (a game that only calls on changes holds for longer).
+    uint64_t rate_start = 0;
+    bool rate_logged = false;
+    while (!stop.load(std::memory_order_acquire)) {
+      const uint64_t now = armGetSystemTick();
+      const float dt_ms = float(double(now - last_tick) * 1000.0 / double(tick_hz));
+      last_tick = now;
+      const bool focused = appletGetFocusState() == AppletFocusState_InFocus;
+      const bool enabled = REXCVAR_GET(input_rumble);
+      const rex::input::RumbleTuning tuning = rex::input::RumbleTuningFromCvars();
+      const uint32_t hold_ms = rex::input::RumbleHoldMs();
+      bool busy = false;
+      for (size_t i = 0; i < kSlotCount; ++i) {
+        Request& r = requests[i];
+        Device& d = devices[i];
+        if (!r.used.load(std::memory_order_acquire)) {
+          continue;
+        }
+        const uint32_t motors = r.motors.load(std::memory_order_relaxed);
+        const uint32_t peaks = r.peaks.exchange(0, std::memory_order_relaxed);
+        const uint64_t last_call = r.last_call_tick.load(std::memory_order_relaxed);
+        const bool stale = hold_ms && now > last_call && (now - last_call) * 1000 / tick_hz > hold_ms;
+        if (!focused || !enabled) {
+          d.shaper.Reset();  // out of focus or turned off: stop at once, no release
+        } else if (stale) {
+          d.shaper.Step(0, 0, 0, 0, dt_ms, tuning);  // released like a zero from the game
+        } else {
+          d.shaper.Step(uint16_t(motors >> 16), uint16_t(motors), uint16_t(peaks >> 16), uint16_t(peaks), dt_ms,
+                        tuning);
+        }
+        if (!rate_logged && motors) {
+          if (!rate_start) {
+            rate_start = now;
+            r.calls.store(0, std::memory_order_relaxed);
+          } else if ((now - rate_start) >= tick_hz * 3) {
+            rate_logged = true;
+            REXLOG_INFO("Rumble: the game set vibration {} times in 3 s (slot {}); thread on core {}",
+                        r.calls.load(std::memory_order_relaxed), i, core);
+          }
+        }
+        const bool reinit = Refresh(d);
+        const rex::input::RumbleFrame frame = d.shaper.Output(tuning);
+        // Out of focus the shaper is reset, so silence is sent once (the system should already ignore an unfocused
+        // application's vibration); back in focus the first value sent is the current one.
+        if (d.count &&(reinit || !d.sent_valid || frame != d.sent)) {
+          if (Send(d, frame)) {
+            d.sent = frame;
+            d.sent_valid = true;
+          } else {
+            d.sent_valid = false;  // retried on the next tick
+            if (!logged_failure) {
+              logged_failure = true;
+              REXLOG_WARN("Rumble: hidSendVibrationValues failed (npad {})", int(d.npad_id));
+            }
+          }
+        }
+        if (!d.shaper.idle() || (motors && focused && enabled && !stale) || (d.count && !d.sent_valid)) {
+          busy = true;
+        }
+      }
+      if (busy) {
+        svcSleepThread(int64_t(kTickMs) * 1000000);
+      } else {
+        // Every pad still and told so: wait for the game to set vibration again (or a periodic look, which also
+        // picks up a controller swap and focus changes).
+        std::unique_lock<std::mutex> lock(wake_mutex);
+        sleeping.store(true, std::memory_order_relaxed);
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        bool pending = stop.load(std::memory_order_relaxed);
+        for (const Request& r : requests) {
+          pending = pending || r.peaks.load(std::memory_order_relaxed) != 0;
+        }
+        if (!pending) {
+          wake.wait_for(lock, std::chrono::milliseconds(kIdleWaitMs));
+        }
+        sleeping.store(false, std::memory_order_release);
+        last_tick = armGetSystemTick();  // no catch-up step after a long wait
+      }
+    }
+  }
+
+  // Called once the thread has stopped (or never ran): silence to every device that was set up.
+  void Silence() {
+    for (Device& d : devices) {
+      if (d.count) {
+        Send(d, rex::input::RumbleFrame{});
+      }
+    }
+  }
 };
 
 SwitchInputDriver::SwitchInputDriver(rex::ui::Window* window, size_t window_z_order)
     : InputDriver(window, window_z_order) {}
 
 SwitchInputDriver::~SwitchInputDriver() {
-  if (!initialized_) {
+  if (!initialized_ || !rumble_) {
     return;
   }
-  // XInput vibration holds until changed, so a pad left rumbling would keep
-  // rumbling after the process exits.
-  std::lock_guard<std::mutex> lock(mutex_);
-  for (auto& slot : slots_) {
-    if (slot && slot->vibration_count) {
-      std::array<HidVibrationValue, 2> stop{};
-      for (auto& value : stop) {
-        value.freq_low = 160.0f;
-        value.freq_high = 320.0f;
-      }
-      hidSendVibrationValues(slot->vibration_handles.data(), stop.data(), slot->vibration_count);
+  // XInput vibration holds until changed, so a pad left rumbling would keep rumbling after the process exits. The
+  // thread stops first, so nothing sends after the silence.
+  rumble_->stop.store(true, std::memory_order_release);
+  {
+    std::lock_guard<std::mutex> lock(rumble_->wake_mutex);
+    rumble_->wake.notify_one();
+  }
+  if (rumble_->thread_created) {
+    threadWaitForExit(&rumble_->thread);
+    threadClose(&rumble_->thread);
+  }
+  rumble_->Silence();
+}
+
+void SwitchInputDriver::StartRumble() {
+  // mutex_ held. The thread is light (a few microseconds a tick, the HID IPC waits rather than spins), so it runs
+  // above the game's threads to keep hits on time, on the last core this process has: the frame's critical path
+  // runs on the others.
+  rumble_ = std::make_unique<Rumble>();
+  static constexpr std::array<HidNpadIdType, kSlotCount> kNpadIds = {
+      HidNpadIdType_Handheld, HidNpadIdType_No1, HidNpadIdType_No2, HidNpadIdType_No3, HidNpadIdType_No4};
+  for (size_t i = 0; i < kSlotCount; ++i) {
+    rumble_->devices[i].npad_id = kNpadIds[i];
+  }
+  u64 core_mask = 0;
+  svcGetInfo(&core_mask, InfoType_CoreMask, CUR_PROCESS_HANDLE, 0);
+  rumble_->core = (core_mask & 8u) ? 3 : 2;
+  Rumble* rumble = rumble_.get();
+  Result rc = threadCreate(
+      &rumble->thread, [](void* arg) { static_cast<Rumble*>(arg)->Main(); }, rumble, nullptr, 32 * 1024,
+      0x2C, rumble->core);
+  if (R_SUCCEEDED(rc)) {
+    rc = threadStart(&rumble->thread);
+    if (R_SUCCEEDED(rc)) {
+      rumble->thread_created = true;
+    } else {
+      threadClose(&rumble->thread);  // never started: nothing to wait for
     }
+  }
+  if (R_FAILED(rc)) {
+    REXLOG_ERROR("Rumble: thread start failed: 0x{:08X}", rc);
+  } else {
+    REXLOG_INFO("Rumble: thread started on core {}", rumble->core);
   }
 }
 
@@ -572,7 +815,9 @@ void SwitchInputDriver::Poll(size_t index) {
       slot.state_changed = true;
       slot.key_buttons = 0;
       slot.repeat_state = RepeatState::kIdle;
-      slot.vibration_count = 0;
+      if (rumble_) {
+        rumble_->requests[index].motors.store(0, std::memory_order_relaxed);  // a new pad starts still
+      }
     } else {
       slot.id = DeviceId::kInvalid;
     }
@@ -871,70 +1116,36 @@ X_RESULT SwitchInputDriver::SetDeviceVibration(DeviceId id, X_INPUT_VIBRATION* v
     return X_ERROR_DEVICE_NOT_CONNECTED;
   }
 
-  HidNpadIdType npad_id = slot->npad_id;
-  uint32_t style = 0;
-  int count = 0;
-  if (slot->npad_id == HidNpadIdType_Handheld) {
-    style = HidNpadStyleTag_NpadHandheld;
-    count = 2;
-  } else {
-    const uint32_t attached = hidGetNpadStyleSet(npad_id);
-    if (attached & HidNpadStyleTag_NpadFullKey) {
-      style = HidNpadStyleTag_NpadFullKey;
-      count = 2;
-    } else if (attached & HidNpadStyleTag_NpadJoyDual) {
-      style = HidNpadStyleTag_NpadJoyDual;
-      count = 2;
-    } else if (attached & HidNpadStyleTag_NpadJoyLeft) {
-      style = HidNpadStyleTag_NpadJoyLeft;
-      count = 1;
-    } else if (attached & HidNpadStyleTag_NpadJoyRight) {
-      style = HidNpadStyleTag_NpadJoyRight;
-      count = 1;
-    } else {
-      // Nothing that can rumble.
-      return X_ERROR_SUCCESS;
+  // Only stored here; the rumble thread shapes and sends it (see Rumble). XInput's left motor is the heavy
+  // low-frequency one, the right motor the light high-frequency one. While the SDK's menus or dialogs have the input
+  // the pads are told zero, as their buttons read unpressed.
+  uint16_t left = uint16_t(vibration->left_motor_speed);
+  uint16_t right = uint16_t(vibration->right_motor_speed);
+  if (!is_active()) {
+    left = right = 0;
+  }
+  const size_t index = static_cast<uint64_t>(id) & 0xFF;
+  if (!rumble_) {
+    if (!(left | right)) {
+      return X_ERROR_SUCCESS;  // no thread until the first real vibration
     }
+    StartRumble();
   }
-
-  if (!slot->vibration_count || slot->vibration_npad_id != npad_id ||
-      slot->vibration_style != style) {
-    Result rc = hidInitializeVibrationDevices(slot->vibration_handles.data(), count, npad_id,
-                                              static_cast<HidNpadStyleTag>(style));
-    if (R_FAILED(rc)) {
-      slot->vibration_count = 0;
-      return X_ERROR_FUNCTION_FAILED;
-    }
-    slot->vibration_npad_id = npad_id;
-    slot->vibration_style = style;
-    slot->vibration_count = count;
-    slot->vibration_sent = false;  // new or reassigned controller: it needs the state sent
+  Rumble::Request& r = rumble_->requests[index];
+  r.motors.store((uint32_t(left) << 16) | right, std::memory_order_relaxed);
+  // Highest value per motor since the thread last looked, so a pulse shorter than its tick is still felt.
+  uint32_t peaks = r.peaks.load(std::memory_order_relaxed);
+  uint32_t merged;
+  do {
+    merged = (std::max(peaks >> 16, uint32_t(left)) << 16) | std::max(peaks & 0xFFFFu, uint32_t(right));
+  } while (merged != peaks &&
+           !r.peaks.compare_exchange_weak(peaks, merged, std::memory_order_relaxed));
+  r.last_call_tick.store(armGetSystemTick(), std::memory_order_relaxed);
+  r.calls.fetch_add(1, std::memory_order_relaxed);
+  if (left | right) {
+    r.used.store(true, std::memory_order_release);
+    rumble_->Wake();
   }
-
-  // See the vibration_sent comment in Slot: same value as the last one sent, nothing to do.
-  const uint16_t left = uint16_t(vibration->left_motor_speed);
-  const uint16_t right = uint16_t(vibration->right_motor_speed);
-  if (slot->vibration_sent && slot->vibration_left == left &&
-      slot->vibration_right == right) {
-    return X_ERROR_SUCCESS;
-  }
-
-  // XInput's left motor is the heavy low-frequency one, the right motor the
-  // light high-frequency one.
-  HidVibrationValue value{};
-  value.amp_low = float(uint16_t(vibration->left_motor_speed)) / 65535.0f;
-  value.freq_low = 160.0f;
-  value.amp_high = float(uint16_t(vibration->right_motor_speed)) / 65535.0f;
-  value.freq_high = 320.0f;
-  std::array<HidVibrationValue, 2> values = {value, value};
-  if (R_FAILED(hidSendVibrationValues(slot->vibration_handles.data(), values.data(),
-                                      slot->vibration_count))) {
-    slot->vibration_sent = false;  // retried on the next call
-    return X_ERROR_FUNCTION_FAILED;
-  }
-  slot->vibration_sent = true;
-  slot->vibration_left = left;
-  slot->vibration_right = right;
   return X_ERROR_SUCCESS;
 }
 

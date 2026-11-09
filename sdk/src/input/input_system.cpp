@@ -24,6 +24,7 @@
 #include <rex/input/input_driver.h>
 #include <rex/input/input_system.h>
 #include <rex/input/read_hook.h>  // sa2-nx (2026-10-20)
+#include <rex/input/rumble_shaper.h>
 #include <rex/input/mnk/mnk_input_driver.h>
 #include <rex/input/nop/nop_input_driver.h>
 #if REX_PLATFORM_SWITCH
@@ -55,7 +56,54 @@ REXCVAR_DEFINE_STRING(input_script, "", "Input",
 REXCVAR_DEFINE_BOOL(input_rumble, false, "Input",
                     "Controller vibration (off by default: controllers only get "
                     "zero vibration). true = the game's vibration");
+// HD rumble shaping (rex/input/rumble_shaper.h; used by the Switch driver). Percentages and Hz, all hot-reloadable.
+REXCVAR_DEFINE_INT32(input_rumble_strength, 70, "Input", "Rumble strength, percent (0-100)");
+REXCVAR_DEFINE_INT32(input_rumble_low_hz, 160, "Input",
+                     "Heavy (left) motor: low-band pitch in Hz when soft (41-626)");
+REXCVAR_DEFINE_INT32(input_rumble_low_hz_hit, 115, "Input",
+                     "Heavy (left) motor: low-band pitch in Hz at full strength (a deeper thump)");
+REXCVAR_DEFINE_INT32(input_rumble_high_hz, 320, "Input",
+                     "Light (right) motor: high-band pitch in Hz when soft (82-1252)");
+REXCVAR_DEFINE_INT32(input_rumble_high_hz_hit, 420, "Input",
+                     "Light (right) motor: high-band pitch in Hz at full strength (brighter)");
+REXCVAR_DEFINE_INT32(input_rumble_blend, 20, "Input",
+                     "Percent of each motor also played in the other band (heavy adds edge, light adds body)");
+REXCVAR_DEFINE_INT32(input_rumble_other_hand, 60, "Input",
+                     "Percent of the heavy motor felt in the right hand and the light motor in the left (100 = same "
+                     "in both hands)");
+REXCVAR_DEFINE_INT32(input_rumble_kick, 60, "Input",
+                     "Extra strength on each rise, percent of the rise (hits and slams land harder; 0 = off)");
+REXCVAR_DEFINE_INT32(input_rumble_kick_ms, 70, "Input", "How fast the kick fades, ms (time constant)");
+REXCVAR_DEFINE_INT32(input_rumble_sustain, 75, "Input",
+                     "Held rumble level relative to a hit, percent (lower = long rumbles buzz less)");
+REXCVAR_DEFINE_INT32(input_rumble_release_ms, 40, "Input",
+                     "Fall time when the game lowers a motor, ms (0 = cut at once)");
+REXCVAR_DEFINE_INT32(input_rumble_hold_ms, 1000, "Input",
+                     "Let a motor go after this long without the game setting vibration, ms (a stall or a pause that "
+                     "stops the game's pad updates). 0 = hold until changed, as XInput does");
 namespace rex::input {
+
+RumbleTuning RumbleTuningFromCvars() {
+  auto pct = [](int32_t v) { return float(std::clamp(v, 0, 100)) / 100.0f; };
+  auto ms = [](int32_t v) { return float(std::clamp(v, 0, 2000)); };
+  RumbleTuning t;
+  t.strength = pct(REXCVAR_GET(input_rumble_strength));
+  t.low_hz = float(std::clamp(REXCVAR_GET(input_rumble_low_hz), 41, 626));
+  t.low_hz_hit = float(std::clamp(REXCVAR_GET(input_rumble_low_hz_hit), 41, 626));
+  t.high_hz = float(std::clamp(REXCVAR_GET(input_rumble_high_hz), 82, 1252));
+  t.high_hz_hit = float(std::clamp(REXCVAR_GET(input_rumble_high_hz_hit), 82, 1252));
+  t.blend = pct(REXCVAR_GET(input_rumble_blend));
+  t.other_hand = pct(REXCVAR_GET(input_rumble_other_hand));
+  t.kick = pct(REXCVAR_GET(input_rumble_kick));
+  t.kick_ms = ms(REXCVAR_GET(input_rumble_kick_ms));
+  t.sustain = pct(REXCVAR_GET(input_rumble_sustain));
+  t.release_ms = ms(REXCVAR_GET(input_rumble_release_ms));
+  return t;
+}
+
+uint32_t RumbleHoldMs() {
+  return uint32_t(std::clamp(REXCVAR_GET(input_rumble_hold_ms), 0, 60000));
+}
 
 namespace {
 
