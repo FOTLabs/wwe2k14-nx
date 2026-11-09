@@ -203,14 +203,14 @@ Run-to-run caveat: different matches, heavy draw counts differ 6 %.
 
 | section | ms | draws/frame |
 |---|---|---|
-| main scene 1280x720 colour+depth (4x MSAA) | 12.48 | 596 |
+| main scene 1280x720 colour+depth (RGBA8 + D32F_S8, at most 2x MSAA in matches, see below) | 12.48 | 596 |
 | 512x512 colour+depth | 2.50 | 316 |
 | resolves + colour copies + depth resolves | 2.41 | |
 | present and overlays | 0.76 | |
 | 320x180 colour+depth | 0.61 | 2 |
 | rest | ~0.5 | |
 
-The stage fit says the same: GPU 15.2 ms fixed + 1.67 us a draw. The cost is per pixel (shading and 4x MSAA traffic
+The stage fit says the same: GPU 15.2 ms fixed + 1.67 us a draw. The cost is per pixel (shading and multisample traffic
 of the main scene), not per draw. Not a tile replay: BeginTiling makes one target covering all tiles and the scene
 is drawn once. Resolve mip levels are already drawn into the levels (sa2_renut_direct_resolve_mips), ~0 ms.
 
@@ -244,6 +244,13 @@ translation of the same guest shader:
 
 His gains were against his SDK translator's output; Renut's translation plus glsl_opt is already tighter on Maxwell for
 the heavy materials, and the materials covering most pixels (crowd, arena) are ~30 instructions either way. Porting
-them would not pay. The main scene's 12.5 ms is therefore mostly fill and bandwidth (4x MSAA, float depth
+them would not pay. The main scene's 12.5 ms is therefore mostly fill and bandwidth (multisampling, float depth
 D32F_S8 for the D24FS8 scene depth, overdraw, alpha-tested crowd), not shader arithmetic: to be split by
 banjo_renut_diag_gpu_shaders (per pixel shader and blending inside the 1280x720 pass).
+
+Correction (2026-11-09, from console46's logs): the match's main scene is not 4x. Its colour is R8G8B8A8_UNORM (no
+cheaper exact format) and depth D32_FLOAT_S8_UINT, 8 bytes a sample (linear-draw key: fmt 20, depth fmt 33). The
+memory report counts width x height x bytes x samples; in match phases all 22-23 targets total 27-29 MB, while a
+1280x720 4x scene alone would be 42 MB (28 depth + 14 colour). So matches draw it at 2x (21 MB) or 1x; the
+64-72 MB phases are menus and entrances, where 4x does appear (linear-draw samples 4). wwe2k14_msaa_max = 1 would
+save less in matches than a 4x estimate suggests.
