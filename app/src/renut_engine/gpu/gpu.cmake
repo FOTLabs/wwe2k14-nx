@@ -275,6 +275,7 @@ function(renut_gpu_setup TARGET)
         ${RENUT_GPU_DIR}/render/shader_library.cpp
         ${RENUT_GPU_DIR}/render/surfaces.cpp
         ${RENUT_GPU_DIR}/render/texture_layout.cpp
+        ${RENUT_GPU_DIR}/render/texture_replace.cpp
         ${RENUT_GPU_DIR}/render/textures.cpp
         ${RENUT_GPU_DIR}/render/upload_ring.cpp
         ${RENUT_GPU_DIR}/render/vertex_format.cpp)
