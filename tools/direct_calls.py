@@ -57,7 +57,9 @@ def hooked():
             if os.path.join('src', 'renut_engine') in path:
                 # sa2-nx (2026-10-20): Renut's renderer (app/src/renut_engine) names N&B's addresses in constants and
                 # in files the build leaves out; only its hook macros at SA2's addresses hook (BANJO_RENUT_HOOK*).
-                for m in re.findall(r'BANJO_RENUT_HOOK[A-Z_]*\(sub_([0-9A-Fa-f]{8})', CodeOnly(text)):
+                # wwe2k14 (2026-11-09): its own hook macros (WWE_RENUT_HOOK_TIMED, ..._RAW_TIMED) and a plain REX_FUNC
+                # definition (the D3DDevice_Swap hook) hook too: missed, the optimised build called past them.
+                for m in re.findall(r'(?:(?:BANJO|WWE)_RENUT_HOOK[A-Z_]*|REX_FUNC)\(sub_([0-9A-Fa-f]{8})', CodeOnly(text)):
                     names.add('sub_' + m.upper())
                 continue
             if path.endswith(CODE_SUFFIXES):
@@ -68,7 +70,7 @@ def hooked():
                 # functions on the weak alias (not inlinable).
                 text = re.sub(r'(?m)(^|[ \t])#[^\n]*', ' ', text)
                 text = re.sub(r'non_argument_as_local_keep\s*=\s*\[.*?\]', ' ', text, flags=re.S)
-            for m in re.findall(r'(?<![0-9A-Fa-f])(82[0-9A-Fa-f]{6})(?![0-9A-Fa-f])', text):
+            for m in re.findall(r'(?<![0-9A-Fa-f])(8[23][0-9A-Fa-f]{6})(?![0-9A-Fa-f])', text):
                 names.add('sub_' + m.upper())
     return names
 

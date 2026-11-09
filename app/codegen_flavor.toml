@@ -1,2 +1,20 @@
-# classic codegen: no extra options (tools\codegen.ps1 -Flavor classic writes this file; -Flavor optimised
-# copies perf_overrides.toml here). Included by sa2_manifest.toml.
+# optimised codegen: written by tools\codegen.ps1 -Flavor optimised from perf_overrides.toml.
+# WWE 2K14: the optimised flavour (tools/codegen.ps1 -Flavor optimised). Only keys that need no per-game audit. Not yet:
+# non_volatile_as_local, elide_lr_stores, non_argument_as_local (Jarrodfeng's non_argument_as_local run hung at boot),
+# each after tools/read_before_write.py --noreturn=83438A50 and tools/non_argument_audit.py on this game.
+cr_as_local = true
+ctr_as_local = true
+xer_as_local = true
+reserved_as_local = true
+skip_msr = true
+dform_disp_split = true
+fctiwz_inline = true
+fcti_inline = true
+dcbt_prefetch = true
+rotate_word_shifts = true
+fp_compares_modeless = true
+fp_mode_lookahead = true
+fp_copy_pairs = true
+fp_copy_forwarding = true
+div_inline = true
+fp_moves_modeless = true
