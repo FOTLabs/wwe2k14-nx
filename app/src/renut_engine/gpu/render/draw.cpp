@@ -60,6 +60,12 @@ REXCVAR_DEFINE_BOOL(banjo_renut_diag_no_stream_convert, false, "Banjo/Renut",
 // banjo-nx (2026-10-17, a diagnostic for the depth of field that banjo_gpu_blend_skip breaks): pixel shaders (their
 // 16-digit hashes, comma separated) left out of the blend skip.
 REXCVAR_DECLARE(int32_t, wwe2k14_bind_log);  // render/textures.cpp
+// wwe2k14 (2026-11-09): off: entrances and the post-match screen (the 4x 1280x736 scene, the only multisampled
+// colour resolves WWE 2K14 makes) came out black on the console through DrawResolveMS; the 2D engine's blit
+// (resolveTextureRegion) renders them. Cause in the drawn path not found yet.
+REXCVAR_DEFINE_BOOL(wwe2k14_draw_resolve_ms, false, "WWE2K14",
+                    "Multisampled colour resolves drawn (DrawResolveMS) instead of blitted, deko3d (black on the "
+                    "console: entrances, 2026-11-09)");
 REXCVAR_DEFINE_STRING(wwe2k14_const_dump_ps, "", "WWE2K14",
                       "Pixel shader hashes (hex, comma-separated): each distinct set of their draws' float constants "
                       "is logged once ([constfull], the non-zero VS and PS registers), up to 24 a shader: material "
@@ -6363,8 +6369,8 @@ void ResolveStateLocked(const u8 *device_state, u32 flags, const ClearRect *sour
                   plume::RenderTextureCopyLocation::Subresource(staging->texture.get()), host_x,
                   host_y, z, &box);
             }
-          } else if (IsDeko3D() && banjo::renut_gpu::DrawResolvesOn() && slice == 0 && z == 0 &&
-                     DrawResolveMS(surface, dest, rect, host_x, host_y)) {
+          } else if (IsDeko3D() && banjo::renut_gpu::DrawResolvesOn() && REXCVAR_GET(wwe2k14_draw_resolve_ms) &&
+                     slice == 0 && z == 0 && DrawResolveMS(surface, dest, rect, host_x, host_y)) {
             // wwe2k14 (2026-11-06): drawn, not blitted (deko3d).
           } else {
             TransitionSurfaceLocked(surface, plume::RenderTextureLayout::RESOLVE_SOURCE);
