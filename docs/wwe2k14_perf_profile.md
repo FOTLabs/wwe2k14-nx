@@ -164,3 +164,9 @@ Conclusions:
   (CaptureDelta 13 %, memmove 9 %, Push 5 %); it waits on main 5-8 ms a frame (not the critical path).
 - The four cores run ~340-360 % in gameplay. Main's frame = ~14 ms of mostly memory-bound CPU + ~5 ms of waits on
   helpers that start late on full cores. Moving work or priorities shifts time between the two (console42, 43b).
+- Console44 (wwe2k14_main_priority = 58, 0x3A, else as console43): main wakes 0.13-0.21 ms after the rope's end
+  (was 0.56-0.83) and main other 1.79 -> 0.48 ms, but the light threads lost core 0: rope kick->start 1.0-1.5 ->
+  1.5-1.9 ms, job worker start 2.0-2.6 -> 2.9-3.2 ms, its run 2.8-3.2 -> 3.8-4.5; main wait jobs 1.79 -> 2.37, wait d3d
+  0.59 -> 0.87, main cpu 15.01 -> 15.35. Frame at 1,100 draws 20.07 -> 20.01: no gain. Off (default 0).
+- Three scheduling experiments (console42 group flip, 43b helper boost, 44 main priority) each removed the time they
+  targeted and moved the same amount elsewhere: with ~3.5 of 4 cores busy, placement and priority are zero-sum.
