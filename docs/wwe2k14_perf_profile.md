@@ -181,3 +181,18 @@ Conclusions:
 Main CPU -2.4 to -2.5 ms (-17 %); the frame -0.4 (medium) / -1.1 (heavy). Main now waits on the D3D thread, whose
 vblank pacer sleeps more (frames that finish before the refresh are held to it). Heavy frames are bounded by the render
 thread (~18 ms busy). NRO 116 -> 87 MB. Next: PGO retrained on this codegen; the render thread's replay cost.
+
+## Optimised codegen + PGO retrained on it (console46, 2026-11-09; against console45, same code without PGO)
+
+Profile: one instrumented session on the console (a normal match and a longer multi-man match), merged into pgo_wwe
+(the classic-codegen profile kept as pgo_wwe_classic). No missing-profile warnings at the build. NRO 87 -> 94 MB.
+
+| bucket | draws | frame | main cpu | render busy | gpu | d3d pace sleep |
+|---|---|---|---|---|---|---|
+| medium (<=1200) | 867 / 860 | 19.06 -> 17.98 | 11.65 -> 10.74 | 12.15 -> 10.52 | 15.73 -> 16.62 | 2.55 -> 1.71 |
+| heavy (>1200) | 1858 / 1745 | 20.63 -> 20.37 | 12.32 -> 11.55 | 18.01 -> 14.95 | 17.58 -> 18.13 | 0.77 -> 0.86 |
+
+Fit (fixed ms + us a draw): frame 17.43 + 1.84 -> 15.66 + 2.71; at 860 draws -1.0 ms, at 1800 draws -0.2 ms. PGO
+cut main CPU ~0.8 ms and the render thread 1.6 (medium) to 3.1 ms (heavy). Heavy frames no longer follow the render
+thread: GPU time (~18 ms) is now the closest bound there. Medium frames are 18 ms against a 16.67 budget.
+Run-to-run caveat: different matches, heavy draw counts differ 6 %.
