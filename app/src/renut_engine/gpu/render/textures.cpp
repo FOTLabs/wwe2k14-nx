@@ -23,6 +23,7 @@
 #include "renut_engine/gpu/log.h"
 #include "renut_engine/gpu/render/draw.h"
 #include "renut_engine/gpu/render/graphics_options.h"
+#include "renut_engine/gpu/render/texture_replace.h"
 #include "renut_engine/gpu/backend/video.h"
 
 #include <rex/cvar.h>
@@ -470,7 +471,15 @@ struct PendingFill {
   uint8_t *dst;
   uint32_t row_pitch, slice_pitch;
   int dump = -1;  // wwe2k14_tex_dump: the upload's number, when this fill is the one dumped
+  uint32_t width = 0, height = 0, level = 0, slice = 0;  // the texture's guest size, and what this fill is of it
 };
+
+// Built-in replacements and wwe2k14_tex_dump_dds (render/texture_replace.cpp), once the fill has its staging.
+void ReplaceFill(const PendingFill &f) {
+  if (TextureReplaceActive())
+    ReplaceTextureFill(f.info, f.fetch, f.width, f.height, f.level, f.slice, f.blocks_w, f.blocks_h, f.dst,
+                       f.row_pitch);
+}
 std::vector<PendingFill> g_pending_fills;
 
 // wwe2k14_tex_dump: the guest bytes a fill reads (before the endian swap) and the staging it wrote.
@@ -556,12 +565,15 @@ bool Upload(HostTexture &t, const TextureFetch &fetch, bool defer_read) {
         g_tex_dump_va = t.guest_va;
         g_tex_dump_readback_due = true;
       }
+      const PendingFill fill{t.info,      fetch, src,     blocks_w, blocks_h, d,    dst, row_pitch,
+                             slice_pitch, dump,  t.width, t.height, level,    slice};
       if (defer_read) {
-        g_pending_fills.push_back({t.info, fetch, src, blocks_w, blocks_h, d, dst, row_pitch, slice_pitch, dump});
+        g_pending_fills.push_back(fill);
       } else {
         ReadLevel(t.info, fetch, src, blocks_w, blocks_h, d, dst, row_pitch, slice_pitch);
+        ReplaceFill(fill);
         if (dump >= 0)
-          DumpFill({t.info, fetch, src, blocks_w, blocks_h, d, dst, row_pitch, slice_pitch, dump});
+          DumpFill(fill);
       }
       // Footprints are in texels, block-aligned for compressed formats. Decoded
       // blocks are plain texels, so a level smaller than a block (a small mip)
@@ -1180,6 +1192,7 @@ void FlushTextureFillsLocked() {
   for (const PendingFill &f : g_pending_fills) {
     ReadLevel(f.info, f.fetch, f.src, f.blocks_w, f.blocks_h, f.depth, f.dst, f.row_pitch,
               f.slice_pitch);
+    ReplaceFill(f);
     if (f.dump >= 0)
       DumpFill(f);
   }
