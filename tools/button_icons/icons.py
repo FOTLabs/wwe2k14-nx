@@ -59,7 +59,7 @@ class Canvas:
         pts = [self.p(x, y) for x, y in pts]
         self.d.line(pts, fill=fill, width=self.w(width), joint="curve")
         r = self.w(width) / 2
-        for x, y in (pts[0], pts[-1]):  # round caps
+        for x, y in pts:  # round caps and joins
             self.d.ellipse([x - r, y - r, x + r, y + r], fill=fill)
 
     def arc(self, cx, cy, rx, ry, a0, a1, width, fill=INK, steps=48):
@@ -131,17 +131,27 @@ def text(c, s, cx, cy, h, t, fill=INK, aspect=0.72, gap=0.18):
 
 
 # --- Icons ----------------------------------------------------------------------------------------------------------
+# Flat and white, the way Switch prompts are usually drawn: a ring around a solid disc with the letter cut out of
+# it (the background shows through), white tabs for the shoulders, a white cross for the D-pad, chevrons for stick
+# directions. Cut-outs are drawn with ERASE (ImageDraw writes RGBA values as they are, so this clears pixels).
 
-def round_button(c, r=0.44):
-    c.circle(0.5, 0.53, r, fill=SHADOW)
-    c.circle(0.5, 0.5, r, fill=RIM)
-    c.circle(0.5, 0.5, r - 0.045, fill=BODY)
+WHITE = (255, 255, 255, 255)
+ERASE = (0, 0, 0, 0)
+
+# Ring style, in units of the icon: outer edge, gap, inner disc.
+R_OUT, R_GAP, R_IN = 0.47, 0.405, 0.365
+
+
+def ring_disc(c, cx=0.5, cy=0.5, scale=1.0):
+    c.circle(cx, cy, R_OUT * scale, fill=WHITE)
+    c.circle(cx, cy, R_GAP * scale, fill=ERASE)
+    c.circle(cx, cy, R_IN * scale, fill=WHITE)
 
 
 def face(ch):
     def draw(c):
-        round_button(c)
-        text(c, ch, 0.5, 0.5, 0.40, 0.085)
+        ring_disc(c)
+        text(c, ch, 0.5, 0.5, 0.44, 0.12, fill=ERASE, aspect=0.76)
     return draw
 
 
@@ -157,155 +167,131 @@ def corner_rect(x0, y0, x1, y1, radii, steps=24):
     return pts
 
 
-def shoulder(label, trigger):
+# Which top corner of each tab is the rounded one (the controller's outer edge for L and R; the triggers mirror it).
+ROUND_LEFT = {"L": True, "R": False, "ZL": False, "ZR": True}
+
+
+def shoulder(label):
     def draw(c):
-        # A tab with the controller's outer top corner rounded wide: L's on the left, R's on the right. The
-        # triggers (ZL, ZR) are taller.
-        left = label.endswith("L")
         A = c.aspect
-        if A < 0.9:  # a tall box: a trigger standing up, its letters stacked
-            tall_trigger(c, label, left)
+        left = ROUND_LEFT[label]
+        trigger = label.startswith("Z")
+        if A < 0.9:  # a tall box: the tab standing up, the letters stacked
+            big, small = A * 0.5, A * 0.06
+            radii = (big, small, small, small) if left else (small, big, small, small)
+            c.poly(corner_rect(0.02, 0.02, A - 0.02, 0.98, radii), WHITE)
+            w = A * 0.5
+            t = A * 0.17
+            if trigger:
+                glyph(c, label[0], A / 2 - w / 2, 0.26, w, 0.25, t, ERASE)
+                glyph(c, label[1], A / 2 - w / 2, 0.60, w, 0.25, t, ERASE)
+            else:
+                glyph(c, label, A / 2 - w / 2, 0.35, w, 0.36, t, ERASE)
             return
         if A > 1.2:  # a wide box: the tab fills it
-            x0, y0, x1, y1 = 0.04, 0.04, A - 0.04, 0.96
-            big, small = 0.42, 0.14
-            radii = (big, small, small, small) if left else (small, big, small, small)
-            e = 0.10
-            inner = tuple(max(0.02, r - e) for r in radii)
-            c.poly(corner_rect(x0, y0, x1, y1, radii), RIM)
-            c.poly(corner_rect(x0 + e, y0 + e, x1 - e, y1 - e, inner), BODY)
-            text(c, label, A / 2, 0.52, 0.56, 0.15, aspect=0.66, gap=0.22)
-            return
-        x0, y0, x1, y1 = (0.05, 0.14, 0.95, 0.86) if trigger else (0.05, 0.22, 0.95, 0.78)
-        big, small = (0.30, 0.09) if trigger else (0.26, 0.08)
+            y0 = 0.02
+            big, small = 0.62, 0.08
+        else:
+            y0 = 0.16 if trigger else 0.24
+            big, small = 0.34, 0.04
+        y1 = 1 - (0.02 if A > 1.2 else y0)
         radii = (big, small, small, small) if left else (small, big, small, small)
-        e = 0.045
-        inner = tuple(max(0.01, r - e) for r in radii)
-        c.poly([(x, y + 0.03) for x, y in corner_rect(x0, y0, x1, y1, radii)], SHADOW)
-        c.poly(corner_rect(x0, y0, x1, y1, radii), RIM)
-        c.poly(corner_rect(x0 + e, y0 + e, x1 - e, y1 - e, inner), BODY)
-        h = 0.30 if trigger else 0.32
-        text(c, label, 0.5 + (0.03 if left else -0.03), (y0 + y1) / 2 + 0.01, h, 0.075, aspect=0.66, gap=0.22)
+        c.poly(corner_rect(0.02, y0, A - 0.02, y1, radii), WHITE)
+        h = (y1 - y0) * 0.56
+        text(c, label, A / 2 + (0.03 if left else -0.03) * A, (y0 + y1) / 2 + 0.02, h, h * 0.26, fill=ERASE,
+             aspect=0.7, gap=0.16)
     return draw
-
-
-def tall_trigger(c, label, left):
-    """A trigger in a tall box: a tab with its outer top corner rounded wide, the letters one above the other."""
-    A = c.aspect
-    x0, y0, x1, y1 = 0.03, 0.02, A - 0.03, 0.98
-    big, small = A * 0.45, A * 0.14
-    radii = (big, small, small, small) if left else (small, big, small, small)
-    e = A * 0.12
-    inner = tuple(max(0.01, r - e) for r in radii)
-    c.poly(corner_rect(x0, y0, x1, y1, radii), RIM)
-    c.poly(corner_rect(x0 + e, y0 + e, x1 - e, y1 - e, inner), BODY)
-    t = A * 0.15
-    hgt = 0.26
-    w = A * 0.42
-    glyph(c, label[0], A / 2 - w / 2, 0.20, w, hgt, t)
-    glyph(c, label[1], A / 2 - w / 2, 0.56, w, hgt, t)
 
 
 def plus_minus(sym):
     def draw(c):
-        round_button(c, 0.40)
+        ring_disc(c)
+        c.line([(0.28, 0.5), (0.72, 0.5)], 0.13, ERASE)
         if sym == "+":
-            c.line([(0.5, 0.31), (0.5, 0.69)], 0.10)
-            c.line([(0.31, 0.5), (0.69, 0.5)], 0.10)
-        else:
-            c.line([(0.31, 0.5), (0.69, 0.5)], 0.10)
-    return draw
-
-
-def stick(label, pressed):
-    def draw(c):
-        c.circle(0.5, 0.53, 0.45, fill=SHADOW)
-        c.circle(0.5, 0.5, 0.45, fill=RIM)
-        c.circle(0.5, 0.5, 0.41, fill=BODY)
-        c.circle(0.5, 0.5, 0.30, fill=(60, 63, 68, 255), outline=(120, 123, 128, 255), width=0.025)
-        if pressed:
-            text(c, label, 0.5, 0.5, 0.28, 0.07)
-        else:
-            # Four small arrows around the stick: move it.
-            for ang in (0, 90, 180, 270):
-                a = math.radians(ang)
-                cx, cy = 0.5 + 0.355 * math.cos(a), 0.5 + 0.355 * math.sin(a)
-                tip = (cx + 0.05 * math.cos(a), cy + 0.05 * math.sin(a))
-                s1 = (cx + 0.045 * math.cos(a + 2.1), cy + 0.045 * math.sin(a + 2.1))
-                s2 = (cx + 0.045 * math.cos(a - 2.1), cy + 0.045 * math.sin(a - 2.1))
-                c.poly([tip, s1, s2], INK)
-            text(c, label, 0.5, 0.5, 0.22, 0.06)
+            c.line([(0.5, 0.28), (0.5, 0.72)], 0.13, ERASE)
     return draw
 
 
 DIRS = {"U": -90, "D": 90, "L": 180, "R": 0, "UL": -135, "UR": -45, "DL": 135, "DR": 45}
 
 
-def arrow(c, ang_deg, dist, size, fill):
-    """A small triangle pointing outward at 'ang_deg' (0 = right, 90 = down), its tip 'dist' from the centre."""
+def chevron(c, ang_deg, dist, half, depth, width):
+    """A chevron outside the stick pointing at 'ang_deg' (0 = right, 90 = down): its tip 'dist' from the centre."""
     a = math.radians(ang_deg)
-    tip = (0.5 + dist * math.cos(a), 0.5 + dist * math.sin(a))
-    base = dist - size * 1.1
-    b = (0.5 + base * math.cos(a), 0.5 + base * math.sin(a))
-    s1 = (b[0] + size * math.cos(a + math.pi / 2), b[1] + size * math.sin(a + math.pi / 2))
-    s2 = (b[0] + size * math.cos(a - math.pi / 2), b[1] + size * math.sin(a - math.pi / 2))
-    c.poly([tip, s1, s2], fill)
-
-
-ARROW = (255, 70, 60, 255)  # the direction arrows: a warm red that reads on the dark buttons
+    ux, uy = math.cos(a), math.sin(a)
+    px, py = -uy, ux
+    tip = (0.5 + ux * dist, 0.5 + uy * dist)
+    b = dist - depth
+    p1 = (0.5 + ux * b + px * half, 0.5 + uy * b + py * half)
+    p2 = (0.5 + ux * b - px * half, 0.5 + uy * b - py * half)
+    c.line([p1, tip, p2], width, WHITE)
 
 
 def stick_dirs(label, dirs):
     def draw(c):
-        c.circle(0.5, 0.53, 0.43, fill=SHADOW)
-        c.circle(0.5, 0.5, 0.43, fill=RIM)
-        c.circle(0.5, 0.5, 0.39, fill=BODY)
-        c.circle(0.5, 0.5, 0.27, fill=(60, 63, 68, 255), outline=(120, 123, 128, 255), width=0.025)
-        text(c, label, 0.5, 0.58 if "PRESS" in dirs else 0.5, 0.26, 0.07)
-        for dname in dirs:
-            if dname == "PRESS":  # pushed in: an arrow pointing down onto the stick's top
-                c.poly([(0.5, 0.40), (0.33, 0.13), (0.67, 0.13)], INK)
-                c.poly([(0.5, 0.35), (0.375, 0.155), (0.625, 0.155)], ARROW)
-                continue
-            arrow(c, DIRS[dname], 0.495, 0.15, INK)
-            arrow(c, DIRS[dname], 0.465, 0.105, ARROW)
+        if "PRESS" in dirs:
+            # Pushed in: the stick seen from the side (a cap on a shaft) under an arrow pointing down.
+            c.poly([(0.5, 0.25), (0.33, 0.05), (0.67, 0.05)], WHITE)
+            c.poly(corner_rect(0.10, 0.30, 0.90, 0.50, (0.06, 0.06, 0.06, 0.06)), WHITE)
+            c.poly(corner_rect(0.27, 0.46, 0.73, 0.96, (0.02, 0.02, 0.06, 0.06)), WHITE)
+            glyph(c, label, 0.38, 0.56, 0.24, 0.32, 0.075, ERASE)
+            return
+        moving = [d for d in dirs if d]
+        scale = 0.78 if moving else 1.0
+        ring_disc(c, scale=scale)
+        text(c, label, 0.5, 0.5, 0.44 * scale, 0.12 * scale, fill=ERASE, aspect=0.76)
+        for d in moving:
+            chevron(c, DIRS[d], 0.485, 0.16, 0.085, 0.05)
     return draw
 
 
 def dpad(highlight=()):
+    """The Pro Controller's cross. At rest it is solid white; with directions, an outline with those arms filled."""
     def draw(c):
-        c.circle(0.5, 0.53, 0.46, fill=SHADOW)
-        c.circle(0.5, 0.5, 0.46, fill=RIM)
-        c.circle(0.5, 0.5, 0.42, fill=BODY)
-        # Four separate round direction buttons, as on the left Joy-Con.
-        for name, (dx, dy) in {"U": (0, -1), "D": (0, 1), "L": (-1, 0), "R": (1, 0)}.items():
-            cx, cy = 0.5 + dx * 0.215, 0.5 + dy * 0.215
-            lit = name in highlight
-            c.circle(cx, cy, 0.135, fill=INK if lit else (85, 88, 94, 255))
-            a = math.atan2(dy, dx)
-            col = BODY if lit else INK
-            tip = (cx + 0.065 * math.cos(a), cy + 0.065 * math.sin(a))
-            s1 = (cx + 0.06 * math.cos(a + 2.3), cy + 0.06 * math.sin(a + 2.3))
-            s2 = (cx + 0.06 * math.cos(a - 2.3), cy + 0.06 * math.sin(a - 2.3))
-            c.poly([tip, s1, s2], col)
-        for dname in highlight:  # diagonals: an arrow between two buttons
-            if len(dname) == 2:
-                arrow(c, DIRS[dname], 0.495, 0.13, INK)
-                arrow(c, DIRS[dname], 0.468, 0.09, ARROW)
+        arm, t = 0.165, 0.055  # half the arm's width, the outline's width
+        lo, hi = 0.5 - arm, 0.5 + arm
+        boxes = {"U": (lo, 0.03, hi, lo), "D": (lo, hi, hi, 0.97), "L": (0.03, lo, lo, hi), "R": (hi, lo, 0.97, hi)}
+        r = 0.05
+        lit = set()
+        for d in highlight:  # a diagonal lights the arms on both sides of it
+            lit |= set(d)
+        for (x0, y0, x1, y1) in boxes.values():
+            c.rrect(x0, y0, x1, y1, r, fill=WHITE)
+        c.d.rectangle([lo * c.n, lo * c.n, hi * c.n, hi * c.n], fill=WHITE)
+        if highlight:
+            # Hollow the whole cross (each arm's inside runs on to the middle, so the outline has no seams), then
+            # fill the lit arms again up to the middle.
+            inner = {"U": (lo + t, 0.03 + t, hi - t, 0.5), "D": (lo + t, 0.5, hi - t, 0.97 - t),
+                     "L": (0.03 + t, lo + t, 0.5, hi - t), "R": (0.5, lo + t, 0.97 - t, hi - t)}
+            for (x0, y0, x1, y1) in inner.values():
+                c.rrect(x0, y0, x1, y1, max(0.01, r - t), fill=ERASE)
+            for d in lit:
+                x0, y0, x1, y1 = boxes[d]
+                c.rrect(x0, y0, x1, y1, r, fill=WHITE)
+        # A small arrow in each arm: cut out of a solid arm, white in a hollow one.
+        for d, ang in (("U", -90), ("D", 90), ("L", 180), ("R", 0)):
+            a = math.radians(ang)
+            ux, uy = math.cos(a), math.sin(a)
+            cx, cy = 0.5 + ux * 0.33, 0.5 + uy * 0.33
+            sz = 0.075
+            tip = (cx + ux * sz, cy + uy * sz)
+            s1 = (cx - ux * sz * 0.6 - uy * sz, cy - uy * sz * 0.6 + ux * sz)
+            s2 = (cx - ux * sz * 0.6 + uy * sz, cy - uy * sz * 0.6 - ux * sz)
+            solid = not highlight or d in lit
+            c.poly([tip, s1, s2], ERASE if solid else WHITE)
     return draw
 
 
 def home(c):
-    round_button(c, 0.40)
-    c.poly([(0.5, 0.30), (0.70, 0.48), (0.64, 0.48), (0.64, 0.68), (0.36, 0.68), (0.36, 0.48), (0.30, 0.48)], INK)
+    ring_disc(c)
+    c.poly([(0.5, 0.27), (0.73, 0.48), (0.66, 0.48), (0.66, 0.70), (0.34, 0.70), (0.34, 0.48), (0.27, 0.48)], ERASE)
 
 
 DRAW = {
     "A": face("A"), "B": face("B"), "X": face("X"), "Y": face("Y"),
-    "L": shoulder("L", False), "R": shoulder("R", False), "ZL": shoulder("ZL", True), "ZR": shoulder("ZR", True),
+    "L": shoulder("L"), "R": shoulder("R"), "ZL": shoulder("ZL"), "ZR": shoulder("ZR"),
     "PLUS": plus_minus("+"), "MINUS": plus_minus("-"),
-    "LSTICK": stick("L", True), "RSTICK": stick("R", True),
-    "LSTICK_ANY": stick("L", False), "RSTICK_ANY": stick("R", False),
+    "LSTICK": stick_dirs("L", ()), "RSTICK": stick_dirs("R", ()),
     "DPAD": dpad(),
     "HOME": home,
 }
@@ -343,7 +329,7 @@ if __name__ == "__main__":
     import sys
     out = sys.argv[1] if len(sys.argv) > 1 else "icons_sheet.png"
     size = 96
-    names = list(DRAW) + ["LSTICK_U", "RSTICK_L+R", "LSTICK_UL+UR", "LSTICK_PRESS", "DPAD_U", "DPAD_U+D", "DPAD_DL+DR"]
+    names = list(DRAW) + ["LSTICK_U", "RSTICK_L+R", "LSTICK_U+D+L+R", "LSTICK_UL+UR", "LSTICK_PRESS", "DPAD_U", "DPAD_U+D", "DPAD_L+R", "DPAD_UL+UR"]
     sheet = Image.new("RGBA", (size * 8, size * ((len(names) + 7) // 8 + 1)), (90, 20, 20, 255))
     for i, n in enumerate(names):
         sheet.alpha_composite(icon(n, size), ((i % 8) * size, (i // 8) * size))

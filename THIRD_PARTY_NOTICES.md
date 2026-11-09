@@ -104,6 +104,14 @@ of Illinois/NCSA license). Its DXC is nfsmw-nx-installer's WebAssembly build of 
 `dxc_web.cpp` wrapper that is also in `shaders/wasm/` (University of Illinois/NCSA Open Source License, with LLVM's
 license terms; SPIRV-Tools Apache-2.0; SPIRV-Headers MIT).
 
+## Button icons
+
+The Nintendo Switch button prompts of WWE 2K14 (`app/src/renut_engine/gpu/render/texture_replace_data.inc`) are made
+from "Switch Button Icons and Controls" by Zacksly (https://zacksly.itch.io/switch-button-icons-and-controls),
+licensed under [CC BY 3.0](http://creativecommons.org/licenses/by/3.0/). Changes: cropped, scaled to the game's glyph
+boxes, combined for prompts with two or three directions, and BC3-encoded (`tools/button_icons/make_icons.py`). The
+pack itself is not in this repository.
+
 ## Trademarks
 
 Sonic Adventure 2 and Sonic the Hedgehog are trademarks of SEGA; the icon (`app/icon.jpg`) is SEGA's artwork. Nintendo
