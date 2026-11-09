@@ -67,6 +67,14 @@ class SwitchInputDriver final : public InputDriver {
   /* The system's controller applet (connect, reorder, split Joy-Cons), on the UI thread. */
   void ShowControllerApplet();
 
+  /*
+   * HD rumble (rumble_shaper.h) runs on its own thread: SetDeviceVibration only stores the game's motor values, the
+   * thread shapes them and makes the blocking HID calls. Created on the first vibration; stopped in the destructor.
+   */
+  struct Rumble;
+  void StartRumble();
+  std::unique_ptr<Rumble> rumble_;
+
   std::mutex mutex_;
   std::array<std::unique_ptr<Slot>, kSlotCount> slots_;
   uint32_t connection_counter_ = 0;

@@ -24,6 +24,22 @@ renut_gpu_profile = 10.0
 # Faces by position, as on an Xbox pad (bottom = A).
 input_xbox_layout = true
 
+# HD rumble: the 360's heavy (left) motor plays the Joy-Cons' low band, the light (right) motor the high band, shaped
+# on a thread of its own (rex/input/rumble_shaper.h). All apply at once. Percentages, Hz and ms.
+input_rumble = true
+input_rumble_strength = 70      # overall
+input_rumble_low_hz = 160       # heavy motor's pitch when soft...
+input_rumble_low_hz_hit = 115   # ...and at full strength (a deeper thump)
+input_rumble_high_hz = 320      # light motor's pitch when soft...
+input_rumble_high_hz_hit = 420  # ...and at full strength (brighter)
+input_rumble_blend = 20         # each motor's share in the other band
+input_rumble_other_hand = 60    # heavy motor in the right hand / light motor in the left (100 = both hands alike)
+input_rumble_kick = 60          # extra on each rise: hits and slams land harder (0 = off)
+input_rumble_kick_ms = 70       # how fast that extra fades
+input_rumble_sustain = 75       # held rumble relative to a hit (lower = long rumbles buzz less)
+input_rumble_release_ms = 40    # fade when the game lowers a motor (0 = cut)
+input_rumble_hold_ms = 1000     # let go after this long without the game setting vibration (0 = hold, as XInput)
+
 # true: a frame that misses 60 fps is shown as soon as it is ready instead of dropping to 30.
 sa2_vsync_relaxed = true
 
