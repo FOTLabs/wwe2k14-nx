@@ -225,3 +225,25 @@ v0.2.18, F:/x360-reference-projects/wwe2k14-jarrodfeng) replaces the match mater
 shader hash (src/scene_swap.h; src/scene/*.frag, *.vert): his measurements on a GPU-bound 720p iGPU were -15 %
 (own shaders) and a further -14 % (wrestler materials), -7 % (reading the scene in place), -14 % (unused copies,
 entrances). His hashes are the SDK's ucode XXH3; Renut hashes the whole container, so a mapping is needed.
+
+### Jarrodfeng's native shaders on the console's compiler (2026-11-09, uam offline, no run)
+
+Source: his v0.3.1 (F:/x360-reference-projects/wwe2k14-jarrodfeng-v031). His ucode hashes map to Renut's container
+hashes (XXH3 of the container's physical part from offset 0 or 64): 75 of his shaders matched.
+Compiled with uam (includes inlined, separate samplers combined, his epilogue compiled out), against Renut's glsl_opt
+translation of the same guest shader:
+
+| material | Renut instr | Jarrodfeng instr |
+|---|---|---|
+| wrestler skin | 528 | 702 (91 SHFL/FSWZADD: hand-made gradients) |
+| wrestler body | 495 | 668 |
+| wrestler head | 539 | 774 |
+| wrestler hair | 347 | 374 |
+| crowd (match) | 28 | 12 |
+| arena bg | 31 | 15 |
+
+His gains were against his SDK translator's output; Renut's translation plus glsl_opt is already tighter on Maxwell for
+the heavy materials, and the materials covering most pixels (crowd, arena) are ~30 instructions either way. Porting
+them would not pay. The main scene's 12.5 ms is therefore mostly fill and bandwidth (4x MSAA, float depth
+D32F_S8 for the D24FS8 scene depth, overdraw, alpha-tested crowd), not shader arithmetic: to be split by
+banjo_renut_diag_gpu_shaders (per pixel shader and blending inside the 1280x720 pass).
