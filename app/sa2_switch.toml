@@ -30,7 +30,10 @@ sa2_vsync_relaxed = true
 # Colour resolves the hand-over refuses, with the reason ([rescensus]; 0 = off).
 wwe2k14_resolve_census = 0
 # Most samples for the main scene and other multisampled targets: 0 = the game's 4x; 2 = 2x; 1 = off (same resolution).
-wwe2k14_msaa_max = 0
+# 1 (2026-11-09): at 4x every character in entrances and the post-match screen came out see-through (console49);
+# at 1x they are whole (console50) and the entrance GPU frame is cheaper (24.3 -> 16.8 ms at ~840 draws). Matches
+# draw at 1x anyway.
+wwe2k14_msaa_max = 1
 # The main game thread on core 0 alone, light threads may share it (wwe2k14_main_core; -1 = off). Needs the 10 s report.
 wwe2k14_main_core = 10  # 0 (plain exclusive) tested 2026-11-08: worse, the workers main waits on slowed (frame 19.5 -> 20.6 ms at ~1,100 draws)
 # The pinned main thread above the light threads sharing core 0 (0 = unchanged 0x3B; 58 = 0x3A to test): console
