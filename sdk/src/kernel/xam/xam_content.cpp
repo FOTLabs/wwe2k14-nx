@@ -141,7 +141,20 @@ u32 xeXamContentCreate(u32 user_index, mapped_string root_name, mapped_void cont
     *disposition_ptr = 0;
   }
 
-  auto run = [content_manager, xuid, root_name = root_name.value(), flags, content_data,
+  // wwe2k14 (2026-11-09): the raw bytes of a marketplace open's names. WWE 2K14 died at its title screen with the DLC
+  // installed ("deferred completion threw 'Invalid UTF-8'": a name converted inside run below).
+  const std::string root_raw(root_name.value());
+  if (content_data.content_type == XContentType::kMarketplaceContent) {
+    std::string root_hex, name_hex;
+    for (unsigned char c : root_raw)
+      root_hex += fmt::format("{:02X}", c);
+    for (size_t i = 0; i < sizeof(content_data.file_name_raw); ++i)
+      name_hex += fmt::format("{:02X}", static_cast<unsigned char>(content_data.file_name_raw[i]));
+    REXKRNL_INFO("[dlc] XamContentCreate flags {:X} size {:X} root bytes {} name bytes {}", flags, content_data_size,
+                 root_hex, name_hex);
+  }
+
+  auto run_inner = [content_manager, xuid, root_name = root_raw, flags, content_data,
               disposition_ptr,
               license_mask_ptr](uint32_t& extended_error, uint32_t& length) -> X_RESULT {
     X_RESULT result = X_ERROR_INVALID_PARAMETER;
@@ -237,6 +250,18 @@ u32 xeXamContentCreate(u32 user_index, mapped_string root_name, mapped_void cont
     extended_error = X_HRESULT_FROM_WIN32(result);
     length = static_cast<uint32_t>(disposition);
     return result;
+  };
+  // wwe2k14 (2026-11-09): a name that does not convert fails this one open (not found) instead of ending the game
+  // on the dispatch thread.
+  auto run = [run_inner](uint32_t& extended_error, uint32_t& length) -> X_RESULT {
+    try {
+      return run_inner(extended_error, length);
+    } catch (const std::exception& e) {
+      REXKRNL_ERROR("[dlc] XamContentCreate threw '{}': this open fails as not found", e.what());
+      extended_error = X_HRESULT_FROM_WIN32(X_ERROR_FILE_NOT_FOUND);
+      length = 0;
+      return X_ERROR_FILE_NOT_FOUND;
+    }
   };
 
   if (!overlapped_ptr) {

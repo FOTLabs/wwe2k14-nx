@@ -51,10 +51,23 @@ void DumpThreads(const char* why) {
     if (!kthread) continue;
     const PPCContext& ctx = *thread->thread_state()->context();
     const auto* host = thread->thread();
-    REXLOG_WARN("[watch]   id {} '{}' state {} r1 {:08X} r3 {:08X} r4 {:08X} r5 {:08X} r6 {:08X} | {}",
-                thread->thread_id(), host ? host->name() : std::string(), int(kthread->thread_state), ctx.r1.u32,
-                ctx.r3.u32, ctx.r4.u32, ctx.r5.u32, ctx.r6.u32,
-                rex::system::GuestBacktrace(ctx, uint32_t(kthread->stack_limit), uint32_t(kthread->stack_base)));
+    // wwe2k14 (2026-11-09): r3 read as a critical section (the argument of a blocked RtlEnterCriticalSection), and the
+    // thread's KTHREAD, so a lock's owner can be matched to a thread. A WWE run with the DLC deadlocked with two
+    // threads entering the same Wwise section and no other thread running. Layout as X_RTL_CRITICAL_SECTION:
+    // lock count at +0x10 (host order), recursion +0x14 and owner +0x18 (big-endian).
+    std::string cs;
+    const uint32_t r3 = ctx.r3.u32;
+    if (r3 >= 0x40000000u && !(r3 & 3) && rex::system::GuestReadable(r3) && rex::system::GuestReadable(r3 + 0x1B)) {
+      const uint8_t* p = REX_KERNEL_MEMORY()->TranslateVirtual<const uint8_t*>(r3);
+      const int32_t lock_count = *reinterpret_cast<const int32_t*>(p + 0x10);
+      const int32_t recursion = *reinterpret_cast<const rex::be<int32_t>*>(p + 0x14);
+      const uint32_t owner = *reinterpret_cast<const rex::be<uint32_t>*>(p + 0x18);
+      cs = fmt::format(" | as a lock: count {} recursion {} owner {:08X}", lock_count, recursion, owner);
+    }
+    REXLOG_WARN("[watch]   id {} '{}' kthread {:08X} state {} r1 {:08X} r3 {:08X} r4 {:08X} r5 {:08X} r6 {:08X} | {}{}",
+                thread->thread_id(), host ? host->name() : std::string(), thread->guest_object(),
+                int(kthread->thread_state), ctx.r1.u32, ctx.r3.u32, ctx.r4.u32, ctx.r5.u32, ctx.r6.u32,
+                rex::system::GuestBacktrace(ctx, uint32_t(kthread->stack_limit), uint32_t(kthread->stack_base)), cs);
   }
   rex::FlushLogging();
 }

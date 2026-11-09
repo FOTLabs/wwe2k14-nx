@@ -254,8 +254,14 @@ class PosixFileHandle : public FileHandle {
 #if REX_PLATFORM_SWITCH
     // When Horizon refuses the destination as a transfer buffer, libnx's own fallback fetches 4 KB per request, which
     // can take minutes for a large read. Reading through host memory costs one copy and has no such case.
+    //
+    // wwe2k14 (2026-11-09): every size, not only above 4 KB. A 2 KB read of a DLC catalogue straight into guest
+    // physical memory (0xAF60E000, mapped more than once) never returned and stalled the whole console (HOME
+    // included) at the title screen; the same read works on PC. Game files never took that path: their device is
+    // read-only, so the read-ahead window fills host memory first. Content packages (DLC, saves) are writable
+    // mounts and read directly. One extra copy for small reads.
     const size_t bounce_size = size_t(REXCVAR_GET(sa2_io_bounce_kb)) * 1024u;
-    if (bounce_size && buffer_length > 4096) {
+    if (bounce_size && buffer_length > 0) {
       static thread_local std::unique_ptr<uint8_t[]> bounce;
       static thread_local size_t bounce_has = 0;
       if (bounce_has != bounce_size) {
