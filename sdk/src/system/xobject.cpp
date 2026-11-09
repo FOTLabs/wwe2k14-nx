@@ -9,6 +9,7 @@
  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
  */
 
+#include <atomic>
 #include <vector>
 
 #include <rex/chrono/clock.h>
@@ -388,15 +389,42 @@ object_ref<XObject> XObject::GetNativeObject(KernelState* kernel_state, void* na
     as_type = header->type;
   }
 
+  // wwe2k14 (2026-11-09): the stashed handle is checked against the header's type. Guest memory that once held a
+  // kernel object keeps its stash when the game puts a new one there without a KeInitialize/RtlInitialize call
+  // (copied, or placed by its own allocator), so the handle can name a freed object, or one made again since for
+  // something else. The typed callers cast without checking: WWE 2K14 with its DLC deadlocked in Wwise (a critical
+  // section's release went to another object), then crashed when a release "set" a file object (XEvent::Set ran
+  // a file handle's Read). A stash that names nothing, or an object of the wrong kind, is replaced.
+
   if (header->wait_list_flink == kXObjSignature) {
-    // Already initialized.
-    // TODO: assert if the type of the object != as_type
     uint32_t handle = header->wait_list_blink;
     auto object = kernel_state->object_table()->LookupObject<XObject>(handle);
+    Type expected = Type::Undefined;
+    switch (as_type) {
+      case 0:
+      case 1:
+        expected = Type::Event;
+        break;
+      case 2:
+        expected = Type::Mutant;
+        break;
+      case 5:
+        expected = Type::Semaphore;
+        break;
+      default:
+        break;  // threads, timers and the rest: stashed by their own objects, returned as before
+    }
+    if (expected == Type::Undefined || (object && object->type() == expected)) {
+      return object;
+    }
+    static std::atomic<uint32_t> replaced{0};
+    if (replaced.fetch_add(1, std::memory_order_relaxed) < 16) {
+      REXKRNL_WARN("[kobj] stale stashed handle {:08X} (type {}) on a type {} header: a new object replaces it",
+                   handle, object ? uint32_t(object->type()) : 0u, as_type);
+    }
 
-    // TODO(benvanik): assert nothing has been changed in the struct.
-    return object;
-  } else {
+  }
+  {
     // First use, create new.
     // https://www.nirsoft.net/kernel_struct/vista/KOBJECTS.html
     XObject* object = nullptr;

@@ -345,7 +345,19 @@ REXCVAR_DEFINE_INT32(kernel_critsec_spin, 0, "Kernel",
                      "the lock this many times (with a CPU yield between tries, ~1-2 us for 64) before falling back to "
                      "the full host waiter. 0 = the original behaviour (no spin)");
 
+// wwe2k14 (2026-11-09): the header's wait list words are where XObject::StashHandle keeps the handle of the host
+// event a contended section waits on. Initialisation left them as they were, so a section placed in reused memory
+// (or initialised again) kept the old handle: another object's, possibly of another type (the typed lookup is an
+// unchecked cast) or freed and reused. Its release then signalled the wrong object and the waiter slept for ever.
+// WWE 2K14 with its DLC deadlocked so in Wwise during a content rescan: a thread blocked entering a free section
+// (count 0, owner 0) while holding the bank manager's. The 360 kernel's initialisation resets the wait list too.
+static void ResetCriticalSectionWaitList(X_RTL_CRITICAL_SECTION* cs) {
+  cs->header.wait_list_flink = 0;
+  cs->header.wait_list_blink = 0;
+}
+
 void xeRtlInitializeCriticalSection(X_RTL_CRITICAL_SECTION* cs, uint32_t cs_ptr) {
+  ResetCriticalSectionWaitList(cs);
   cs->header.type = 1;      // EventSynchronizationObject (auto reset)
   cs->header.absolute = 0;  // spin count div 256
   cs->header.signal_state = 0;
@@ -368,6 +380,7 @@ X_STATUS xeRtlInitializeCriticalSectionAndSpinCount(X_RTL_CRITICAL_SECTION* cs, 
     spin_count_div_256 = 255;
   }
 
+  ResetCriticalSectionWaitList(cs);
   cs->header.type = 1;  // EventSynchronizationObject (auto reset)
   cs->header.absolute = spin_count_div_256;
   cs->header.signal_state = 0;
