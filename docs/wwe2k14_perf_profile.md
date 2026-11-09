@@ -170,3 +170,14 @@ Conclusions:
   0.59 -> 0.87, main cpu 15.01 -> 15.35. Frame at 1,100 draws 20.07 -> 20.01: no gain. Off (default 0).
 - Three scheduling experiments (console42 group flip, 43b helper boost, 44 main priority) each removed the time they
   targeted and moved the same amount elsewhere: with ~3.5 of 4 cores busy, placement and priority are zero-sum.
+
+## Optimised codegen (console45, 2026-11-09; no PGO, against console41b classic + PGO)
+
+| bucket | frame | main cpu | main wait d3d | d3d pace sleep | render busy |
+|---|---|---|---|---|---|
+| medium (<=1200) | 19.47 -> 19.06 | 14.08 -> 11.65 | 0.83 -> 2.92 | 0.54 -> 2.55 | 11.3 -> 12.0 |
+| heavy (>1200) | 21.71 -> 20.63 | 14.83 -> 12.32 | 0.60 -> 2.68 | 0.02 -> 0.77 | 17.2 -> 18.0 |
+
+Main CPU -2.4 to -2.5 ms (-17 %); the frame -0.4 (medium) / -1.1 (heavy). Main now waits on the D3D thread, whose
+vblank pacer sleeps more (frames that finish before the refresh are held to it). Heavy frames are bounded by the render
+thread (~18 ms busy). NRO 116 -> 87 MB. Next: PGO retrained on this codegen; the render thread's replay cost.
