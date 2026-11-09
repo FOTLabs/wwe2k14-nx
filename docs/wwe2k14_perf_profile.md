@@ -196,3 +196,32 @@ Fit (fixed ms + us a draw): frame 17.43 + 1.84 -> 15.66 + 2.71; at 860 draws -1.
 cut main CPU ~0.8 ms and the render thread 1.6 (medium) to 3.1 ms (heavy). Heavy frames no longer follow the render
 thread: GPU time (~18 ms) is now the closest bound there. Medium frames are 18 ms against a 16.67 budget.
 Run-to-run caveat: different matches, heavy draw counts differ 6 %.
+
+## GPU budget (console46 gpu_profile, one 10 s gameplay window, GPU 460 MHz)
+
+19.27 ms a frame (profiler on):
+
+| section | ms | draws/frame |
+|---|---|---|
+| main scene 1280x720 colour+depth (4x MSAA) | 12.48 | 596 |
+| 512x512 colour+depth | 2.50 | 316 |
+| resolves + colour copies + depth resolves | 2.41 | |
+| present and overlays | 0.76 | |
+| 320x180 colour+depth | 0.61 | 2 |
+| rest | ~0.5 | |
+
+The stage fit says the same: GPU 15.2 ms fixed + 1.67 us a draw. The cost is per pixel (shading and 4x MSAA traffic
+of the main scene), not per draw. Not a tile replay: BeginTiling makes one target covering all tiles and the scene
+is drawn once. Resolve mip levels are already drawn into the levels (sa2_renut_direct_resolve_mips), ~0 ms.
+
+Per frame (deltas over the window): ~91 fragment barriers, ~16 full barriers, ~15 copy-engine image copies, ~22
+drawn colour resolves, ~31 depth resolves skipped by the hand-over.
+
+Bug fixed (plume_deko3d_commands.cpp invalidateZcullAfterCopy): missing braces made the Zcull invalidation
+unconditional, so every image copy and texture upload dropped the bound depth target's Zcull until its next clear.
+
+Strongest remaining lever, by evidence: the main scene's pixel shading. Jarrodfeng's port (BSD-3, local copy
+v0.2.18, F:/x360-reference-projects/wwe2k14-jarrodfeng) replaces the match materials with hand-written GLSL by guest
+shader hash (src/scene_swap.h; src/scene/*.frag, *.vert): his measurements on a GPU-bound 720p iGPU were -15 %
+(own shaders) and a further -14 % (wrestler materials), -7 % (reading the scene in place), -14 % (unused copies,
+entrances). His hashes are the SDK's ucode XXH3; Renut hashes the whole container, so a mapping is needed.
