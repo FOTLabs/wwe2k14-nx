@@ -27,16 +27,21 @@ input_xbox_layout = true
 # HD rumble: the 360's heavy (left) motor plays the Joy-Cons' low band, the light (right) motor the high band, shaped
 # on a thread of its own (rex/input/rumble_shaper.h). All apply at once. Percentages, Hz and ms.
 input_rumble = true
-input_rumble_strength = 70      # overall
+# 2026-11-10: softer after the first console feel (constant buzz during play): held rumble now fades out, so only
+# changes (hits) keep being felt, and the game's low background values are gated off.
+input_rumble_strength = 50      # overall
+input_rumble_gate = 15          # motor values below this percent are dropped (background rumble)
+input_rumble_fade_ms = 300      # a held rumble fades after its hit (0 = no fade, the old constant feel)
+input_rumble_fade_floor = 0     # ...down to this percent of the sustain level (0 = silent)
 input_rumble_low_hz = 160       # heavy motor's pitch when soft...
-input_rumble_low_hz_hit = 115   # ...and at full strength (a deeper thump)
-input_rumble_high_hz = 320      # light motor's pitch when soft...
-input_rumble_high_hz_hit = 420  # ...and at full strength (brighter)
-input_rumble_blend = 20         # each motor's share in the other band
-input_rumble_other_hand = 60    # heavy motor in the right hand / light motor in the left (100 = both hands alike)
+input_rumble_low_hz_hit = 120   # ...and at full strength (a deeper thump)
+input_rumble_high_hz = 260      # light motor's pitch when soft...
+input_rumble_high_hz_hit = 320  # ...and at full strength (lower = less buzzy)
+input_rumble_blend = 10         # each motor's share in the other band
+input_rumble_other_hand = 50    # heavy motor in the right hand / light motor in the left (100 = both hands alike)
 input_rumble_kick = 60          # extra on each rise: hits and slams land harder (0 = off)
-input_rumble_kick_ms = 70       # how fast that extra fades
-input_rumble_sustain = 75       # held rumble relative to a hit (lower = long rumbles buzz less)
+input_rumble_kick_ms = 60       # how fast that extra fades
+input_rumble_sustain = 50       # held rumble relative to a hit, before the fade
 input_rumble_release_ms = 40    # fade when the game lowers a motor (0 = cut)
 input_rumble_hold_ms = 1000     # let go after this long without the game setting vibration (0 = hold, as XInput)
 
