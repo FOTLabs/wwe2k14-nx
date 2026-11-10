@@ -169,6 +169,15 @@ struct HostTexture {
   uint64_t colour_writes = 0;
   std::shared_ptr<DepthImage> colour_held;
   bool colour_current = false;
+  // wwe2k14 (2026-11-10, wwe2k14_strip_handover; render/draw.cpp, "Strip hand-over"): a destination a target is
+  // resolved into as full-height strips, left to right. strip_ok: 0 not seen whole yet, 1 a whole run of strips with no
+  // write of the target between them was seen (the hand-over is made at the first strip from then on), 2 a run broke
+  // off (never again). strip_next: the x the next strip of the run starts at; strip_writes / strip_generation: the
+  // target's while learning.
+  uint8_t strip_ok = 0;
+  int32_t strip_next = 0;
+  uint64_t strip_writes = 0;
+  uint64_t strip_generation = 0;
 };
 
 struct TextureBinding {

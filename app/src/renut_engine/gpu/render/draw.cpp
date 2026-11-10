@@ -1289,7 +1289,115 @@ uint32_t ShaderProfileLabel(const Targets &t, const ShaderRecord *ps, const Pipe
   return label;
 }
 
+// ---------------------------------------------------------------------------
+// Strip hand-over (wwe2k14, 2026-11-10, wwe2k14_strip_handover)
+// ---------------------------------------------------------------------------
+// WWE 2K14 ends a frame by resolving its 1280x736 scene (colour, and depth) into 1280x720 textures as four full-height
+// strips 320 wide, left to right, each colour strip but the last with "clear after". The hand-overs (below) take whole
+// resolves only, so all of it was copied: two full-screen colour copies and a drawn depth resolve a frame. With this:
+//  - the scene targets' host images are 720 high (surfaces.cpp, SceneHeight), the destinations' size;
+//  - a destination that has once been filled by a whole run of strips with no write of the target between them
+//    (HostTexture::strip_ok, learned on the copies) is handed the whole target at the first strip of each later run,
+//    and the strips after it do nothing while it still holds that image;
+//  - the strips' clears are held back (g_strip_clears) instead of binding the target, which would make the copy after
+//    all: the next whole colour clear of the target drops them (the game's frame starts with one), and anything else
+//    that binds the target or reads it makes them first, in order.
+// A run that does not go the learned way costs nothing but the saving: a bind of the target copies the image as it
+// is then (as a whole resolve would have), and later strips are copied as before.
+static bool StripOn() { return StripHandOverOn(); }  // the setting is render/surfaces.cpp's
+struct StripClear {
+  HostSurface *surface;
+  plume::RenderRect rect;
+  u32 flags;
+  float color[4];
+  float depth;
+  u32 stencil;
+};
+static std::vector<StripClear> g_strip_clears;
+static uint64_t g_strip_counts[6];  // starts, skipped strips, clears held, clears made, clears dropped, starts refused
+void ClearTargets(const Targets &t, u32 flags, const plume::RenderRect &rect, const float color[4], float depth,
+                  u32 stencil);
+// The held clears of 'surface', made now (each binds it: its destinations are copied first).
+static void MakeStripClearsLocked(HostSurface *surface) {
+  if (g_strip_clears.empty())
+    return;
+  std::vector<StripClear> mine;
+  for (auto it = g_strip_clears.begin(); it != g_strip_clears.end();) {
+    if (it->surface == surface) {
+      mine.push_back(*it);
+      it = g_strip_clears.erase(it);
+    } else {
+      ++it;
+    }
+  }
+  for (const StripClear &c : mine) {
+    Targets t;
+    t.colors[t.color_count++] = surface;
+    t.width = surface->width;
+    t.height = surface->height;
+    t.scale = surface->scale;
+    ++g_strip_counts[3];
+    ClearTargets(t, c.flags, c.rect, c.color, c.depth, c.stencil);
+  }
+}
+static void DropStripClearsLocked(HostSurface *surface) {
+  if (g_strip_clears.empty())
+    return;
+  g_strip_counts[4] += std::erase_if(g_strip_clears, [surface](const StripClear &c) { return c.surface == surface; });
+}
+enum class StripStep { None, Start, Skip };
+// What this resolve of 'src' of target 's' into 'd' is of a run of strips. 'strip': a full-height strip at its own
+// place into a destination of the target's size. 'held': 'd' holds the target's image as it is now. 'clears': the
+// resolve clears the strip after (one more write of the target, while learning).
+static StripStep StripStepLocked(const HostSurface *s, HostTexture *d, const ClearRect &src, bool strip, bool held,
+                                 bool clears) {
+  if (!strip)
+    return StripStep::None;
+  const int32_t width = int32_t(s->width);
+  static uint32_t logged = 0;
+  if (src.x1 == 0) {
+    if (d->strip_ok == 1 && d->strip_next != width) {
+      d->strip_ok = 2;
+      if (logged++ < 16)
+        RGPU_WARN("[strip] {:08X} -> {:08X}: the last run stopped at x {}: copied from now on", s->guest_va,
+                  d->guest_va, d->strip_next);
+    }
+    d->strip_next = src.x2;
+    if (d->strip_ok == 1)
+      return StripStep::Start;
+    d->strip_writes = s->writes + (clears ? 1 : 0);
+    d->strip_generation = s->generation;
+    return StripStep::None;
+  }
+  if (d->strip_next != src.x1)
+    return StripStep::None;
+  if (d->strip_ok == 1) {
+    d->strip_next = src.x2;
+    return held ? StripStep::Skip : StripStep::None;
+  }
+  if (d->strip_ok == 0) {
+    if (s->writes == d->strip_writes && s->generation == d->strip_generation) {
+      d->strip_next = src.x2;
+      d->strip_writes = s->writes + (clears ? 1 : 0);
+      if (src.x2 == width) {
+        d->strip_ok = 1;
+        if (logged++ < 16)
+          RGPU_INFO("[strip] {:08X} ({}x{}{}) -> {:08X}: a whole run of strips seen: handed over from now on",
+                    s->guest_va, s->width, s->height, s->depth ? " depth" : "", d->guest_va);
+      }
+    } else {
+      d->strip_next = -1;  // the target was written between two strips: not this run
+    }
+  }
+  return StripStep::None;
+}
+
 bool BindTargets(const Targets &t) {
+  if (!g_strip_clears.empty()) {  // wwe2k14_strip_handover: the held clears of a target bound again come first
+    for (uint32_t i = 0; i < t.color_count; ++i)
+      if (t.colors[i])
+        MakeStripClearsLocked(t.colors[i]);
+  }
   if (t.depth && t.depth->handed)
     DepthHandOverBeforeBindLocked(t.depth, nullptr, 0);  // banjo-nx (2026-10-19, banjo_deko3d_depth_handover)
   for (uint32_t i = 0; i < t.color_count; ++i) {  // sa2-nx (2026-10-28, sa2_renut_colour_handover)
@@ -5204,6 +5312,13 @@ void ClearTargets(const Targets &t, u32 flags, const plume::RenderRect &rect, co
   }
   if (rect.right <= rect.left || rect.bottom <= rect.top)
     return;
+  if (!g_strip_clears.empty()) {  // wwe2k14_strip_handover: a whole colour clear replaces the held clears
+    for (uint32_t i = 0; i < t.color_count; ++i) {
+      if (t.colors[i] && (flags & (1u << i)) && rect.left <= 0 && rect.top <= 0 &&
+          rect.right >= int32_t(t.colors[i]->width) && rect.bottom >= int32_t(t.colors[i]->height))
+        DropStripClearsLocked(t.colors[i]);
+    }
+  }
   // banjo-nx (2026-10-19, banjo_deko3d_depth_handover): before the target is bound for the clear.
   if (t.depth && t.depth->handed)
     DepthHandOverBeforeBindLocked(t.depth, &rect, flags);
@@ -6120,6 +6235,8 @@ void ColourHandOverBeforeBindLocked(HostSurface *surface, bool take) {
 }
 
 void ColourHandOverBeforeRetireLocked(HostSurface *surface) {
+  if (surface)
+    DropStripClearsLocked(surface);  // wwe2k14_strip_handover: the target goes, and what was to be cleared with it
   if (!surface || !surface->handed)
     return;
   const bool list = Video::EnsureCommandListLocked();
@@ -6239,6 +6356,7 @@ void ResolveStateLocked(const u8 *device_state, u32 flags, const ClearRect *sour
   }
   plume::RenderCommandList *cmd = s.command_list;
   static uint32_t depth_logged = 0;
+  bool strip_clear_held = false;  // wwe2k14_strip_handover
 
   // The source rect within the target and the destination level.
   auto fit = [&](const HostTexture *dest, ClearRect &src) {
@@ -6275,9 +6393,28 @@ void ResolveStateLocked(const u8 *device_state, u32 flags, const ClearRect *sour
         // probing a new destination).
         const bool lazy = banjo::renut_gpu::DepthWordsLazyOn();
         const bool words = !lazy || dest->words_wanted || dest->words_probe < kDepthWordsProbe;
-        if (banjo::renut_gpu::ResolveSkipOn() && dest->resolve_signature == sig) {
+        // wwe2k14 (2026-11-10, wwe2k14_strip_handover): a run of strips, handed over whole at its first one.
+        const bool strip = StripOn() && !(flags & 0x300) && src.y1 == 0 && src.y2 == int32_t(surface->height) &&
+                           dest_x == src.x1 && dest_y == 0 && dest->width == surface->width &&
+                           dest->height == surface->height && src.x2 - src.x1 < int32_t(surface->width);
+        const bool held = dest->handed_from == surface && surface->generation == dest->handed_generation &&
+                          surface->writes == dest->handed_writes;
+        const StripStep step = StripStepLocked(surface, dest, src, strip, held, false);
+        const ClearRect whole_src{0, 0, int32_t(surface->width), int32_t(surface->height)};
+        bool started = false;
+        if (step == StripStep::Start) {
+          started = !words && HandOverResolveLocked(surface, dest, whole_src, 0, 0, words);
+          ++g_strip_counts[started ? 0 : 5];
+          if (started) {
+            src = whole_src;
+            dest_x = dest_y = 0;
+          }
+        }
+        if (step == StripStep::Skip) {
+          ++g_strip_counts[1];  // in the image the destination holds
+        } else if (banjo::renut_gpu::ResolveSkipOn() && dest->resolve_signature == sig) {
           banjo::renut_gpu::CountSkippedResolve(true);
-        } else if (HandOverResolveLocked(surface, dest, src, dest_x, dest_y, words) ||
+        } else if (started || HandOverResolveLocked(surface, dest, src, dest_x, dest_y, words) ||
                    ResolveDepth(surface, dest, src, dest_x, dest_y, words)) {
           dest->resolve_signature = sig;
           dest->words_current = words;
@@ -6338,7 +6475,28 @@ void ResolveStateLocked(const u8 *device_state, u32 flags, const ClearRect *sour
         const bool multisampled = surface->samples != plume::RenderSampleCount::COUNT_1;
         // sa2-nx (2026-10-28, sa2_renut_colour_handover): left in the target's image, or (single-sampled)
         // copied as before (CopyColourResolveLocked: drawn or copied, then the host levels).
-        if (ColourHandOverResolveLocked(surface, dest, src, dest_x, dest_y, slice, z)) {
+        // wwe2k14 (2026-11-10, wwe2k14_strip_handover): a run of strips, handed over whole at its first one.
+        const bool strip = StripOn() && !multisampled && slice == 0 && z == 0 && dest_level == 0 && src.y1 == 0 &&
+                           src.y2 == int32_t(surface->height) && dest_x == src.x1 && dest_y == 0 &&
+                           dest->width == surface->width && dest->height == surface->height &&
+                           src.x2 - src.x1 < int32_t(surface->width);
+        const bool held = dest->colour_from == surface && surface->generation == dest->colour_generation &&
+                          surface->writes == dest->colour_writes;
+        const StripStep step = StripStepLocked(surface, dest, src, strip, held, (flags & 0x100) != 0);
+        bool handed;
+        if (step == StripStep::Skip) {
+          handed = true;  // in the image the destination holds
+          ++g_strip_counts[1];
+        } else if (step == StripStep::Start) {
+          const ClearRect whole_src{0, 0, int32_t(surface->width), int32_t(surface->height)};
+          handed = ColourHandOverResolveLocked(surface, dest, whole_src, 0, 0, slice, z);
+          ++g_strip_counts[handed ? 0 : 5];
+        } else {
+          MakeStripClearsLocked(surface);  // read as the game left it
+          handed = ColourHandOverResolveLocked(surface, dest, src, dest_x, dest_y, slice, z);
+        }
+        strip_clear_held = handed && step != StripStep::None;
+        if (handed) {
           // banjo::renut_gpu::CountHandOver(0) counted it
         } else if (!multisampled) {
           // wwe2k14 (2026-11-06): the resolve kinds' GPU time apart in the GPU profile.
@@ -6407,7 +6565,23 @@ void ResolveStateLocked(const u8 *device_state, u32 flags, const ClearRect *sour
   }
 
   // Resolve-and-clear.
-  if ((flags & 0x300) && surface) {
+  if ((flags & 0x300) && surface && strip_clear_held) {
+    // wwe2k14_strip_handover: held back (the clear would bind the target, and the copy be made after all).
+    StripClear c;
+    c.surface = surface;
+    c.rect = ClampRect(source_rect, surface->width, surface->height);
+    c.flags = ((flags & 0x100) ? 1u : 0u) | ((flags & 0x200) ? 0x30u : 0u);
+    static const float kNoColour[4] = {0, 0, 0, 0};
+    std::memcpy(c.color, clear_color ? clear_color : kNoColour, sizeof(c.color));
+    c.depth = clear_depth;
+    c.stencil = clear_stencil;
+    g_strip_clears.push_back(c);
+    if (!(++g_strip_counts[2] % 1800))
+      RGPU_INFO("[strip] so far: {} runs handed over ({} refused), {} strips not copied, clears: {} held, {} made "
+                "after all, {} dropped at a whole clear",
+                g_strip_counts[0], g_strip_counts[5], g_strip_counts[1], g_strip_counts[2], g_strip_counts[3],
+                g_strip_counts[4]);
+  } else if ((flags & 0x300) && surface) {
     Targets t;
     if (surface->depth)
       t.depth = surface;
@@ -6437,6 +6611,7 @@ bool ReadRenderTargetLocked(const u8 *device_state, u32 source, u32 &width, u32 
       GetHostSurfaceLocked(device.U32(d3d::kDeviceOffsetRenderTargets + source * 4));
   if (!surface || surface->depth || !surface->texture)
     return false;
+  MakeStripClearsLocked(surface);  // wwe2k14_strip_handover: read as the game left it
   width = std::min(width, surface->width);
   height = std::min(height, surface->height);
   if (!width || !height)

@@ -191,6 +191,23 @@ void RetireTarget(HostSurface &surface) {
 REXCVAR_DEFINE_INT32(wwe2k14_msaa_max, 1, "WWE2K14",
                      "Most samples for the game's multisampled render targets (0 = the game's count; 1, 2, 4)");
 
+// wwe2k14 (2026-11-10, GPU time: the scene's copies; render/draw.cpp, "Strip hand-over"): WWE 2K14 draws its scene into
+// 1280x736 targets (a whole number of 32-pixel tiles) and only ever uses rows 0-719: its viewport, clears and every
+// resolve stop there, and the textures it resolves into are 1280x720. A hand-over leaves a resolve's content in the
+// target's image, which must then be of the destination's size (a view cannot crop, and a taller image would squeeze
+// the picture). With this on, a 1280x736 target's host image is 720 high; rows 720-735 do not exist (draws are
+// scissored to the target, clears and resolves clamped to it).
+REXCVAR_DEFINE_BOOL(wwe2k14_strip_handover, false, "WWE2K14",
+                    "The scene's end-of-frame copies left in the target's image: 1280x736 targets made 720 high, a "
+                    "resolve made as full-height strips handed over whole, the strips' clears held back (off: copied)");
+static bool StripFlag() {
+  static const bool on = REXCVAR_GET(wwe2k14_strip_handover);
+  return on;
+}
+static uint32_t SceneHeight(uint32_t width, uint32_t height) {
+  return StripFlag() && width == 1280 && height == 736 ? 720u : height;
+}
+
 plume::RenderSampleCounts SampleCount(u32 info_word) {
   static const uint32_t cap = [] {
     const int32_t n = REXCVAR_GET(wwe2k14_msaa_max);
@@ -216,6 +233,7 @@ bool BuildTarget(HostSurface &surface, const d3d::SurfaceDesc &desc, uint32_t mi
   surface.format_word = desc.Format;
   surface.width = std::max(d3d::SurfaceWidth(surface.size_word), min_width);
   surface.height = std::max(d3d::SurfaceHeight(surface.size_word), min_height);
+  surface.height = SceneHeight(surface.width, surface.height);  // wwe2k14_strip_handover
   surface.scale = scale;
   std::fill(std::begin(surface.profile_labels), std::end(surface.profile_labels), UINT32_MAX);
   const uint32_t host_width = surface.scale.Size(surface.width);
@@ -279,6 +297,8 @@ bool BuildTarget(HostSurface &surface, const d3d::SurfaceDesc &desc, uint32_t mi
 }
 
 } // namespace
+
+bool StripHandOverOn() { return StripFlag(); }  // wwe2k14_strip_handover, for render/draw.cpp
 
 uint64_t SurfaceEpochLocked() { return g_surface_epoch; }  // sa2-nx (2026-10-20, sa2_renut_chain_reuse)
 uint64_t FramebufferEpochLocked() { return g_framebuffer_epoch; }  // sa2-nx (2026-10-20, sa2_renut_chain_reuse)
@@ -474,6 +494,7 @@ HostSurface *GetHostSurfaceSlow(u32 surface_va, const d3d::SurfaceDesc *desc) {
   // tiling (SetTilingExtentLocked).
   uint32_t min_width = std::max(g_tiling_width, d3d::SurfaceWidth(desc->Size));
   uint32_t min_height = std::max(g_tiling_height, d3d::SurfaceHeight(desc->Size));
+  min_height = SceneHeight(min_width, min_height);  // wwe2k14_strip_handover
   if (slot && slot->texture) {
     // The surface bound now: its guest size (Targets::guest_width) and D3D
     // format (D24S8 or D24FS8 for a depth resolve).
