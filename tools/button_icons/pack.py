@@ -54,9 +54,19 @@ def _load(path):
     return _cache[path]
 
 
+# Controller pictures (not button prompts): the pack's Pro Controller drawings, whatever the style.
+PICTURES = {
+    "PRO_CONTROLLER_WHITE": "Controller Images/Pro Controller/Solid/Pro Controller Solid White 4k.png",
+    "PRO_CONTROLLER_BLACK": "Controller Images/Pro Controller/Solid/Pro Controller Solid Black 4k.png",
+}
+
+
 def icon(pack_dir, style, colour, name, w, h):
-    folder = os.path.join(pack_dir, STYLES[style], colour.capitalize(), "512w")
-    layers = [_load(os.path.join(folder, stem + ".png")) for stem in files_for(name)]
+    if name in PICTURES:
+        layers = [_load(os.path.join(pack_dir, PICTURES[name]))]
+    else:
+        folder = os.path.join(pack_dir, STYLES[style], colour.capitalize(), "512w")
+        layers = [_load(os.path.join(folder, stem + ".png")) for stem in files_for(name)]
     arr = layers[0].copy()
     for other in layers[1:]:  # merge: keep the more opaque texel
         take = other[..., 3] > arr[..., 3]

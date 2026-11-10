@@ -5,6 +5,7 @@
 #include "renut_engine/gpu/render/texture_replace.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -30,6 +31,10 @@ REXCVAR_DEFINE_INT32(wwe2k14_tex_dump_dds, 0, "WWE2K14",
                      "Write each distinct texture of at most this many texels wide and high (level 0, BC1-3 and 8:8:8:8 "
                      "only) as texdump_dds/<hash>_<width>x<height>_<format>.dds beside the executable, once per "
                      "content hash: the hash wwe2k14_button_icons' replacements are keyed by (0 = off)");
+
+REXCVAR_DEFINE_INT32(wwe2k14_tex_dump_dds_after, 0, "WWE2K14",
+                     "wwe2k14_tex_dump_dds starts this many seconds after the first texture upload (dumping slows the "
+                     "boot down; set it to reach a later screen first)");
 
 #if defined(__SWITCH__)
 REXCVAR_DECLARE(bool, input_xbox_layout);  // sdk/src/input/switch/switch_input_driver.cpp
@@ -216,7 +221,9 @@ void ReplaceTextureFill(const TextureFormatInfo &info, const TextureFetch &fetch
   if (g_follow.page == page)
     g_follow = {};
   const int32_t dump_max = REXCVAR_GET(wwe2k14_tex_dump_dds);
-  const bool dump = dump_max > 0 && width <= uint32_t(dump_max) && height <= uint32_t(dump_max);
+  static const auto start = std::chrono::steady_clock::now();
+  const bool dump = dump_max > 0 && width <= uint32_t(dump_max) && height <= uint32_t(dump_max) &&
+                    std::chrono::steady_clock::now() - start >= std::chrono::seconds(REXCVAR_GET(wwe2k14_tex_dump_dds_after));
   const IconSet set = ChosenIconSet();
   const bool replace = set != IconSet::Xbox && !info.decoded_blocks && ReplacementSize(width, height);
   if (!dump && !replace)
