@@ -73,3 +73,6 @@ wwe2k14_helper_boost = ""  # console43b "rope,jobs,physics": rope start 1.0-1.5 
 # The scene's end-of-frame strip copies left in the target's image (console61: 8 fewer image copies a frame, picture fine;
 # the GPU saving is within noise, about 0.1 ms).
 wwe2k14_strip_handover = true
+# The scene's float depth (D24FS8) kept as 24-bit unorm with stencil, 4 bytes a sample instead of 8 (console63, 6-man Hell in a
+# Cell: GPU 22.1 -> about 20.0 ms with the shader split on, 43 -> 47.5 fps, picture fine).
+wwe2k14_depth_unorm24 = true

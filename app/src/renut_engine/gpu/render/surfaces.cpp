@@ -204,6 +204,17 @@ static bool StripFlag() {
   static const bool on = REXCVAR_GET(wwe2k14_strip_handover);
   return on;
 }
+// wwe2k14 (2026-11-10, GPU time: the scene's blended layers): WWE 2K14's scene depth is D24FS8 (20e4 float, reversed:
+// cleared to 0, GREATEREQUAL), which the host keeps as D32_FLOAT_S8_UINT, 8 bytes a sample. With this on a D24FS8
+// target is 24-bit unorm with stencil like a D24S8 one, 4 bytes a sample: the depth the game writes is rounded to
+// 1/2^24 steps (uniform in 1/distance when reversed) instead of the float's. deko3d only, with banjo_deko3d_depth24.
+REXCVAR_DEFINE_BOOL(wwe2k14_depth_unorm24, false, "WWE2K14",
+                    "D24FS8 (float) depth targets as 24-bit unorm with stencil: half the depth bytes read and written "
+                    "by every fragment (off: 32-bit float with stencil)");
+static bool FloatDepthFlag() {
+  static const bool on = REXCVAR_GET(wwe2k14_depth_unorm24);
+  return on;
+}
 static uint32_t SceneHeight(uint32_t width, uint32_t height) {
   return StripFlag() && width == 1280 && height == 736 ? 720u : height;
 }
@@ -299,6 +310,7 @@ bool BuildTarget(HostSurface &surface, const d3d::SurfaceDesc &desc, uint32_t mi
 } // namespace
 
 bool StripHandOverOn() { return StripFlag(); }  // wwe2k14_strip_handover, for render/draw.cpp
+bool FloatDepthAsUnormOn() { return FloatDepthFlag(); }  // wwe2k14_depth_unorm24, for render/format.cpp
 
 uint64_t SurfaceEpochLocked() { return g_surface_epoch; }  // sa2-nx (2026-10-20, sa2_renut_chain_reuse)
 uint64_t FramebufferEpochLocked() { return g_framebuffer_epoch; }  // sa2-nx (2026-10-20, sa2_renut_chain_reuse)
@@ -464,7 +476,7 @@ HostSurface *GetHostSurfaceSlow(u32 surface_va, const d3d::SurfaceDesc *desc) {
   if (depth && banjo::renut_gpu::Depth24On()) {
     // banjo-nx (2026-10-19, banjo_deko3d_depth24): one view, one format (g_depth_view_formats).
     uint8_t &seen = g_depth_view_formats[TargetKey(*desc, true, plume::RenderFormat::UNKNOWN, scale)];
-    const uint8_t bit = (desc->Format & 0x3F) == 23 ? 2 : 1;
+    const uint8_t bit = (desc->Format & 0x3F) == 23 && !FloatDepthAsUnormOn() ? 2 : 1;  // wwe2k14_depth_unorm24
     if ((seen | bit) == 3 && seen != 3) {
       static uint32_t logged = 0;
       if (logged++ < 8)

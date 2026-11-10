@@ -182,6 +182,7 @@ void DepthHandOverBeforeRetireLocked(HostSurface *surface);
 bool MakeColourImageLocked(const HostSurface &surface, DepthImage &image);
 void RetireColourImageLocked(DepthImage &image);
 void ColourHandOverBeforeRetireLocked(HostSurface *surface);
+bool FloatDepthAsUnormOn();  // wwe2k14 (2026-11-10, wwe2k14_depth_unorm24; surfaces.cpp)
 bool StripHandOverOn();  // wwe2k14 (2026-11-10, wwe2k14_strip_handover; surfaces.cpp)
 // Before a colour target is bound for draws (take = false) or for a clear of its whole colour (take = true).
 void ColourHandOverBeforeBindLocked(HostSurface *surface, bool take);
