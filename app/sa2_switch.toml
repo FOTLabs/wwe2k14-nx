@@ -70,3 +70,6 @@ wwe2k14_group_flip = ""  # "4" on console42: main cpu -0.8 ms but its job wait +
 # wwe2k14_helper_priority, core mask wwe2k14_helper_mask = 0xE). A/B by this line alone, no rebuild.
 wwe2k14_rope_log = false
 wwe2k14_helper_boost = ""  # console43b "rope,jobs,physics": rope start 1.0-1.5 -> 0.5-0.6 ms, job worker 2.0-2.6 -> 0.9, main waits -0.5 ms, but main cpu +0.5: frame unchanged at 1,100 draws
+# The scene's end-of-frame strip copies left in the target's image (console61: 8 fewer image copies a frame, picture fine;
+# the GPU saving is within noise, about 0.1 ms).
+wwe2k14_strip_handover = true

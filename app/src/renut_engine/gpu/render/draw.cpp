@@ -1345,6 +1345,30 @@ static void DropStripClearsLocked(HostSurface *surface) {
     return;
   g_strip_counts[4] += std::erase_if(g_strip_clears, [surface](const StripClear &c) { return c.surface == surface; });
 }
+// Diagnostics: the counters every 600 frames, and the part-width resolves that are not taken as strips (each kind once).
+static void StripReportLocked(const HostSurface *s, const HostTexture *d, const ClearRect &src, i32 dest_x, i32 dest_y,
+                              u32 flags, bool strip, const char *what) {
+  static uint64_t last = 0;
+  const uint64_t frame = TextureFrameLocked();
+  if (frame >= last + 600) {
+    last = frame;
+    RGPU_INFO("[strip] frame {}: {} runs handed over ({} refused), {} strips not copied, clears: {} held, {} made "
+              "after all, {} dropped at a whole clear",
+              frame, g_strip_counts[0], g_strip_counts[5], g_strip_counts[1], g_strip_counts[2], g_strip_counts[3],
+              g_strip_counts[4]);
+  }
+  if (strip || src.x2 - src.x1 >= int32_t(s->width))
+    return;
+  static std::vector<uint64_t> seen;
+  const uint64_t key = (uint64_t(s->guest_va) << 32) ^ d->guest_va ^ (uint64_t(src.x1) << 48) ^ (uint64_t(flags) << 20);
+  if (seen.size() >= 24 || std::find(seen.begin(), seen.end(), key) != seen.end())
+    return;
+  seen.push_back(key);
+  RGPU_INFO("[strip] not a strip ({}): {:08X} {}x{} samples {} -> {:08X} {}x{}, rect ({},{})-({},{}) at ({},{}), "
+            "flags {:X}",
+            what, s->guest_va, s->width, s->height, u32(s->samples), d->guest_va, d->width, d->height, src.x1, src.y1,
+            src.x2, src.y2, dest_x, dest_y, flags);
+}
 enum class StripStep { None, Start, Skip };
 // What this resolve of 'src' of target 's' into 'd' is of a run of strips. 'strip': a full-height strip at its own
 // place into a destination of the target's size. 'held': 'd' holds the target's image as it is now. 'clears': the
@@ -6399,6 +6423,8 @@ void ResolveStateLocked(const u8 *device_state, u32 flags, const ClearRect *sour
                            dest->height == surface->height && src.x2 - src.x1 < int32_t(surface->width);
         const bool held = dest->handed_from == surface && surface->generation == dest->handed_generation &&
                           surface->writes == dest->handed_writes;
+        if (StripOn())
+          StripReportLocked(surface, dest, src, dest_x, dest_y, flags, strip, "depth");
         const StripStep step = StripStepLocked(surface, dest, src, strip, held, false);
         const ClearRect whole_src{0, 0, int32_t(surface->width), int32_t(surface->height)};
         bool started = false;
@@ -6482,6 +6508,8 @@ void ResolveStateLocked(const u8 *device_state, u32 flags, const ClearRect *sour
                            src.x2 - src.x1 < int32_t(surface->width);
         const bool held = dest->colour_from == surface && surface->generation == dest->colour_generation &&
                           surface->writes == dest->colour_writes;
+        if (StripOn())
+          StripReportLocked(surface, dest, src, dest_x, dest_y, flags, strip, "colour");
         const StripStep step = StripStepLocked(surface, dest, src, strip, held, (flags & 0x100) != 0);
         bool handed;
         if (step == StripStep::Skip) {
