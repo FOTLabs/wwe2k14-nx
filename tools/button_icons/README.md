@@ -1,8 +1,10 @@
 # Switch button icons for WWE 2K14
 
 The game's Xbox 360 button prompts (A/B/X/Y, LB/RB, LT/RT, Back/Start, the sticks, the D-pad) are shown as
-Nintendo Switch buttons. Everything here is our own art, drawn by code: no game data and no Nintendo artwork is in
-the repository.
+Nintendo Switch buttons. The art built in is Zacksly's "Switch Button Icons and Controls"
+(https://zacksly.itch.io/switch-button-icons-and-controls, CC BY 3.0; credited in THIRD_PARTY_NOTICES.md), style
+"solid", white. The pack is not in the repository (download it; it is free); `icons.py` is our own drawn fallback,
+used when no pack is given. No game data is in the repository.
 
 ## How it works
 
@@ -14,10 +16,15 @@ the repository.
   elsewhere is a table lookup per upload.
 - The prompts come from one 512 x 512 BC3 atlas of button glyphs on a 64 x 44 grid (hash `aa3341f6b09a3b35`, loaded
   with the menus). `spec.py` lists each glyph's box in it and the icon drawn there.
-- `make_icons.py` draws the icons (`icons.py`), encodes them as BC3 blocks and writes
-  `app/src/renut_engine/gpu/render/texture_replace_data.inc`. Run it after changing the art or the spec:
+- `make_icons.py` takes each icon from the pack (`pack.py`: which of its PNGs make each prompt; two or three are
+  merged for combined directions) or draws it (`icons.py`), fits it in the glyph's box, encodes BC3 blocks and
+  writes `app/src/renut_engine/gpu/render/texture_replace_data.inc`. Run it after changing the art or the spec:
 
-      python tools/button_icons/make_icons.py [--preview sheet.png]
+      python tools/button_icons/make_icons.py --pack "<folder>/Switch Button Icons and Controls" [--style solid|full_solid|outline] [--colour white|black]
+
+  White reads on both the game's red banners and its dark screens; black disappears on the dark ones. At the size
+  the game draws prompts (a 38-texel glyph at about 16 pixels), the thin outer ring of the "solid" style breaks up a
+  little; "full_solid" has none.
 
 ## Settings
 
@@ -35,6 +42,8 @@ LS/RS -> the sticks (pushed in: an arrow onto the stick), the D-pad -> the four 
    `.dds` (the log line `[texreplace] dumped <hash>` names each one) and measure the glyph boxes from its alpha.
 2. Add an entry to `TEXTURES` in `spec.py` (hash, size, format `bc1`/`bc2`/`bc3`/`rgba8`, boxes and icons) and
    run `make_icons.py`.
+
+LT/RT's boxes in the atlas are tall and narrow (24 x 40), so the pack's wide ZL/ZR tabs come out small there.
 
 Not covered yet: any prompts drawn from other textures (in-match HUD prompts, other atlases) — find them with the
 dump the same way.

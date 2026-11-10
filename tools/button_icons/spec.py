@@ -81,6 +81,13 @@ def _patches(glyphs):
     return out
 
 
+# The controller pictures beside each player's slot at character select (128 x 64 BC3): the 360 pad (white, a
+# human player) and its dark outline (the computer). Box: the picture in the texture.
+CONTROLLER_PICTURES = [
+    (0x3770907A37E93150, (25, 4, 102, 59), "PRO_CONTROLLER_WHITE", "player's controller (white Xbox 360 pad)"),
+    (0x1AC1809D6F744DBE, (22, 1, 105, 62), "PRO_CONTROLLER_BLACK", "computer's controller (dark pad outline)"),
+]
+
 TEXTURES = [
     {
         "what": "button glyph atlas (menu prompts), 512x512 BC3",
@@ -89,3 +96,10 @@ TEXTURES = [
         "patches": _patches(BUTTON_ATLAS_GLYPHS),
     },
 ]
+
+for _hash, (_x0, _y0, _x1, _y1), _icon, _what in CONTROLLER_PICTURES:
+    TEXTURES.append({
+        "what": _what + ", 128x64 BC3",
+        "hash": _hash, "width": 128, "height": 64, "format": "bc3",
+        "patches": _patches([(_x0, _y0, _x1, _y1, _icon, None)]),
+    })
