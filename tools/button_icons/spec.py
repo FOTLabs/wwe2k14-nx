@@ -81,6 +81,18 @@ def _patches(glyphs):
     return out
 
 
+# A second glyph atlas in pac/menu/fontHD.pac (256 x 512 BC3, another font's button glyphs): the left block of
+# the first one on the same grid (face buttons one texel smaller), plus RS left-right and up-down below it.
+BUTTON_ATLAS2_GLYPHS = [
+    (4, 2, 39, 37, "Y", "X"),
+    (68, 2, 103, 37, "X", "Y"),
+    (132, 2, 167, 37, "A", "B"),
+    (196, 2, 231, 37, "B", "A"),
+] + [g for g in BUTTON_ATLAS_GLYPHS if g[2] < 256 and g[1] >= 44] + [
+    (4, 308, 47, 347, "RSTICK_L+R", None),
+    (68, 308, 107, 347, "RSTICK_U+D", None),
+]
+
 # The controller pictures beside each player's slot at character select (128 x 64 BC3): the 360 pad (white, a
 # human player) and its dark outline (the computer). Box: the picture in the texture.
 CONTROLLER_PICTURES = [
@@ -94,6 +106,12 @@ TEXTURES = [
         "hash": 0xAA3341F6B09A3B35,
         "width": 512, "height": 512, "format": "bc3",
         "patches": _patches(BUTTON_ATLAS_GLYPHS),
+    },
+    {
+        "what": "second button glyph atlas (another font's prompts), 256x512 BC3",
+        "hash": 0xB7CC925013AE3823,
+        "width": 256, "height": 512, "format": "bc3",
+        "patches": _patches(BUTTON_ATLAS2_GLYPHS),
     },
 ]
 
