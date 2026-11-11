@@ -44,6 +44,12 @@ REXCVAR_DEFINE_BOOL(sa2_renut_batch_clock, true, "SA2/Renderer",
                     "Renut's render thread reads the clock once per batch of work instead of once per item (about "
                     "1,800 items a frame in City Escape); its busy time per frame is the same sum")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// wwe2k14 (2026-11-11, CPU batch A, experiment): no hand-off. Each queued item runs at once on the thread that queued it
+// (the game's Direct3D thread for the draws), under the same lock, in the same order; the render thread stays idle.
+// An item queued from inside a running item runs right after it, as the queue would have had it.
+REXCVAR_DEFINE_BOOL(wwe2k14_render_inline, false, "WWE2K14",
+                    "Experiment: the renderer's queued work runs on the queueing thread at once instead of on the "
+                    "render thread (off: queued)");
 REXCVAR_DEFINE_BOOL(sa2_renut_lockfree_queue, true, "SA2/Renderer",
                     "Renut's render thread takes its work from a lock-free ring (one compare-and-swap a push) instead "
                     "of a vector under the queue's mutex, which every draw of the game thread took and the render "
@@ -449,9 +455,32 @@ bool PushRing(Item &&item, bool draw) {
   return true;
 }
 
+bool InlineOn() {
+  static const bool on = REXCVAR_GET(wwe2k14_render_inline);
+  return on;
+}
+thread_local bool t_inline_running = false;
+thread_local std::vector<Item> t_inline_after;
+
 void Push(std::function<void()> work, bool locked, const void *prefetch0 = nullptr,
           const void *prefetch1 = nullptr, bool draw = false) {
   Start();
+  if (InlineOn()) {  // wwe2k14_render_inline
+    Item item{std::move(work), locked, {prefetch0, prefetch1}};
+    if (t_inline_running) {
+      t_inline_after.push_back(std::move(item));
+      return;
+    }
+    t_inline_running = true;
+    Execute(item);
+    for (size_t i = 0; i < t_inline_after.size(); ++i) {  // (may grow while it runs)
+      Item next = std::move(t_inline_after[i]);
+      Execute(next);
+    }
+    t_inline_after.clear();
+    t_inline_running = false;
+    return;
+  }
   if (LockfreeOn()) {  // sa2-nx (sa2_renut_lockfree_queue)
     Item item{std::move(work), locked, {prefetch0, prefetch1}};
     if (g_accepting.load(std::memory_order_acquire) && PushRing(std::move(item), draw))
