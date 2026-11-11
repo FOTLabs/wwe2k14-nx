@@ -76,3 +76,9 @@ wwe2k14_strip_handover = true
 # The scene's float depth (D24FS8) kept as 24-bit unorm with stencil, 4 bytes a sample instead of 8 (console63, 6-man Hell in a
 # Cell: GPU 22.1 -> about 20.0 ms with the shader split on, 43 -> 47.5 fps, picture fine).
 wwe2k14_depth_unorm24 = true
+# The match frame's two full-screen copies made "after all" (render/draw.cpp, 2026-11-11; console72, one-on-one: the depth
+# resolve is no longer drawn, the 1280x720 colour copy is gone, GPU 16.2-16.5 -> about 15.3 ms, picture fine).
+wwe2k14_depth_unused = true
+wwe2k14_clear_depth_only = true
+wwe2k14_depth_clear_take = true
+wwe2k14_overwrite_take_ps = "2F3E8D9D56040928,CA37495CF408790C,05A619DFCE2EB634,CE94D24C0E6BA31F"

@@ -98,6 +98,7 @@ struct HostSurface {
   float clear_depth = 0.0f;
   uint32_t clear_stencil = 0;
   bool stencil_used = false;
+  bool stencil_stale = false;  // wwe2k14 (2026-11-11, wwe2k14_depth_clear_take): taken at a clear that kept the stencil
 
   // gpu_profile labels of draws with it as the first target: color only,
   // color with depth, depth only. Made on first use.

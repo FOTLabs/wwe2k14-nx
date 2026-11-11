@@ -1330,6 +1330,88 @@ uint32_t ShaderProfileLabel(const Targets &t, const ShaderRecord *ps, const Pipe
   return label;
 }
 
+// wwe2k14 (2026-11-11, GPU time: the match frame's two full-screen copies made "after all"). In a match the scene is
+// drawn straight into the 1280x720 target, resolved whole into the post-processing textures (colour AE190DE0, depth
+// AE190F00: both handed over, no copy), and then, before anything overwrites it:
+//  - the 320x180 blur passes are drawn with the scene's depth target still bound, though they neither test nor write
+//    depth: the bind made the depth resolve after all (a drawn conversion, ~0.7 ms);
+//  - the frame's depth-only clear bound the scene's colour target with it: the colour resolve was copied after all;
+//    and the hand-over would not let the depth texture take the image at that clear, as the stencil is not cleared;
+//  - the composite (a full-screen opaque draw into the scene's target, reading the resolved colour) would copy it too.
+// Four settings, each off in the code:
+//  wwe2k14_depth_unused       a draw with no depth test and no stencil is drawn without its depth target;
+//  wwe2k14_clear_depth_only   a clear of depth or stencil only binds the depth target alone;
+//  wwe2k14_depth_clear_take   a whole depth clear lets the resolved texture take the image though the stencil is
+//                             not cleared (the target's new image has no stencil content: the next use of the
+//                             stencil before a stencil clear is logged, [taken-stencil]);
+//  wwe2k14_overwrite_take_ps  pixel shaders (hashes) whose draw overwrites its whole target, unblended: the resolved
+//                             texture takes the image and the target gets another (the composites).
+REXCVAR_DEFINE_BOOL(wwe2k14_depth_unused, false, "WWE2K14",
+                    "A draw with no depth test and no stencil is drawn without its depth target (off: bound)");
+REXCVAR_DEFINE_BOOL(wwe2k14_clear_depth_only, false, "WWE2K14",
+                    "A clear of depth or stencil only binds the depth target alone (off: with the colour targets)");
+REXCVAR_DEFINE_BOOL(wwe2k14_depth_clear_take, false, "WWE2K14",
+                    "A whole depth clear lets a handed-over depth resolve take the image though the stencil is not "
+                    "cleared (off: the resolve is drawn after all)");
+REXCVAR_DEFINE_STRING(wwe2k14_overwrite_take_ps, "", "WWE2K14",
+                      "Pixel shader hashes (hex, comma separated) whose unblended draw overwrites its whole target: "
+                      "a handed-over colour resolve takes the image instead of being copied (empty: off)");
+static bool DepthUnusedOn() {
+  static const bool on = REXCVAR_GET(wwe2k14_depth_unused);
+  return on;
+}
+static bool ClearDepthOnlyOn() {
+  static const bool on = REXCVAR_GET(wwe2k14_clear_depth_only);
+  return on;
+}
+static bool DepthClearTakeOn() {
+  static const bool on = REXCVAR_GET(wwe2k14_depth_clear_take);
+  return on;
+}
+static bool OverwritesTarget(uint64_t ps_hash) {
+  static const std::vector<uint64_t> list = [] {
+    std::vector<uint64_t> v;
+    const std::string s = REXCVAR_GET(wwe2k14_overwrite_take_ps);
+    for (size_t at = 0; at < s.size();) {
+      size_t end = s.find(',', at);
+      if (end == std::string::npos)
+        end = s.size();
+      if (end > at)
+        v.push_back(std::strtoull(s.substr(at, end - at).c_str(), nullptr, 16));
+      at = end + 1;
+    }
+    return v;
+  }();
+  return !list.empty() && std::find(list.begin(), list.end(), ps_hash) != list.end();
+}
+static uint64_t g_copy_fix_counts[4];  // draws without their depth, depth-only clears, depth takes, colour takes
+
+// wwe2k14 (2026-11-11, wwe2k14_gpu_resolve_split): the GPU profile's resolve time by copy: what kind (a resolve the
+// hand-over did not take, or a handed-over one made after all when its target was bound again), which way (drawn or
+// the copy engine), the source target's size, the destination and the rect. Diagnostics, as banjo_renut_diag_gpu_shaders.
+REXCVAR_DEFINE_BOOL(wwe2k14_gpu_resolve_split, false, "WWE2K14",
+                    "Diagnostics: the GPU profile's resolve and copy time per copy (kind, sizes, destination)");
+static bool ResolveSplitOn() {
+  static const bool on = REXCVAR_GET(wwe2k14_gpu_resolve_split);
+  return on;
+}
+static const char *g_split_why = "resolve";  // "materialise" while a handed-over resolve is made after all
+static void ResolveSplitMark(const char *kind, const HostSurface *s, const HostTexture *d, uint32_t w, uint32_t h) {
+  if (!ResolveSplitOn() || !gpu_profile::Timed())
+    return;
+  const uint64_t k = (uint64_t(d->guest_va) << 32) ^ (uint64_t(s->width) << 20) ^ (uint64_t(s->height) << 8) ^
+                     (uint64_t(w) << 44) ^ (uint64_t(h) << 52) ^ uint64_t(uintptr_t(kind)) ^
+                     (uint64_t(uintptr_t(g_split_why)) << 1);
+  static std::unordered_map<uint64_t, uint32_t> labels;
+  auto it = labels.find(k);
+  if (it == labels.end()) {
+    const std::string name = fmt::format("{} {}: {}x{} fmt {} -> {:08X} {}x{}, rect {}x{}", g_split_why, kind, s->width,
+                                         s->height, u32(s->format), d->guest_va, d->width, d->height, w, h);
+    it = labels.emplace(k, gpu_profile::Label(name)).first;
+  }
+  gpu_profile::Mark(State(), it->second);
+}
+
 // ---------------------------------------------------------------------------
 // Strip hand-over (wwe2k14, 2026-11-10, wwe2k14_strip_handover)
 // ---------------------------------------------------------------------------
@@ -4563,6 +4645,33 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
       g_targets_reuse.targets = targets;
     }
   }
+  // wwe2k14 (2026-11-11, wwe2k14_depth_unused): no depth test (RB_DEPTHCONTROL bit 1) and no stencil (bit 0): the draw
+  // neither reads nor writes its depth target, and binding it makes a handed-over depth resolve after all.
+  if (targets.depth && targets.color_count && DepthUnusedOn() &&
+      !(u32(device.dev().m_ControlPacket.DepthControl) & 3u)) {
+    targets.depth = nullptr;
+    ++g_copy_fix_counts[0];
+  }
+  // wwe2k14 (2026-11-11, wwe2k14_depth_clear_take): the stencil of an image taken at a clear that kept the stencil.
+  if (targets.depth && targets.depth->stencil_stale &&
+      (u32(device.dev().m_ControlPacket.DepthControl) & 1u)) {
+    static uint32_t logged = 0;
+    if (logged++ < 8)
+      RGPU_WARN("[taken-stencil] a draw tests the stencil of {:08X}, whose image was taken at a depth-only clear: "
+                "the stencil it reads is not the game's (wwe2k14_depth_clear_take)", targets.depth->guest_va);
+  }
+  // wwe2k14 (2026-11-11, wwe2k14_overwrite_take_ps): a listed shader's unblended draw of every channel overwrites its
+  // whole target: the textures holding the target's image take it (the target gets another) instead of a copy. Here,
+  // before the draw's own textures are looked up (it reads the resolved colour).
+  if (ps && targets.color_count == 1 && targets.colors[0]->handed && OverwritesTarget(ps->hash) &&
+      (u32(device.dev().m_ControlPacket.BlendControl0) & 0x1FFF1FFF) == 0x00010001 &&
+      (u32(device.dev().m_ValuesPacket.ColorMask) & 0xF) == 0xF) {
+    ColourHandOverBeforeBindLocked(targets.colors[0], true);
+    if (!(++g_copy_fix_counts[3] % 3600) || g_copy_fix_counts[3] == 60)
+      RGPU_INFO("[copyfix] so far: {} draws without their unused depth target, {} depth-only clears bound alone, {} "
+                "depth images taken at a clear that keeps the stencil, {} colour images taken at an overwriting draw",
+                g_copy_fix_counts[0], g_copy_fix_counts[1], g_copy_fix_counts[2], g_copy_fix_counts[3]);
+  }
   // banjo-nx (2026-10-20, NOT exact, banjo_renut_fur_shells = N > 1, the user's call): the fur family's meshes are drawn
   // once a shell, shell by shell (each shell draws every part of the body: RenderDoc of Ryujinx shows the same four
   // parts repeating); of each part's draws in a frame (the same shaders and index range) every Nth is drawn, the first
@@ -5378,8 +5487,20 @@ namespace {
 // through the 8-bit view of that EDRAM, then adds the glow particles through a
 // 16-bit float view; the float target kept the frames before, and the glow
 // piled up into drips.
-void ClearTargets(const Targets &t, u32 flags, const plume::RenderRect &rect, const float color[4],
+void ClearTargets(const Targets &all, u32 flags, const plume::RenderRect &rect, const float color[4],
                   float depth, u32 stencil) {
+  // wwe2k14 (2026-11-11, wwe2k14_clear_depth_only): no colour is cleared: the depth target alone (binding the colour
+  // targets would copy their handed-over resolves).
+  Targets only;
+  const bool depth_only = !(flags & 0xF) && all.depth && all.color_count && ClearDepthOnlyOn();
+  if (depth_only) {
+    only = all;
+    for (uint32_t i = 0; i < only.color_count; ++i)
+      only.colors[i] = nullptr;
+    only.color_count = 0;
+    ++g_copy_fix_counts[1];
+  }
+  const Targets &t = depth_only ? only : all;
   if (banjo::renut_gpu::ResolveTraceOn()) {
     RGPU_INFO("[trace] clear {:X} rect ({},{})-({},{}) of {}x{}, colour {} {} {} {}, depth {}, stencil {}", flags,
               rect.left, rect.top, rect.right, rect.bottom, t.width, t.height, color[0], color[1], color[2], color[3],
@@ -5403,8 +5524,10 @@ void ClearTargets(const Targets &t, u32 flags, const plume::RenderRect &rect, co
         rect.right >= int32_t(t.colors[i]->width) && rect.bottom >= int32_t(t.colors[i]->height))
       ColourHandOverBeforeBindLocked(t.colors[i], true);
   }
-  if (t.depth && (flags & 0x20))
+  if (t.depth && (flags & 0x20)) {
     t.depth->stencil_used = true;
+    t.depth->stencil_stale = false;  // wwe2k14_depth_clear_take
+  }
   if (!BindTargets(t))
     return;
   plume::RenderCommandList *cmd = State().command_list;
@@ -5512,6 +5635,8 @@ bool ResolveDepth(HostSurface *surface, HostTexture *dest, const ClearRect &src,
   plume::RenderCommandList *cmd = s.command_list;
   static const uint32_t kProfileLabel = gpu_profile::Label("depth resolves");
   gpu_profile::Mark(s, kProfileLabel);
+  ResolveSplitMark(words ? "depth drawn with words" : "depth drawn", surface, dest, uint32_t(src.x2 - src.x1),
+                   uint32_t(src.y2 - src.y1));
   TransitionSurfaceLocked(surface, plume::RenderTextureLayout::SHADER_READ);
   TransitionTextureLocked(dest, plume::RenderTextureLayout::COLOR_WRITE);
   TransitionTextureLocked(dest->words.get(), plume::RenderTextureLayout::COLOR_WRITE);
@@ -5591,7 +5716,10 @@ bool MaterialiseLocked(HostTexture &d, bool words) {
     const bool same = source->texture && source->generation == d.handed_generation &&
                       source->writes == d.handed_writes;
     UnhandLocked(d);
-    if (same && ResolveDepth(source, &d, src, d.last_dest_x, d.last_dest_y, words)) {
+    g_split_why = "materialise";  // wwe2k14_gpu_resolve_split
+    const bool made = same && ResolveDepth(source, &d, src, d.last_dest_x, d.last_dest_y, words);
+    g_split_why = "resolve";
+    if (made) {
       d.words_current = words;
       banjo::renut_gpu::CountHandOver(3);
       return true;
@@ -5684,7 +5812,8 @@ bool TakeImageLocked(HostTexture &d, HostSurface &s) {
 void DepthHandOverBeforeBindLocked(HostSurface *surface, const plume::RenderRect *clear_rect, u32 clear_flags) {
   if (!surface || !surface->handed)
     return;
-  bool take = clear_rect && (clear_flags & 0x10) && ((clear_flags & 0x20) || !surface->stencil_used) &&
+  bool take = clear_rect && (clear_flags & 0x10) &&
+              ((clear_flags & 0x20) || !surface->stencil_used || DepthClearTakeOn()) &&
               clear_rect->left <= 0 && clear_rect->top <= 0 && clear_rect->right >= int32_t(surface->width) &&
               clear_rect->bottom >= int32_t(surface->height);
   std::vector<HostTexture *> holders;
@@ -5697,6 +5826,10 @@ void DepthHandOverBeforeBindLocked(HostSurface *surface, const plume::RenderRect
     if (take && surface->generation == d.handed_generation && surface->writes == d.handed_writes &&
         TakeImageLocked(d, *surface)) {
       take = false;
+      if (!(clear_flags & 0x20) && surface->stencil_used) {
+        ++g_copy_fix_counts[2];  // wwe2k14_depth_clear_take
+        surface->stencil_stale = true;
+      }
       continue;
     }
     MaterialiseLocked(d, false);
@@ -6078,6 +6211,9 @@ void CopyColourResolveLocked(HostSurface *surface, HostTexture *dest, const plum
                              uint32_t host_y, uint32_t slice, uint32_t z) {
   plume::RenderCommandList *cmd = State().command_list;
   g_bound.framebuffer = nullptr;
+  ResolveSplitMark(IsDeko3D() && banjo::renut_gpu::DrawResolvesOn() && slice == 0 && z == 0 ? "colour (draw path)"
+                                                                                           : "colour (copy engine)",
+                   surface, dest, uint32_t(rect.right - rect.left), uint32_t(rect.bottom - rect.top));
   if (IsDeko3D() && banjo::renut_gpu::DrawResolvesOn() && slice == 0 && z == 0 &&
       DrawResolveCopy(surface, dest, rect, host_x, host_y)) {
     // banjo-nx (2026-10-18): drawn, not copied (deko3d).
@@ -6137,7 +6273,9 @@ bool ColourMaterialiseLocked(HostTexture &d) {
       banjo::renut_gpu::CountHandOver(5);  // lost: the target changed without a bind (none expected)
       return false;
     }
+    g_split_why = "materialise";  // wwe2k14_gpu_resolve_split
     CopyColourResolveLocked(source, &d, WholeHostRect(*source, d), 0, 0, 0, 0);
+    g_split_why = "resolve";
     return true;
   }
   if (!d.colour_held || !d.colour_current)
