@@ -3,6 +3,7 @@
  */
 #include "wwe2k14_renderer_stats.h"
 #include "renut_engine/gpu/render/draw.h"
+#include "renut_engine/gpu/render/draw_prof.h"
 
 #include <algorithm>
 #include <array>
@@ -152,7 +153,47 @@ REXCVAR_DECLARE(bool, sa2_renut_neon_compare);  // sa2-nx (2026-10-20): backend/
 
 namespace renut::gpu {
 
-ChainHint g_chain_hint;  // sa2-nx (2026-10-20): draw.h
+ChainHint g_chain_hint;
+REXCVAR_DEFINE_BOOL(wwe2k14_draw_prof, false, "WWE2K14",
+                    "Diagnostics: a draw's CPU time by step ([drawprof] with the 10 s report; render/draw_prof.h)");
+namespace drawprof {
+bool g_on = false;
+uint64_t g_ticks[kSteps] = {}, g_last = 0, g_draws = 0;
+uint32_t g_step = kOutside;
+void Report() {
+  static bool latched = false;
+  if (!latched) {
+    latched = true;
+    g_on = REXCVAR_GET(wwe2k14_draw_prof);
+    g_last = Tick();
+    return;
+  }
+  if (!g_on || !g_draws)
+    return;
+  static const char *const kNames[kSteps] = {"outside", "capture", "apply", "shaders", "const prep", "targets",
+                                             "textures", "viewport", "geometry", "fetch+const", "pipeline", "bind",
+                                             "streams+draw", "after", "vertex fills", "texture fills",
+                                             "kick", "present"};
+#if defined(__aarch64__)
+  uint64_t hz;
+  __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(hz));
+  const double ns = 1e9 / double(hz);
+#else
+  const double ns = 1.0 / 3.6;  // PC: roughly, for the proportions only
+#endif
+  std::string line;
+  double in_draw = 0;
+  for (uint32_t i = 1; i < kSteps; ++i)
+    in_draw += double(g_ticks[i]);
+  for (uint32_t i = 1; i < kSteps; ++i)
+    line += fmt::format("{}{} {:.2f}", i > 1 ? ", " : "", kNames[i], double(g_ticks[i]) * ns / 1000.0 / double(g_draws));
+  RGPU_INFO("[drawprof] {} draws, {:.2f} us a draw in all; us a draw: {}", g_draws,
+            in_draw * ns / 1000.0 / double(g_draws), line);
+  for (uint64_t &t : g_ticks)
+    t = 0;
+  g_draws = 0;
+}
+}  // namespace drawprof  // sa2-nx (2026-10-20): draw.h
 
 namespace {
 
@@ -4302,6 +4343,7 @@ bool SameTargets(const Targets &a, const Targets &b) {
 }
 
 bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayConstants *replay) {
+  drawprof::Mark(drawprof::kShaders);
   ++g_trace_draws;
   auto &s = State();
   const GuestDevice device(device_state);
@@ -4369,6 +4411,7 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
   }
   // Earlier memexport results reach guest memory before this draw reads them
   // (WaitForExportsLocked may submit the list: before anything is recorded).
+  drawprof::Mark(drawprof::kConstPrep);
   const FloatConstants vs_constants = DrawFloatConstants(device_state, replay, false);
   const FloatConstants ps_constants = DrawFloatConstants(device_state, replay, true);
   // wwe2k14 (2026-11-06, fighters): wwe2k14_const_dump_ps's draws, every distinct constant set once.
@@ -4466,6 +4509,7 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
   }
   if (!Video::EnsureCommandListLocked())
     return false;
+  drawprof::Mark(drawprof::kTargets);
   SyncBound(s);
 
   plume::RenderShader *host_vs = GetHostShader(vs);
@@ -4580,6 +4624,7 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
   SharedConstants sc;
   // sa2-nx (2026-10-20, sa2_renut_shared_partial_clear): FillTextures writes all 128 texture and 32 sampler words (its
   // first loop, or the chain's copy of a previous draw's), so only what follows them is zeroed (848 of 1,360 bytes).
+  drawprof::Mark(drawprof::kTextures);
   static_assert(offsetof(SharedConstants, booleans) == sizeof(sc.texture_indices) + sizeof(sc.sampler_indices));
   static const bool partial_clear = REXCVAR_GET(sa2_renut_shared_partial_clear);
   if (partial_clear)
@@ -4682,6 +4727,7 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
     treuse.seq = chain.seq;
   g_handover_targets = nullptr;
 
+  drawprof::Mark(drawprof::kViewport);
   const d3d::Device &dev = device.dev();
   const u8 *bools = reinterpret_cast<const u8 *>(&dev.m_Constants.VertexShaderB[0]);
   // banjo-nx (2026-10-19, render-thread proposal 22): SwapEndian(2, ...) (8in32) inline: eight byte swaps, vectorised.
@@ -4765,6 +4811,7 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
   }
 
   Geometry geometry;
+  drawprof::Mark(drawprof::kGeometry);
   if (call.tessellation ? !PrepareTessellation(device, call, geometry, sc.tessellation)
                         : !PrepareGeometry(device, call, geometry)) {
     return false;
@@ -4788,6 +4835,7 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
     }();
     g_dump_fetch = want && vs->hash == want;
   }
+  drawprof::Mark(drawprof::kFetchConst);
   UploadAllocation fetch_alloc = UploadVertexFetchData(device, call, fetch_mask, sc);
   if (g_dump_fetch) {
     static uint32_t logged = 0;
@@ -4923,6 +4971,7 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
     PipelineKey key{};
   };
   static KeyReuse reuse;
+  drawprof::Mark(drawprof::kPipeline);
   static const bool reuse_on = REXCVAR_GET(sa2_renut_chain_reuse);
   static const bool reuse_verify = reuse_on && REXCVAR_GET(sa2_renut_chain_reuse_verify);
   const ChainHint &hint = chain;
@@ -5041,6 +5090,7 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
                 pipeline != nullptr);
     }
   }
+  drawprof::Mark(drawprof::kBind);
   if (!pipeline || !BindTargets(targets))
     return false;
   plume::RenderCommandList *cmd = s.command_list;
@@ -5123,6 +5173,7 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
     SetRootDescriptor(cmd, plume::RenderBufferReference(memexport), kDrawRootMemExport);
   }
 
+  drawprof::Mark(drawprof::kStreams);
   if (!BindStreams(device, call, *vs, shader_strides, declaration->layout,
                    declaration->layout_hash, geometry, gpu_streams)) {
     return false;

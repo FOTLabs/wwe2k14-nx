@@ -29,6 +29,7 @@
 #include "renut_engine/gpu/banjo_renut_tuning.h"
 #include "renut_engine/gpu/sa2_line_compare.h"
 #include "renut_engine/gpu/sa2_setter_marks.h"
+#include "renut_engine/gpu/render/draw_prof.h"  // wwe2k14 (2026-11-11)
 #include "renut_engine/gpu/backend/video.h"
 #include "renut_engine/gpu/render/draw.h"
 #include "renut_engine/gpu/render/textures.h"
@@ -633,15 +634,21 @@ void DrawKickLocked() {
   const uint32_t draws = Video::ListDrawsLocked();
   if (draws == 0 || draws % every != 0)
     return;
+  drawprof::Mark(drawprof::kFills);
   FlushVertexFillsLocked();
+  drawprof::Mark(drawprof::kTexFills);
   FlushTextureFillsLocked();
+  drawprof::Mark(drawprof::kKick);
   Video::KickLocked();
+  drawprof::Mark(drawprof::kAfter);
 }
 
 void QueueCapture(DrawCapture *capture) {
   // sa2-nx (2026-10-20, sa2_renut_prefetch_next): the capture and its device bytes, written on the game thread's core,
   // are fetched into the render thread's cache while it does the item before this one.
   render_thread::QueuePrefetched(capture, capture->state.data(), [capture] {
+    drawprof::Mark(drawprof::kApply);
+    ++drawprof::g_draws;
     DrawCall call = capture->call;
     if (!capture->vertices.empty())
       call.up_vertices = capture->vertices.data();
@@ -656,9 +663,11 @@ void QueueCapture(DrawCapture *capture) {
     } else {
       DrawStateLocked(device, call);
     }
+    drawprof::Mark(drawprof::kAfter);
     g_chain_hint = {};  // sa2-nx: only for the draw itself
     g_capture_pool.Give(capture, true);
     DrawKickLocked();  // wwe2k14 (2026-11-07, wwe2k14_draw_kick)
+    drawprof::Mark(drawprof::kOutside);
   });
 }
 
@@ -978,6 +987,7 @@ void QueueDraw(u32 device_va, const DrawCall &call, u32 up_vertex_bytes, u32 up_
   ChainGuard chain;
   if (DeltasOn())
     chain = ChainGuard(g_delta.mutex);
+  drawprof::Mark(drawprof::kCapture);  // (meaningful with wwe2k14_render_inline: one thread)
   DrawCapture *capture = DeltasOn() ? CaptureDelta(device_va, call) : Capture(device_va, call);
   if (!capture)
     return;

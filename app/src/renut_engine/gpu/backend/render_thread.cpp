@@ -15,6 +15,8 @@
 #include <rex/input/read_hook.h>  // sa2-nx (2026-10-20): late input on SA2's reads
 #include <vector>
 
+#include "renut_engine/gpu/render/draw_prof.h"  // wwe2k14 (2026-11-11)
+
 #include "renut_engine/display_sync.h"  // sa2-nx (2026-10-28): the late input's margin (sa2_renut_queue_drain)
 #include "renut_engine/perf/frame_stats.h"
 #include "renut_engine/gpu/guest/guest_memory.h"
@@ -660,7 +662,9 @@ uint64_t QueueFrame(std::function<void()> work) {
     ++g_frames_queued;
   }
   QueueUnlocked([work = std::move(work)] {
+    ::renut::gpu::drawprof::Mark(::renut::gpu::drawprof::kPresent);  // wwe2k14_draw_prof
     work();
+    ::renut::gpu::drawprof::Mark(::renut::gpu::drawprof::kOutside);
     // The frame's work includes this item's (the present); Run adds the whole
     // item afterwards, so what is left of it counts to the next frame.
     const Clock::duration so_far = Clock::now() - g_item_start;

@@ -74,7 +74,8 @@ def main():
             threads[int(parts[1])] = (parts[3], int(parts[4]), float(parts[5]))
         elif line and not line.startswith('#'):
             parts = line.split(';')
-            frames = [(int(parts[i]), int(parts[i + 1], 16)) for i in range(1, len(parts) - 1, 2)]
+            frames = [(int(parts[i]) if parts[i] != '-' else -1, int(parts[i + 1], 16))  # '-': outside every module
+                      for i in range(1, len(parts) - 1, 2)]
             samples.append((int(parts[0]), frames))
     exe_module = next(i for i, n in modules.items() if n.lower() == os.path.basename(a.exe).lower())
 
