@@ -82,3 +82,6 @@ wwe2k14_depth_unused = true
 wwe2k14_clear_depth_only = true
 wwe2k14_depth_clear_take = true
 wwe2k14_overwrite_take_ps = "2F3E8D9D56040928,CA37495CF408790C,05A619DFCE2EB634,CE94D24C0E6BA31F"
+# The CPU skinning's faster native loop (wwe2k14_native_skin.cpp; console74, one-on-one, timed against the first loop in the
+# same run: 1.82 -> 1.39 ms a frame, 92 -> 71 ns a vertex; bit-identical on PC).
+wwe2k14_native_skin_fast = true
