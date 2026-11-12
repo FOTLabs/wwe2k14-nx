@@ -251,10 +251,12 @@ void OnSwap() {
 
 using namespace wwe2k14::stageprof;
 
-// The draw-command writer (opcode 21; more than one thread calls it): counted.
+// The draw-command writer (opcode 21; more than one thread calls it): counted. The call itself goes to
+// wwe2k14_native_cmdwrite.cpp (native or the original, wwe2k14_native_cmdwrite): a function has one override.
+void wwe2k14_cmdwrite_82BB27D8(PPCContext& ctx, uint8_t* base);
 REX_HOOK_RAW(sub_82BB27D8) {
   if (On()) g_written.fetch_add(1, std::memory_order_relaxed);
-  __imp__sub_82BB27D8(ctx, base);
+  wwe2k14_cmdwrite_82BB27D8(ctx, base);
 }
 // The main thread: the one that arrives at the frame barrier through sub_82260588 (console40's wait stacks).
 REX_HOOK_RAW(sub_82260588) {

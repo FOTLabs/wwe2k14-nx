@@ -107,6 +107,19 @@ REXCVAR_DEFINE_BOOL(sa2_renut_setters_precise, false, "SA2/Renderer",
                     "2026-10-28): on the console the setters' own work cost about 2 ms a frame more than the draws "
                     "saved (SA2's setters were native already). Off: their marks and dirty bits as before")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// wwe2k14 (2026-11-11): CapturePool::PrefetchChainNext and CaptureDelta's constant groups below.
+REXCVAR_DEFINE_BOOL(wwe2k14_capture_prefetch_next, false, "WWE2K14",
+                    "Renut's renderer (sa2_renut_snapshot_deltas): every draw of the chain prefetches the next draws' "
+                    "captures for writing (16 lines of the next delta buffer), with sa2_renut_marks_copy off too (the "
+                    "compared deltas of the split threads write a capture the render thread had last). A prefetch only: "
+                    "the same bytes. Off: only with sa2_renut_marks_copy, 8 lines, as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(wwe2k14_capture_const_compare, false, "WWE2K14",
+                    "Renut's renderer (sa2_renut_snapshot_deltas): a draw of the chain compares each float constant "
+                    "group marked dirty with the chain's shadow (the render thread's device) and leaves out those that "
+                    "are the same, so fewer bytes go to the render thread; the shadow keeps the groups shipped. Counts "
+                    "with the 10 s \"[renut] device snapshots\" line. Off: every dirty group shipped")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 REXCVAR_DECLARE(bool, sa2_renut_lockfree_queue);  // backend/render_thread.cpp
 
 namespace renut::gpu {
@@ -122,6 +135,7 @@ struct QueuedKeys {
   bool ready = false;
   bool deltas = false, constants = false, batches = false, neon = false, deferred = false, narrow = false;
   bool verify = false, marks = false, check = false, copy = false, precise = false, spin = false;
+  bool prefetch_next = false, const_compare = false;  // wwe2k14 (2026-11-11)
 };
 QueuedKeys g_keys;
 [[gnu::noinline]] void LatchKeys() {
@@ -142,6 +156,8 @@ QueuedKeys g_keys;
   k.copy = k.marks && REXCVAR_GET(sa2_renut_marks_copy);
   k.precise = k.marks && REXCVAR_GET(sa2_renut_setters_precise);
   k.spin = REXCVAR_GET(sa2_renut_lockfree_queue);
+  k.prefetch_next = k.deltas && REXCVAR_GET(wwe2k14_capture_prefetch_next);
+  k.const_compare = k.deltas && REXCVAR_GET(wwe2k14_capture_const_compare);
   k.ready = false;
   g_keys = k;
   std::atomic_thread_fence(std::memory_order_release);
@@ -232,11 +248,13 @@ public:
   // buffer (its first lines: the header and a few chunks), into the game thread's cache for writing while this draw is
   // made. CaptureDelta's samples were spread over its first stores into a capture (its call, its header, the pooled
   // vector's lines). Under g_delta.mutex, as Take(true).
-  void PrefetchChainNext() const {
+  // wwe2k14 (2026-11-11, wwe2k14_capture_prefetch_next): 'lines' of the delta buffer (8 before; 16 with the key, as a
+  // compared delta is about 900 bytes). A pooled capture's buffer is empty (no data) or at least a whole device.
+  void PrefetchChainNext(u32 lines) const {
     const size_t n = chain_taken_.size();
     if (n >= 1) {
       if (const u8 *s = chain_taken_[n - 1]->state.data()) {
-        for (u32 k = 0; k < 8; ++k)
+        for (u32 k = 0; k < lines; ++k)
           __builtin_prefetch(s + 64 * k, 1);
       }
     }
@@ -414,6 +432,27 @@ bool DeltaChunkDiffers(const u8 *a, const u8 *b) {
   return diff != 0;
 }
 
+// wwe2k14 (2026-11-11, wwe2k14_capture_const_compare): 'dirty' (an m_Pending mask, bit 63 - group) without the groups
+// whose 64 bytes at 'from' are those at 'shadow' (both the start of the same shader's constants); the groups kept are
+// copied into 'shadow'. Their lines are prefetched first, so the shadow's misses overlap.
+uint64_t DropUnchangedGroups(uint64_t dirty, const u8 *from, u8 *shadow, bool neon) {
+  for (uint64_t bits = dirty; bits; bits &= bits - 1) {
+    const u32 at = (63 - u32(std::countr_zero(bits))) * kDeltaUnitBytes;
+    __builtin_prefetch(from + at);
+    __builtin_prefetch(shadow + at, 1);
+  }
+  uint64_t kept = dirty;
+  for (uint64_t bits = dirty; bits; bits &= bits - 1) {
+    const u32 bit = u32(std::countr_zero(bits));
+    const u32 at = (63 - bit) * kDeltaUnitBytes;
+    if (sa2::renut::Line64Differs(from + at, shadow + at, neon))
+      std::memcpy(shadow + at, from + at, kDeltaUnitBytes);
+    else
+      kept &= ~(uint64_t(1) << bit);
+  }
+  return kept;
+}
+
 // sa2-nx (2026-10-28, sa2_renut_lockfree_queue): the chain's lock. The game thread takes it for every draw (making and
 // queueing its delta), and nothing else but the frame's start and the 10 s report: an uncontended std::mutex there was
 // a call into newlib and libnx each way (mutexLock / mutexUnlock / pthread_mutex_lock: 2 % of the game thread in the 2P
@@ -471,8 +510,10 @@ struct DeltaChain {
   // render thread's with no dirty bit: the precise setters go off for the session), and the chunks a delta copied as
   // marked (sa2_renut_marks_copy, the report's).
   uint64_t const_misses = 0, copied = 0;
+  uint64_t const_dropped = 0;  // wwe2k14 (2026-11-11, wwe2k14_capture_const_compare): groups left out (the report's)
   u32 const_check_next = 0;  // the first of the 16 groups the next check compares
-  alignas(64) u8 shadow[d3d::kDeviceSnapshotSize];  // the device at its last draw (the chunks)
+  // The device at its last draw (the chunks; with wwe2k14_capture_const_compare the float constants too).
+  alignas(64) u8 shadow[d3d::kDeviceSnapshotSize];
   alignas(64) u8 const_shadow[512 * 16];  // sa2-nx: the float constants the render thread's device has (precise)
 };
 DeltaChain g_delta;
@@ -503,6 +544,9 @@ bool SetterMarksCheckOn() { return Keys().check; }
 // sa2-nx (2026-10-28): sa2_renut_marks_copy and sa2_renut_setters_precise (both with the marks only).
 bool MarksCopyOn() { return Keys().copy; }
 bool SettersPreciseOn() { return Keys().precise; }
+// wwe2k14 (2026-11-11): wwe2k14_capture_prefetch_next and wwe2k14_capture_const_compare (both with the deltas only).
+bool CapturePrefetchNextOn() { return Keys().prefetch_next; }
+bool ConstCompareOn() { return Keys().const_compare; }
 
 // The original draw calls consume the device's dirty masks as they write
 // their packets; a snapshot taken after this has them clear, as the command
@@ -696,8 +740,10 @@ DrawCapture *CaptureDelta(u32 device_va, const DrawCall &call) {
     return nullptr;
   DeltaChain &c = g_delta;
   DrawCapture *capture = g_capture_pool.Take(true);
-  if (MarksCopyOn())
-    g_capture_pool.PrefetchChainNext();  // sa2-nx (2026-10-28): the next draws' captures, for writing
+  if (CapturePrefetchNextOn())
+    g_capture_pool.PrefetchChainNext(16);  // wwe2k14 (2026-11-11, wwe2k14_capture_prefetch_next): every draw
+  else if (MarksCopyOn())
+    g_capture_pool.PrefetchChainNext(8);  // sa2-nx (2026-10-28): the next draws' captures, for writing
   capture->call = call;
   capture->call.up_vertices = nullptr;
   capture->call.up_indices = nullptr;
@@ -874,6 +920,18 @@ DrawCapture *CaptureDelta(u32 device_va, const DrawCall &call) {
         }
       }
     }
+    // wwe2k14 (2026-11-11, wwe2k14_capture_const_compare): a dirty group whose bytes are the shadow's is left out. The
+    // shadow's constants are the render thread's device's: the rebase copied the whole device into both, and every
+    // group shipped since went into both (DropUnchangedGroups copies the kept ones). A group left out leaves that
+    // device's bytes as they are, and the constant uploads' compares (draw.cpp PushFloatConstants: a dirty bit only
+    // makes a compare) skip only groups whose bytes did not change. The chunks are not touched. After the check above,
+    // which may add groups.
+    if (ConstCompareOn()) {
+      const uint64_t dirty_groups = uint64_t(std::popcount(vs) + std::popcount(ps));
+      vs = DropUnchangedGroups(vs, bytes + kDeltaVertexF, c.shadow + kDeltaVertexF, neon);
+      ps = DropUnchangedGroups(ps, bytes + kDeltaPixelF, c.shadow + kDeltaPixelF, neon);
+      c.const_dropped += dirty_groups - uint64_t(std::popcount(vs) + std::popcount(ps));
+    }
     for (const auto [dirty, base] : {std::pair{vs, kDeltaVertexF}, std::pair{ps, kDeltaPixelF}}) {
       ForEachGroupRun(dirty, [&](u32 first, u32 count) {
         const u32 group_bytes = count * kDeltaUnitBytes;
@@ -924,6 +982,7 @@ std::string SnapshotDeltaReport() {
   if (!DeltasOn())
     return {};
   uint64_t deltas, rebases, bytes, chunks, groups, whole, compared, checks, misses, copied, const_misses;
+  uint64_t const_dropped;  // wwe2k14 (2026-11-11)
   bool marks_off, precise;
   uint32_t by_chunk[128];  // wwe2k14 (2026-11-08)
   {
@@ -943,8 +1002,9 @@ std::string SnapshotDeltaReport() {
     copied = g_delta.copied;              // sa2-nx (sa2_renut_marks_copy)
     const_misses = g_delta.const_misses;  // sa2-nx (sa2_renut_setters_precise): the session's
     precise = sa2::renut::g_setters_precise;
+    const_dropped = g_delta.const_dropped;  // wwe2k14 (2026-11-11, wwe2k14_capture_const_compare)
     g_delta.deltas = g_delta.rebases = g_delta.bytes = g_delta.chunks = g_delta.groups = 0;
-    g_delta.compared = g_delta.checks = g_delta.copied = 0;
+    g_delta.compared = g_delta.checks = g_delta.copied = g_delta.const_dropped = 0;
   }
   const uint64_t draws = deltas + rebases;
   if (!draws)
@@ -972,6 +1032,13 @@ std::string SnapshotDeltaReport() {
                           "without a dirty bit this session",
                           precise ? "on" : "off", const_misses);
   }
+  if (ConstCompareOn()) {  // wwe2k14 (2026-11-11): a rebase keeps the whole device, the rest of the bytes are deltas
+    const uint64_t delta_bytes = bytes - std::min<uint64_t>(bytes, rebases * uint64_t(d3d::kDeviceSnapshotSize));
+    line += fmt::format("; constant compare (wwe2k14_capture_const_compare): {:.1f} unchanged groups left out and "
+                        "{:.0f} bytes shipped a delta",
+                        double(const_dropped) / per_delta, double(delta_bytes) / per_delta);
+  }
+  line += ChainReuseReport();  // wwe2k14 (2026-11-11, wwe2k14_reuse_stats; render/draw.cpp): empty when off
   if (DeltasVerifyOn()) {
     line += fmt::format("; verify: {} draws checked, {} differ", g_delta_verified.exchange(0, std::memory_order_relaxed),
                         g_delta_differ.exchange(0, std::memory_order_relaxed));

@@ -72,6 +72,8 @@ set(SA2_SOURCES
     # WWE 2K14: the job dispatcher's lost "done" event with few cores (from Jarrodfeng's port).
     src/wwe2k14_job_dispatch_fix.cpp
     src/wwe2k14_native_skin.cpp
+    # WWE 2K14: the game's command-list writers, native (wwe2k14_native_cmdwrite).
+    src/wwe2k14_native_cmdwrite.cpp
     src/wwe2k14_cmd_census.cpp
     src/wwe2k14_stage_prof.cpp
     src/wwe2k14_pace_defer.cpp

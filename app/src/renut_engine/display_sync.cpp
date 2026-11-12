@@ -46,6 +46,13 @@ REXCVAR_DEFINE_INT32(banjo_display_phase_us, 0, "Banjo/Enhancements",
                      "banjo_display_sync with banjo_display_phase_auto off: the release this long after the refresh "
                      "(microseconds)")
     .range(0, 16000);
+// wwe2k14 (2026-11-11): a frame that comes after the refresh it was meant for goes at once, not a refresh later.
+REXCVAR_DEFINE_BOOL(wwe2k14_pace_release_past, false, "WWE2K14",
+                    "banjo_display_sync at 60 fps: a frame that ends after the refresh it was meant for (the first "
+                    "refresh plus the phase at or after half a refresh before its time) but before its time (the last "
+                    "release plus a frame: after a late release) is released at once instead of at the next refresh "
+                    "(up to 16.6 ms asleep and a refresh lost). The grid is found again at the next frame on time. Only "
+                    "ever shortens a wait; 30 fps scenes unchanged. The [display] line counts them");
 // sa2-nx (2026-10-28, the user: "I want double buffer as an option in the toml so please fix it"): display_sync.h.
 REXCVAR_DEFINE_BOOL(sa2_renut_queue_drain, true, "SA2/Renderer",
                     "With sa2_renut_double_buffer (two swapchain images): when every new image misses its refresh for "
@@ -168,6 +175,8 @@ uint64_t g_refreshes_with_image = 0;
 // Diagnostics (2026-10-19, emulator runs 65 and 67 stalled with the display's refresh followed): the slowest fence test
 // and the longest release wait asked for since the last report.
 std::atomic<uint64_t> g_fence_test_max_ns{0}, g_release_wait_max_ns{0}, g_release_clamped{0};
+// wwe2k14 (2026-11-11, wwe2k14_pace_release_past): the releases at once past the refresh meant for, since the last report.
+std::atomic<uint64_t> g_release_past{0};
 
 // sa2-nx (2026-10-28, sa2_renut_queue_drain): the hold the next release takes (TakeHold), the late input's margin, and
 // the display thread's count of new images in a row not finished at their refresh, the last drain and the least time
@@ -409,6 +418,21 @@ uint64_t NextRelease(uint64_t now, uint64_t previous, uint64_t frame_ns, bool *a
   // The first refresh plus the phase at or after both now and half a refresh before the frame's time (the previous
   // release was a refresh plus the phase too, or a late one: the grid is found again here).
   const uint64_t phase = g_phase.load(std::memory_order_relaxed);
+  // wwe2k14 (2026-11-11, wwe2k14_pace_release_past): the refresh this frame was meant for (the first refresh plus the
+  // phase at or after half a refresh before its time). When now is already past it (the previous release was a late
+  // one, off the grid), at once instead of a refresh later. Only at one refresh a frame: at 30 fps the image could then
+  // follow the previous one by a single refresh. Never a longer wait than below: when it does not fire, the same code.
+  static const bool release_past = REXCVAR_GET(wwe2k14_pace_release_past);
+  if (release_past && previous && refreshes == 1) {
+    const int64_t meant_from = int64_t(previous + frame - period / 2) - int64_t(vsync + phase);
+    const int64_t meant_n =
+        meant_from <= 0 ? -((-meant_from) / int64_t(period)) : (meant_from + int64_t(period) - 1) / int64_t(period);
+    const int64_t meant = int64_t(vsync + phase) + meant_n * int64_t(period);
+    if (meant < int64_t(now)) {
+      g_release_past.fetch_add(1, std::memory_order_relaxed);
+      return now;
+    }
+  }
   const uint64_t earliest = std::max(now, previous ? previous + frame - period / 2 : now);
   const int64_t from = int64_t(earliest) - int64_t(vsync + phase);
   const int64_t n = from <= 0 ? -((-from) / int64_t(period)) : (from + int64_t(period) - 1) / int64_t(period);
@@ -479,14 +503,14 @@ std::string Report() {
       "refresh {:.3f} ms, {} refreshes ({} with a new image); present -> display {:.1f} ms (max {:.1f}), input -> "
       "display {:.1f} ms (max {:.1f}), release -> display {:.1f} ms; {} images never shown (a newer one was ready "
       "first); phase {:.2f} ms after the refresh{}, {} misses ({} in all), {} steps later; slowest fence test {:.2f} "
-      "ms, longest release wait {:.1f} ms, {} clamped",
+      "ms, longest release wait {:.1f} ms, {} clamped, {} past their refresh at once (wwe2k14_pace_release_past)",
       double(period) / 1e6, g_refreshes, g_refreshes_with_image, g_present_display.Mean(), g_present_display.max,
       g_input_display.Mean(), g_input_display.max, g_release_display.Mean(), g_superseded,
       double(g_phase.load(std::memory_order_relaxed)) / 1e6,
       g_hold_until ? fmt::format(" (held at most {:.2f} ms)", double(g_ceiling) / 1e6) : std::string(), g_misses,
       g_misses_total, g_phase_ups, double(g_fence_test_max_ns.exchange(0, std::memory_order_relaxed)) / 1e6,
       double(g_release_wait_max_ns.exchange(0, std::memory_order_relaxed)) / 1e6,
-      g_release_clamped.exchange(0, std::memory_order_relaxed));
+      g_release_clamped.exchange(0, std::memory_order_relaxed), g_release_past.exchange(0, std::memory_order_relaxed));
   // sa2-nx (2026-10-28): with double buffering, the queue drain's counts (sa2_renut_queue_drain).
   static const bool drain_on = REXCVAR_GET(sa2_renut_queue_drain) && REXCVAR_GET(sa2_renut_double_buffer);
   if (drain_on) {

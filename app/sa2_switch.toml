@@ -85,3 +85,14 @@ wwe2k14_overwrite_take_ps = "2F3E8D9D56040928,CA37495CF408790C,05A619DFCE2EB634,
 # The CPU skinning's faster native loop (wwe2k14_native_skin.cpp; console74, one-on-one, timed against the first loop in the
 # same run: 1.82 -> 1.39 ms a frame, 92 -> 71 ns a vertex; bit-identical on PC).
 wwe2k14_native_skin_fast = true
+
+# 2026-11-12, not yet run on the console: a frame past its refresh released at once (display_sync.cpp NextRelease),
+# and the renderer's per-draw savings (queued.cpp CaptureDelta, draw.cpp DrawStateLocked). Each its own key, to
+# bisect a bad picture.
+wwe2k14_pace_release_past = true
+sa2_renut_marks_copy = false
+wwe2k14_capture_prefetch_next = true
+wwe2k14_capture_const_compare = true
+wwe2k14_reuse_bytes = true
+wwe2k14_header_by_base_memo = true
+wwe2k14_fetch_alloc_skip = true

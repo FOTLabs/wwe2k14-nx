@@ -13,6 +13,7 @@
 #pragma once
 
 #include <cstdint>
+#include <string>
 #include <vector>
 
 #include <rex/types.h>
@@ -108,6 +109,9 @@ inline bool ChainChanged(const ChainHint &h, u32 first, u32 last) {
   }
   return false;
 }
+// wwe2k14 (2026-11-11, wwe2k14_reuse_stats): the chain draws' reuse hits and misses since the last call, as "; ..." for
+// backend/queued.cpp's 10 s line; empty with the key off. Any thread (the counts are atomics).
+std::string ChainReuseReport();
 
 struct ClearRect {
   i32 x1, y1, x2, y2;

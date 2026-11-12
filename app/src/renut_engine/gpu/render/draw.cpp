@@ -90,6 +90,31 @@ REXCVAR_DEFINE_BOOL(sa2_renut_chain_reuse_verify, false, "SA2/Renderer",
                     "Tests (sa2_renut_chain_reuse): the key is made anyway and compared with the one taken; a "
                     "difference is logged and the made one used")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// wwe2k14 (2026-11-11): see DrawStateLocked (the reuse of the previous chain draw's targets, texture words and viewport)
+// and FillTextures (the header-by-base map).
+REXCVAR_DEFINE_BOOL(wwe2k14_reuse_bytes, false, "WWE2K14",
+                    "Renut's renderer (sa2_renut_chain_reuse): when a 64-byte device chunk the reuse of the previous "
+                    "chain draw's targets, texture words or viewport tests changed, the device words they read are "
+                    "compared with the previous draw's (the five target words; the 26 texture words; the predication "
+                    "and 0x29C0) instead of missing: the index buffer and streams share the targets' chunk, the "
+                    "strides the textures', the shaders the predication's. A texture reuse only the word test found "
+                    "also writes the header-by-base map as the FillTextures it replaces would. Off: the chunk tests")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(wwe2k14_reuse_stats, false, "WWE2K14",
+                    "Diagnostics (sa2_renut_chain_reuse): the chain draws' hits and misses of each reuse of the "
+                    "previous draw (targets, texture words, viewport, pipeline key, pipeline) with the 10 s \"[renut] "
+                    "device snapshots\" line. Off: not counted")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(wwe2k14_header_by_base_memo, false, "WWE2K14",
+                    "Renut's renderer (WWE's fetch by base page): the header-by-base map is written only when the value "
+                    "for that page changes, which a 256-entry mirror of the last writes tells without the map's lookup. "
+                    "Off: written at every bound texture slot")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(wwe2k14_fetch_alloc_skip, false, "WWE2K14",
+                    "Renut's renderer on deko3d, with sa2_renut_fetch_data_unread: a draw whose shaders fetch nothing "
+                    "by address (fetch mask 0) makes no fetch data allocation in the upload ring (its address was "
+                    "thrown away and nothing was copied into it). Off: a 16-byte allocation a draw, as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 REXCVAR_DEFINE_BOOL(sa2_renut_inline_line_compare, true, "SA2/Renderer",
                     "Renut's renderer on deko3d: the pushed shared constants' 64-byte lines are compared with what the "
                     "GPU holds by inline loads instead of a memcmp call per line (21 a draw). Off: memcmp")
@@ -2313,6 +2338,63 @@ TextureSlotMemo g_texture_slot_memo[kTextureMemoEntries];
 // console's GPU samples them (the emulated path needs gpu_allow_invalid_fetch_constants for the same reason). Renut
 // binds by header, so here the base page finds the header last bound or resolved to at that address.
 std::unordered_map<u32, u32> g_wwe_header_by_base;
+
+// wwe2k14 (2026-11-11): wwe2k14_reuse_bytes, wwe2k14_reuse_stats, wwe2k14_header_by_base_memo and
+// wwe2k14_fetch_alloc_skip, latched once into plain bools (as backend/queued.cpp's QueuedKeys: no static's guard at
+// each draw). Read and latched only under State().mutex (FillTextures, DrawStateLocked, ResolveStateLocked); the keys
+// are init-only.
+struct ReuseKeys {
+  bool ready = false;
+  bool bytes = false, stats = false, header_memo = false, fetch_skip = false;
+};
+ReuseKeys g_reuse_keys;
+[[gnu::noinline]] void LatchReuseKeys() {
+  ReuseKeys k;
+  k.bytes = REXCVAR_GET(wwe2k14_reuse_bytes);
+  k.stats = REXCVAR_GET(wwe2k14_reuse_stats);
+  k.header_memo = REXCVAR_GET(wwe2k14_header_by_base_memo);
+  k.fetch_skip = REXCVAR_GET(wwe2k14_fetch_alloc_skip) && REXCVAR_GET(sa2_renut_fetch_data_unread);
+  k.ready = true;
+  g_reuse_keys = k;
+}
+inline const ReuseKeys &ReuseKeysLocked() {
+  if (!g_reuse_keys.ready) [[unlikely]]
+    LatchReuseKeys();
+  return g_reuse_keys;
+}
+
+// wwe2k14 (2026-11-11, wwe2k14_reuse_stats): the chain draws' reuse of the previous draw's derived state, by path:
+// hits, misses, and the hits only the byte tests found (wwe2k14_reuse_bytes: a chunk they read changed). Counted on the
+// render thread, read and cleared by the 10 s report on the game thread (ChainReuseReport).
+enum ReusePath : u32 { kReuseTargets, kReuseTextures, kReuseViewport, kReuseKey, kReusePipeline, kReusePaths };
+std::atomic<uint64_t> g_reuse_counts[kReusePaths][3];
+void CountReuse(u32 path, bool hit, bool by_bytes = false) {
+  g_reuse_counts[path][hit ? 0 : 1].fetch_add(1, std::memory_order_relaxed);
+  if (by_bytes)
+    g_reuse_counts[path][2].fetch_add(1, std::memory_order_relaxed);
+}
+
+// wwe2k14 (2026-11-11, wwe2k14_header_by_base_memo): g_wwe_header_by_base[base] = va, written only when it changes.
+// The mirror holds, per entry (by the page's low 8 bits), the last base and header written through here; both writers
+// (FillTextures, ResolveStateLocked) come here and nothing erases from the map, so a mirror entry that matches is the
+// map's value. 'va' is never 0 (the callers' test), so an empty entry never matches.
+struct HeaderByBaseMemo {
+  u32 base = 0, va = 0;
+};
+HeaderByBaseMemo g_header_by_base_memo[256];
+void NoteHeaderByBase(u32 base, u32 va) {
+  if (ReuseKeysLocked().header_memo) {
+    HeaderByBaseMemo &m = g_header_by_base_memo[base & 255];
+    if (m.va == va && m.base == base)
+      return;
+    g_wwe_header_by_base[base] = va;
+    m.base = base;
+    m.va = va;
+    return;
+  }
+  g_wwe_header_by_base[base] = va;
+}
+
 void FillTextures(const GuestDevice &device, u32 fetch_mask, SharedConstants &sc, BindEffects *slot_fx = nullptr,
                   bool *all_memo = nullptr) {
   if (all_memo)
@@ -2353,7 +2435,7 @@ void FillTextures(const GuestDevice &device, u32 fetch_mask, SharedConstants &sc
     u32 texture_va = device.U32(d3d::kDeviceOffsetTextures + r * 4);
     if (texture_va) {
       if (fetch.IsTexture())
-        g_wwe_header_by_base[fetch.BasePage()] = texture_va;
+        NoteHeaderByBase(fetch.BasePage(), texture_va);  // wwe2k14 (2026-11-11, wwe2k14_header_by_base_memo)
     } else if (!fetch.IsTexture() && fetch.BasePage()) {
       const auto known = g_wwe_header_by_base.find(fetch.BasePage());
       if (known != g_wwe_header_by_base.end()) {
@@ -4386,6 +4468,23 @@ void DrawLog(const DrawCall &call, const Geometry &geometry, const ShaderRecord 
             export_count);
 }
 
+// wwe2k14 (2026-11-11, wwe2k14_reuse_stats): on the 10 s report's thread (backend/queued.cpp SnapshotDeltaReport,
+// after its lock); g_reuse_keys is the render thread's (State().mutex), so the key is read here on its own.
+std::string ChainReuseReport() {
+  static const bool on = REXCVAR_GET(wwe2k14_reuse_stats);
+  if (!on)
+    return {};
+  static constexpr const char *kNames[kReusePaths] = {"targets", "textures", "viewport", "key", "pipeline"};
+  std::string line = "; chain reuse (wwe2k14_reuse_stats) hits/misses (by bytes):";
+  for (u32 p = 0; p < kReusePaths; ++p) {
+    const uint64_t hits = g_reuse_counts[p][0].exchange(0, std::memory_order_relaxed);
+    const uint64_t misses = g_reuse_counts[p][1].exchange(0, std::memory_order_relaxed);
+    const uint64_t by_bytes = g_reuse_counts[p][2].exchange(0, std::memory_order_relaxed);
+    line += fmt::format(" {} {}/{} ({})", kNames[p], hits, misses, by_bytes);
+  }
+  return line;
+}
+
 // sa2-nx (2026-10-20, sa2_renut_chain_reuse): the previous chain draw's targets and viewport (DrawStateLocked).
 struct TargetsReuse {
   uint64_t seq = 0, epoch = 0;
@@ -4397,6 +4496,8 @@ TargetsReuse g_targets_reuse;
 struct ViewportReuse {
   uint64_t seq = 0;
   u32 width = 0, height = 0, guest_width = 0, guest_height = 0, scale = 0, predication = 0;
+  // wwe2k14 (2026-11-11, wwe2k14_reuse_bytes): the device's word at 0x29C0 and its predication word, as stored.
+  u32 word_29c0 = 0, device_predication = 0;
   size_t tiles = 0;
   ViewportState viewport;
 };
@@ -4605,9 +4706,22 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
   static const bool targets_reuse_on = REXCVAR_GET(sa2_renut_chain_reuse);
   static const bool targets_verify = targets_reuse_on && REXCVAR_GET(sa2_renut_chain_reuse_verify);
   const ChainHint &chain = g_chain_hint;
+  // wwe2k14 (2026-11-11): wwe2k14_reuse_bytes and wwe2k14_reuse_stats (ReuseKeys).
+  const ReuseKeys &reuse_keys = ReuseKeysLocked();
+  // wwe2k14 (2026-11-11, wwe2k14_reuse_bytes): when the targets' chunk (12800-12863, with the index buffer and streams
+  // 0-6) changed, the five words GatherTargets reads compared with the previous draw's (g_targets_reuse.va: render
+  // targets 0-3 and the depth word, 12816-12835, the words that draw read or that matched them).
+  const auto target_words_same = [&] {
+    for (u32 i = 0; i <= d3d::kMaxRenderTargets; ++i)
+      if (device.U32(d3d::kDeviceOffsetRenderTargets + i * 4) != g_targets_reuse.va[i])
+        return false;
+    return true;
+  };
+  static_assert(d3d::kDeviceOffsetDepthStencil == d3d::kDeviceOffsetRenderTargets + d3d::kMaxRenderTargets * 4);
   Targets targets;
   bool targets_reused = false;
-  if (targets_reuse_on && chain.seq && chain.seq == g_targets_reuse.seq + 1 && !ChainChanged(chain, 12816, 12835) &&
+  if (targets_reuse_on && chain.seq && chain.seq == g_targets_reuse.seq + 1 &&
+      (!ChainChanged(chain, 12816, 12835) || (reuse_keys.bytes && target_words_same())) &&
       g_targets_reuse.epoch == SurfaceEpochLocked()) {
     targets_reused = true;
     for (u32 i = 0; targets_reused && i <= d3d::kMaxRenderTargets; ++i) {
@@ -4616,6 +4730,8 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
       targets_reused = std::memcmp(words, g_targets_reuse.desc[i], sizeof(words)) == 0;
     }
   }
+  if (reuse_keys.stats && targets_reuse_on && chain.seq)  // wwe2k14 (2026-11-11, wwe2k14_reuse_stats)
+    CountReuse(kReuseTargets, targets_reused, targets_reused && ChainChanged(chain, 12816, 12835));
   if (targets_reused) {
     targets = g_targets_reuse.targets;
     if (targets_verify) {
@@ -4756,12 +4872,20 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
     BindEffects fx[32];
     u32 indices[3][32] = {};
     u32 samplers[32] = {};
+    u8 words[d3d::kTextureFetchSlots * 4] = {};  // wwe2k14 (2026-11-11, wwe2k14_reuse_bytes): the texture words
   };
   static TexturesReuse treuse;
-  bool textures_reused = targets_reuse_on && chain.seq && chain.seq == treuse.seq + 1 && treuse.mask == texture_mask &&
-                         !ChainChanged(chain, 1152, 1775) && !ChainChanged(chain, 12920, 13023) &&
-                         treuse.frame == TextureFrameLocked() && treuse.epoch == g_texture_epoch &&
-                         treuse.depth_epoch == g_depth_epoch && treuse.depth == targets.depth;
+  // wwe2k14 (2026-11-11, wwe2k14_reuse_bytes): when the texture words' chunks (12864-13055, with the stream strides and
+  // sources 7-15) changed, the 26 words (12920-13023) compared with the previous draw's as they are in the device.
+  static_assert(d3d::kDeviceOffsetTextures == 12920 && d3d::kDeviceOffsetTextures + sizeof(treuse.words) == 13024);
+  bool textures_reused =
+      targets_reuse_on && chain.seq && chain.seq == treuse.seq + 1 && treuse.mask == texture_mask &&
+      !ChainChanged(chain, 1152, 1775) &&
+      (!ChainChanged(chain, 12920, 13023) ||
+       (reuse_keys.bytes &&
+        std::memcmp(device_state + d3d::kDeviceOffsetTextures, treuse.words, sizeof(treuse.words)) == 0)) &&
+      treuse.frame == TextureFrameLocked() && treuse.epoch == g_texture_epoch && treuse.depth_epoch == g_depth_epoch &&
+      treuse.depth == targets.depth;
   for (u32 r = 0; textures_reused && r < d3d::kTextureFetchSlots; ++r) {
     if (!(texture_mask & (1u << r)))
       continue;
@@ -4769,7 +4893,24 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
     const auto *header = va ? GuestPtr<const d3d::BaseTexture>(va) : nullptr;
     textures_reused = header && std::memcmp(treuse.header[r], &header->Format, sizeof(treuse.header[r])) == 0;
   }
+  // wwe2k14 (2026-11-11, wwe2k14_reuse_bytes): a hit only the byte test found (the chunk changed, the words did not).
+  const bool textures_by_bytes = textures_reused && reuse_keys.bytes && ChainChanged(chain, 12920, 13023);
+  if (reuse_keys.stats && targets_reuse_on && chain.seq)  // wwe2k14 (2026-11-11, wwe2k14_reuse_stats)
+    CountReuse(kReuseTextures, textures_reused, textures_by_bytes);
   if (textures_reused) {
+    if (textures_by_bytes) {
+      // wwe2k14 (2026-11-11, wwe2k14_reuse_bytes): this draw ran FillTextures before (the chunk test missed), whose
+      // header-by-base writes a resolve since the previous draw may have overwritten: they are made as it made them,
+      // so the map is as before. Not for the chunk test's hits, which never made them. Every bound slot has a header
+      // here (the test above), so no slot of this draw reads the map.
+      for (u32 r = 0; r < d3d::kTextureFetchSlots; ++r) {
+        if (!(texture_mask & (1u << r)))
+          continue;
+        const TextureFetch fetch = DeviceTextureFetch(device.dev(), r);
+        if (fetch.IsTexture())
+          NoteHeaderByBase(fetch.BasePage(), device.U32(d3d::kDeviceOffsetTextures + r * 4));
+      }
+    }
     for (u32 r = 0; r < 32; ++r) {
       sc.texture_indices[0][r] = treuse.indices[0][r];
       sc.texture_indices[1][r] = treuse.indices[1][r];
@@ -4816,6 +4957,8 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
       treuse.epoch = g_texture_epoch;
       treuse.depth_epoch = g_depth_epoch;
       treuse.depth = targets.depth;
+      if (reuse_keys.bytes)  // wwe2k14 (2026-11-11, wwe2k14_reuse_bytes)
+        std::memcpy(treuse.words, device_state + d3d::kDeviceOffsetTextures, sizeof(treuse.words));
       for (u32 r = 0; r < d3d::kTextureFetchSlots; ++r) {
         if (!(texture_mask & (1u << r)))
           continue;
@@ -4862,14 +5005,29 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
   // changed: the window, values and control packets (bytes 10432-10599), the word at 0x29C0, the predication, the
   // targets' sizes and scale, the tiles and the replay's predication.
   ViewportState viewport;
+  // wwe2k14 (2026-11-11, wwe2k14_reuse_bytes): when the chunk of the word at 0x29C0 or of the predication (13056-13087,
+  // with the pixel and vertex shader words) changed, the word itself compared with the previous draw's (stored below
+  // at every draw, as the rest of g_viewport_reuse). ComputeViewport reads only those two words in those chunks.
+  u32 word_29c0 = 0, device_predication = 0;
+  if (reuse_keys.bytes) {
+    std::memcpy(&word_29c0, device_state + 0x29C0, 4);
+    std::memcpy(&device_predication, device_state + d3d::kDeviceOffsetPredication, 4);
+  }
+  const bool viewport_29c0_changed = ChainChanged(chain, 0x29C0, 0x29C3);
+  const bool viewport_predication_changed =
+      ChainChanged(chain, d3d::kDeviceOffsetPredication, d3d::kDeviceOffsetPredication + 3);
   const bool viewport_reused =
       targets_reuse_on && chain.seq && chain.seq == g_viewport_reuse.seq + 1 && !ChainChanged(chain, 10432, 10599) &&
-      !ChainChanged(chain, 0x29C0, 0x29C3) && !ChainChanged(chain, d3d::kDeviceOffsetPredication,
-                                                          d3d::kDeviceOffsetPredication + 3) &&
+      (!viewport_29c0_changed || (reuse_keys.bytes && word_29c0 == g_viewport_reuse.word_29c0)) &&
+      (!viewport_predication_changed ||
+       (reuse_keys.bytes && device_predication == g_viewport_reuse.device_predication)) &&
       g_viewport_reuse.width == targets.width && g_viewport_reuse.height == targets.height &&
       g_viewport_reuse.guest_width == targets.guest_width && g_viewport_reuse.guest_height == targets.guest_height &&
       g_viewport_reuse.scale == targets.scale.code && g_viewport_reuse.tiles == g_tiles.size() &&
       g_viewport_reuse.predication == g_replay_predication;
+  if (reuse_keys.stats && targets_reuse_on && chain.seq)  // wwe2k14 (2026-11-11, wwe2k14_reuse_stats)
+    CountReuse(kReuseViewport, viewport_reused,
+               viewport_reused && (viewport_29c0_changed || viewport_predication_changed));
   if (viewport_reused) {
     viewport = g_viewport_reuse.viewport;
     if (targets_verify) {
@@ -4893,6 +5051,8 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
     g_viewport_reuse.scale = targets.scale.code;
     g_viewport_reuse.tiles = g_tiles.size();
     g_viewport_reuse.predication = g_replay_predication;
+    g_viewport_reuse.word_29c0 = word_29c0;  // wwe2k14 (2026-11-11, wwe2k14_reuse_bytes; 0 with the key off)
+    g_viewport_reuse.device_predication = device_predication;
     g_viewport_reuse.viewport = viewport;
   }
   sc.screen_space = viewport.screen_space ? 1 : 0;
@@ -4945,7 +5105,18 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
     g_dump_fetch = want && vs->hash == want;
   }
   drawprof::Mark(drawprof::kFetchConst);
-  UploadAllocation fetch_alloc = UploadVertexFetchData(device, call, fetch_mask, sc);
+  // wwe2k14 (2026-11-11, wwe2k14_fetch_alloc_skip, only with sa2_renut_fetch_data_unread): on deko3d a draw with fetch
+  // mask 0 copies nothing and its fetch data's address and size are zeroed below, and deko3d binds no root descriptor
+  // (fetch_alloc.ref is read only on D3D12): its allocation is not made. UploadVertexFetchData writes no fetch slot for
+  // mask 0, and the two words it writes are the ones zeroed below.
+#if defined(PLUME_DEKO3D)
+  const bool fetch_alloc_skipped = reuse_keys.fetch_skip && IsDeko3D() && fetch_mask == 0;
+#else
+  constexpr bool fetch_alloc_skipped = false;
+#endif
+  UploadAllocation fetch_alloc;
+  if (!fetch_alloc_skipped)
+    fetch_alloc = UploadVertexFetchData(device, call, fetch_mask, sc);
   if (g_dump_fetch) {
     static uint32_t logged = 0;
     if (logged++ < 24)
@@ -5060,7 +5231,7 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
     }
     banjo::renut_gpu::CountSharedConstants(false);
   }
-  if (!fetch_alloc || (!pushed && (!vs_alloc || !ps_alloc || !sc_alloc)) || !memexport)
+  if ((!fetch_alloc && !fetch_alloc_skipped) || (!pushed && (!vs_alloc || !ps_alloc || !sc_alloc)) || !memexport)
     return false;
 
   // sa2-nx (2026-10-20, sa2_renut_chain_reuse): a chain draw takes the previous draw's key when nothing MakeKey reads
@@ -5095,6 +5266,8 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
                 reuse.surface_epoch == surface_epoch && reuse.ab_off == ab_off;
   for (u32 i = 0; reused && i < targets.color_count; ++i)
     reused = reuse.colors[i] == targets.colors[i];
+  if (reuse_keys.stats && reuse_on && hint.seq)  // wwe2k14 (2026-11-11, wwe2k14_reuse_stats)
+    CountReuse(kReuseKey, reused);
   PipelineKey key;
   if (reused) {
     key = reuse.key;
@@ -5162,8 +5335,11 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
   // finishing a specialised pipeline between this draw's lookup (which returned the generic one) and a later read
   // would put its bump into the stored epoch, and the next draw would reuse the generic pipeline.
   const uint64_t prebuild_epoch = PrebuildEpochLocked();
-  if (reused && preuse.pipeline && preuse.seq + 1 == hint.seq && preuse.lookups == PipelineLookupsLocked() &&
-      preuse.epoch == prebuild_epoch) {
+  const bool pipeline_reused = reused && preuse.pipeline && preuse.seq + 1 == hint.seq &&
+                               preuse.lookups == PipelineLookupsLocked() && preuse.epoch == prebuild_epoch;
+  if (reuse_keys.stats && reuse_on && hint.seq)  // wwe2k14 (2026-11-11, wwe2k14_reuse_stats)
+    CountReuse(kReusePipeline, pipeline_reused);
+  if (pipeline_reused) {
     pipeline = preuse.pipeline;
     if (reuse_verify) {
       plume::RenderPipeline *made = GetPipelineLocked(key, {host_vs, host_ps, &declaration->layout});
@@ -6552,8 +6728,8 @@ void ResolveStateLocked(const u8 *device_state, u32 flags, const ClearRect *sour
   const GuestDevice device(device_state);
   if (!device.valid())
     return;
-  if (dest_texture_va && dest_format)
-    g_wwe_header_by_base[TextureFetch::FromHeader(*dest_format).BasePage()] = dest_texture_va;
+  if (dest_texture_va && dest_format)  // wwe2k14 (2026-11-11, wwe2k14_header_by_base_memo): through the mirror
+    NoteHeaderByBase(TextureFetch::FromHeader(*dest_format).BasePage(), dest_texture_va);
 
   const u32 source = flags & 7;
   const u32 source_va = source == 4 ? device.U32(d3d::kDeviceOffsetDepthStencil)
