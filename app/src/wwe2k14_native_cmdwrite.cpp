@@ -117,10 +117,10 @@ inline void Payload(uint8_t* base, uint32_t to, uint32_t from, uint32_t bytes) {
   sa2::hot::Card(base, to, bytes);
 }
 
-constexpr uint32_t kDevice = 0x8292D9B8u;  // lis r,-31853 ; lwz -9800
+constexpr uint32_t kDevice = 0x8392D9B8u;  // lis r,-31853 (0x8393 << 16) ; lwz -9800 (verify run 1 caught 0x8292D9B8)
 
 // The recording thread's segment: r13 -> [+0] -> [+1048] (the thread's job object, may be null) -> [+32] (the group
-// index), the device [0x8292D9B8], segment = [[device+156] + index*4]; and the device's record list [device+104] (read
+// index), the device [0x8392D9B8], segment = [[device+156] + index*4]; and the device's record list [device+104] (read
 // in the same run of loads, before the object's +4 is stored).
 struct Seg {
   uint32_t seg, list;
@@ -346,6 +346,7 @@ std::string CompareRegs(const Fn& f, const PPCContext& a, const PPCContext& b) {
     if (i == 2 || i == 12 || (i == 4 && !f.r4_defined)) continue;
     if (ga[i]->u64 != gb[i]->u64) return fmt::format("r{} native={:#018x} original={:#018x}", i, ga[i]->u64, gb[i]->u64);
   }
+  if (a.lr != b.lr) return fmt::format("lr native={:#x} original={:#x}", uint64_t(a.lr), uint64_t(b.lr));
   for (int i = 14; i < 32; ++i)  // f0..f31 and v0..v127 are consecutive (sa2_hot_guest.cpp relies on it too)
     if ((&a.f0)[i].u64 != (&b.f0)[i].u64) return fmt::format("f{}", i);
   for (int i = 14; i < 128; ++i) {

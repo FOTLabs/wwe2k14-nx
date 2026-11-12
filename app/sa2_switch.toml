@@ -96,3 +96,10 @@ wwe2k14_capture_const_compare = true
 wwe2k14_reuse_bytes = true
 wwe2k14_header_by_base_memo = true
 wwe2k14_fetch_alloc_skip = true
+
+# 2026-11-12, not yet run on the console: the command list's native writers (wwe2k14_native_cmdwrite.cpp; PC verify
+# 0 differences over 27 M calls), pixel shaders without an unused alpha test (the cache has the variants), and the
+# display's gamma ramp as an 8-bit table uploaded on a change (present.cpp).
+wwe2k14_native_cmdwrite = true
+banjo_deko3d_alpha_spec = true
+wwe2k14_present_ramp_unorm = true

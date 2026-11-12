@@ -56,7 +56,14 @@ REXCVAR_DEFINE_BOOL(sa2_renut_gamma_ramp, true, "SA2/Renderer",
                     "Renut's renderer: apply the game's display gamma ramp at scan-out, as the Xbox 360's display "
                     "controller, the emulated GPU and the native renderer do (off: the frame as rendered, lighter)");
 
-REXCVAR_DEFINE_BOOL(renut_vsync, true, "Nuts&Bolts/Graphics",
+// wwe2k14 (2026-11-12, GPU budget: present 0.80 ms): the gamma ramp as a 32-bit RGBA8 table of the scan-out's own 8-bit
+// results instead of 128-bit floats (three quarter-rate fetches a pixel become full rate), uploaded only on a change
+// (plus kGammaRampRepeats frames) instead of a copy with a Full barrier pair every frame. Same picture (GammaRamp).
+REXCVAR_DEFINE_BOOL(wwe2k14_present_ramp_unorm, false, "WWE2K14",
+                    "Present: the display gamma ramp as an 8-bit table of the scan-out's exact results, uploaded only "
+                    "when the game changes it (off: 128-bit float table uploaded every frame)");
+
+REXCVAR_DEFINE_BOOL(renut_vsync, true,"Nuts&Bolts/Graphics",
                     "Show each frame at the display's refresh: no tearing, and the game runs at "
                     "the refresh rate (frame_cap then only limits below it). Off shows frames at "
                     "once, with tearing.");
@@ -137,6 +144,11 @@ struct GammaRamp {
   // Render thread, under State().mutex.
   uint64_t uploaded = 0;  // the version the texels below hold
   float texels[256 * 4] = {};
+  // wwe2k14_present_ramp_unorm: the same table as the 8-bit results the scan-out writes (RGBA8, alpha 255), and the
+  // frames of upload left after the last change. Both chosen once, when the texture is made (unorm8).
+  uint8_t texels8[256 * 4] = {};
+  bool unorm8 = false;
+  uint32_t repeats_left = 0;
   std::unique_ptr<plume::RenderTexture> texture;
   std::unique_ptr<plume::RenderTextureView> view;
   uint32_t slot = kInvalidDescriptor;
@@ -144,6 +156,16 @@ struct GammaRamp {
 GammaRamp g_gamma;
 
 constexpr plume::RenderFormat kGammaRampFormat = plume::RenderFormat::R32G32B32A32_FLOAT;
+// wwe2k14 (2026-11-12, GPU, wwe2k14_present_ramp_unorm): a 32-bit ramp. Plume has no RGB10A2, so the table holds what
+// the scan-out writes anyway: the 8-bit result k = round(v * 255 / 1023) of each 10-bit entry v. Exact: a tie
+// (v * 255 / 1023 = k + 1/2, i.e. 170 v = 341 (2k + 1)) needs 341 | v, and there v * 255 / 1023 is a whole level, so
+// every entry sits at least 3/2046 of a level from a half, far past the float error of v / 1023.0f: the float table's
+// write rounds to the same k, and k / 255 read back from UNORM8 writes k again. Only with the output exponent at 1
+// (s.output_gamma: no pow) and an 8-bit target (kSwapChainFormat and the capture's are B8G8R8A8_UNORM).
+constexpr plume::RenderFormat kGammaRampFormat8 = plume::RenderFormat::R8G8B8A8_UNORM;
+// Frames the ramp is still uploaded after a change when it no longer goes every frame (the start-up command list
+// banjo-nx saw dropped: a few frames, not two seconds).
+constexpr uint32_t kGammaRampRepeats = 120;
 
 // Before the frame's scan-out: the ramp goes to the texture. Every frame (4 KB), not only when the game changes it
 // (SA2: once, at boot): banjo-nx found a frame's command list can be dropped at start-up, and its one upload with it
@@ -154,11 +176,13 @@ void UpdateGammaRampLocked(VideoState &s) {
   if (!version || !REXCVAR_GET(sa2_renut_gamma_ramp))
     return;
   if (!g.texture) {
-    g.texture = s.device->createTexture(plume::RenderTextureDesc::Texture2D(256, 1, 1, kGammaRampFormat));
+    g.unorm8 = REXCVAR_GET(wwe2k14_present_ramp_unorm) && s.output_gamma == 1.0f;
+    const plume::RenderFormat format = g.unorm8 ? kGammaRampFormat8 : kGammaRampFormat;
+    g.texture = s.device->createTexture(plume::RenderTextureDesc::Texture2D(256, 1, 1, format));
     if (!g.texture)
       return;
     g.texture->setName("sa2-nx gamma ramp");
-    g.view = g.texture->createTextureView(plume::RenderTextureViewDesc::Texture2D(kGammaRampFormat));
+    g.view = g.texture->createTextureView(plume::RenderTextureViewDesc::Texture2D(format));
     g.slot = Video::AllocateTextureSlotLocked();
     if (!g.view || g.slot == kInvalidDescriptor) {
       g.view.reset();
@@ -167,13 +191,19 @@ void UpdateGammaRampLocked(VideoState &s) {
       return;
     }
     Video::SetTextureSlotLocked(g.slot, g.texture.get(), g.view.get());
+    if (g.unorm8)
+      RGPU_INFO("wwe2k14: the display gamma ramp as an 8-bit table, uploaded on change (wwe2k14_present_ramp_unorm)");
   }
+  const bool changed = version != g.uploaded;
+  // wwe2k14_present_ramp_unorm: nothing to record once the table is in and has been for kGammaRampRepeats frames.
+  if (g.unorm8 && !changed && g.repeats_left == 0)
+    return;
   if (!Video::EnsureCommandListLocked())
     return;
-  UploadAllocation staging = s.uploads[s.frame].Allocate(256 * 16, 512);
+  const uint32_t bytes = g.unorm8 ? uint32_t(sizeof(g.texels8)) : uint32_t(sizeof(g.texels));
+  UploadAllocation staging = s.uploads[s.frame].Allocate(bytes, 512);
   if (!staging)
     return;
-  const bool changed = version != g.uploaded;
   if (changed) {
     uint8_t words[1536];
     {
@@ -186,17 +216,27 @@ void UpdateGammaRampLocked(VideoState &s) {
         const uint8_t *w = words + (c * 256 + i) * 2;
         const uint32_t value = ((uint32_t(w[0]) << 8 | w[1]) >> 6) & 0x3FF;
         g.texels[i * 4 + c] = float(value) / 1023.0f;
+        // round(value * 255 / 1023), never a tie (above).
+        g.texels8[i * 4 + c] = uint8_t((value * 510u + 1023u) / 2046u);
       }
       g.texels[i * 4 + 3] = 1.0f;
+      g.texels8[i * 4 + 3] = 255;
     }
+    g.repeats_left = kGammaRampRepeats;
+  } else if (g.repeats_left) {
+    --g.repeats_left;
   }
-  std::memcpy(staging.cpu, g.texels, sizeof(g.texels));
+  const plume::RenderFormat format = g.unorm8 ? kGammaRampFormat8 : kGammaRampFormat;
+  if (g.unorm8)
+    std::memcpy(staging.cpu, g.texels8, sizeof(g.texels8));
+  else
+    std::memcpy(staging.cpu, g.texels, sizeof(g.texels));
   const float *texels = g.texels;
   plume::RenderCommandList *cmd = s.command_list;
   cmd->barriers(plume::RenderBarrierStage::COPY,
                 plume::RenderTextureBarrier(g.texture.get(), plume::RenderTextureLayout::COPY_DEST));
   cmd->copyTextureRegion(plume::RenderTextureCopyLocation::Subresource(g.texture.get(), 0),
-                         plume::RenderTextureCopyLocation::PlacedFootprint(staging.ref.ref, kGammaRampFormat, 256, 1,
+                         plume::RenderTextureCopyLocation::PlacedFootprint(staging.ref.ref, format, 256, 1,
                                                                            1, 256, staging.ref.offset));
   cmd->barriers(plume::RenderBarrierStage::GRAPHICS,
                 plume::RenderTextureBarrier(g.texture.get(), plume::RenderTextureLayout::SHADER_READ));

@@ -118,7 +118,15 @@ def native_hooks():
     # sa2-nx (2026-10-28): and the bulk copies' hooks.
     for inc in glob.glob(os.path.join(ROOT, 'app', 'generated', 'hot', 'localized_bulk_hooks_*.inc')):
         text += open(inc, encoding='utf-8').read()
-    return set(re.findall(r'SA2_HOT_HOOK(?:_UNGUARDED|_COPY)?\(([0-9A-F]{8}),', text))
+    names = set(re.findall(r'SA2_HOT_HOOK(?:_UNGUARDED|_COPY)?\(([0-9A-F]{8}),', text))
+    # wwe2k14 (2026-11-12): the native command-list writers (src/wwe2k14_native_cmdwrite.cpp, one CMDWRITE_FN line
+    # each) read r3-r6 and r13 and write memory and r3-r11 only, all within their originals' reach; sub_82BB27D8's
+    # other override (wwe2k14_stage_prof.cpp) only counts the call. So a call of one syncs what its original reaches
+    # instead of every register.
+    cmdwrite = os.path.join(ROOT, 'app', 'src', 'wwe2k14_native_cmdwrite.cpp')
+    if os.path.exists(cmdwrite):
+        names |= set(re.findall(r'^CMDWRITE_FN\(([0-9A-F]{8}),', open(cmdwrite, encoding='utf-8').read(), re.M))
+    return names
 
 
 def other_hooks():
@@ -374,8 +382,21 @@ def bulk(path, gen, shards, sync):
     sizes = {a: os.path.getsize(os.path.join(hot, f'n_{a}.h')) for a, _ in entries}
     files = [[] for _ in range(shards)]
     load = [0] * shards
+    # wwe2k14 (2026-11-12): a copy stays in the shard it was in (the last run's hook files), so a copy that changes size
+    # does not move the others: a PGO profile is per object file, and a copy that moved shard lost it (92 of 122 moved
+    # when six copies shrank). Only copies new to the list are spread by size.
+    before = {}
+    for k in range(shards):
+        try:
+            for m in re.finditer(r'^#include "n_([0-9A-F]{8})\.h"',
+                                 open(os.path.join(hot, f'localized_bulk_hooks_{k}.inc'), encoding='utf-8').read(), re.M):
+                before[m.group(1)] = k
+        except OSError:
+            pass
     for a, what in sorted(entries, key=lambda e: -sizes[e[0]]):
-        k = load.index(min(load))
+        k = before.get(a)
+        if k is None:
+            k = load.index(min(load))
         files[k].append((a, what))
         load[k] += sizes[a]
     for k in range(shards):
