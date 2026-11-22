@@ -812,6 +812,13 @@ void XThread::DeliverAPCs() {
   auto kthread = guest_object<X_KTHREAD>();
   auto* dispatcher = kernel_state_->function_dispatcher();
 
+  // renut-ultimate port 152 (blur-nx #171): every alertable wait calls this twice, almost always with nothing queued.
+  // An empty user APC queue is seen by one read of its head's link before the guest spinlock. Exact: the queueing
+  // thread links an entry with one aligned store under the lock; a non-empty read takes the locked path, which checks again.
+  if (kthread->apc_lists[1].empty(mem)) {
+    return;
+  }
+
   auto old_irql = kernel::xboxkrnl::xeKeKfAcquireSpinLock(ctx, &kthread->apc_lock);
   auto& user_apc_queue = kthread->apc_lists[1];
 

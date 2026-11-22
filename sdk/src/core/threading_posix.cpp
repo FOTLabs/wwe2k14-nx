@@ -99,6 +99,12 @@ REXCVAR_DEFINE_BOOL(thread_wait_blocking, true, "Threading",
 // taking effect at the load.
 REXCVAR_DEFINE_BOOL(thread_event_set_fast, true, "Threading",
                     "Set of an event that is already signalled returns without taking its lock");
+// renut-ultimate port 192 (TFU-nx via S4ep1-nx, GPL-3.0): notify_all woke every blocked thread per release and each
+// thread that took a count woke the rest again (TFU: 11 % of its main thread in NtReleaseSemaphore). One wake per count.
+REXCVAR_DEFINE_BOOL(thread_semaphore_wake_one, true, "Threading",
+                    "Releasing a semaphore wakes one blocked thread per count released (and a thread that takes a "
+                    "count wakes the next only while counts are left), instead of every blocked thread. false = "
+                    "notify_all as before");
 REXCVAR_DEFINE_BOOL(thread_signal_skip_idle, true, "Threading",
                     "Setting an event or releasing a semaphore that no thread is blocked on does not call the "
                     "condition variable's notify (on Horizon always a syscall, svcSignalProcessWideKey, even with "
@@ -724,7 +730,15 @@ class PosixCondition<Semaphore> : public PosixConditionBase {
     count_ += release_count;
     const uint32_t waiters = cond_waiters_;
     lock.unlock();
-    WakeWaiters(waiters);
+    static const bool wake_one = REXCVAR_GET(thread_semaphore_wake_one);  // renut-ultimate port 192
+    if (wake_one && waiters != 0) {
+      // One wake per count, at most one per blocked thread. A woken thread re-checks the count under mutex_.
+      for (uint32_t i = 0, n = std::min(release_count, waiters); i < n; ++i) {
+        cond_.notify_one();
+      }
+    } else {
+      WakeWaiters(waiters);
+    }
     NotifyMulti();
     return true;
   }
@@ -734,6 +748,13 @@ class PosixCondition<Semaphore> : public PosixConditionBase {
   inline void post_execution() override {
     count_--;
     // Called by the waiter under mutex_ (it has left the count already): other waiters re-check the count.
+    static const bool wake_one = REXCVAR_GET(thread_semaphore_wake_one);  // port 192: next waiter only while counts remain
+    if (wake_one) {
+      if (count_ > 0 && cond_waiters_ > 0) {
+        cond_.notify_one();
+      }
+      return;
+    }
     WakeWaiters(cond_waiters_);
   }
   uint32_t count_;
