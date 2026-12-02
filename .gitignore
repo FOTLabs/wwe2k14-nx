@@ -19,8 +19,6 @@
 /build/
 /sdk/out/
 /app/out/
-/shaders/wasm/out/
-/mesa/work/
 *.nro
 *.nacp
 *.elf
@@ -32,7 +30,7 @@
 # ...except the PGO profile of the released NRO (counts of which code ran, no game code or data)
 !/pgo/*.gcda
 
-# --- SDK third-party sources: tools/fetch_thirdparty.py fetches them; only the files this port changed are tracked --
+# --- SDK third-party sources: tracked as the build uses them ----------------------------------------------------
 /sdk/thirdparty/*
 !/sdk/thirdparty/CMakeLists.txt
 !/sdk/thirdparty/FFmpeg

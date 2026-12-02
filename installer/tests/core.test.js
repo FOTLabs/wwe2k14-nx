@@ -54,7 +54,7 @@ test('reads an XGD3 image and validates its executable', async () => {
 test('a ZIP that Python reads back, byte for byte', async () => {
   const chunks = [];
   const zip = new ZipWriter({ write: async (b) => chunks.push(b.slice()) });
-  await zip.add('switch/wwe2k14-nx/sa2.toml', new Blob(['log_level = "critical"\n']));
+  await zip.add('switch/wwe2k14-nx/wwe2k14.toml', new Blob(['log_level = "critical"\n']));
   await zip.add('switch/wwe2k14-nx/game_root/empty.bin', new Blob([]));
   await zip.add('switch/wwe2k14-nx/game_root/big.bin', new Blob([new Uint8Array(9 * 1024 * 1024).fill(7)]));
   await zip.finish();
@@ -69,7 +69,7 @@ test('a ZIP that Python reads back, byte for byte', async () => {
   ]).toString();
   assert.equal(
     out.trim(),
-    'switch/wwe2k14-nx/sa2.toml:23 switch/wwe2k14-nx/game_root/empty.bin:0 switch/wwe2k14-nx/game_root/big.bin:9437184',
+    'switch/wwe2k14-nx/wwe2k14.toml:23 switch/wwe2k14-nx/game_root/empty.bin:0 switch/wwe2k14-nx/game_root/big.bin:9437184',
   );
 });
 

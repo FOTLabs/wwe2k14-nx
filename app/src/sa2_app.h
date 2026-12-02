@@ -85,6 +85,18 @@ class Sa2App : public rex::ReXApp {
   // sdmc:/switch/sa2-nx/game_root), and on a PC build tree the repository's assets/game_root.
   // An explicit path always wins.
   void OnConfigurePaths(rex::PathConfig& paths) override {
+#if defined(__SWITCH__)
+    // wwe2k14 (2026-12-02): the player's settings are wwe2k14.toml next to the NRO. A 1.0.0 install has sa2.toml there:
+    // it is renamed once, so the player's changes carry over. The save folder keeps its name (user_data_root).
+    if (!paths.config_path.empty()) {
+      const auto config = paths.config_path.parent_path() / "wwe2k14.toml";
+      const auto old_config = paths.config_path.parent_path() / "sa2.toml";
+      std::error_code rename_ec;
+      if (!std::filesystem::exists(config, rename_ec) && std::filesystem::exists(old_config, rename_ec))
+        std::filesystem::rename(old_config, config, rename_ec);
+      paths.config_path = config;
+    }
+#endif
     if (!paths.game_data_root.empty()) {
       return;
     }

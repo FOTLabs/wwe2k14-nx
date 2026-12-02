@@ -100,8 +100,10 @@ $('create').onclick = async () => {
     }
 
     await writer.add(prefix + game.nroName, nro, null, true);
-    // A settings file already on the card may hold the player's own changes: the folder output keeps it.
-    if (asZip || !(await writer.exists(prefix + 'sa2.toml'))) await writer.add(prefix + 'sa2.toml', config, null, true);
+    // A settings file already on the card may hold the player's own changes: the folder output keeps it (a 1.0.0
+    // sa2.toml too, which the NRO renames to wwe2k14.toml on its first start).
+    const hasConfig = !asZip && ((await writer.exists(prefix + 'wwe2k14.toml')) || (await writer.exists(prefix + 'sa2.toml')));
+    if (!hasConfig) await writer.add(prefix + 'wwe2k14.toml', config, null, true);
     await writer.add(prefix + 'LICENSE.txt', license, null, true);
     await writer.add(prefix + 'THIRD_PARTY_NOTICES.md', notices, null, true);
 

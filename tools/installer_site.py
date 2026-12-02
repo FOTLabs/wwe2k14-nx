@@ -4,7 +4,7 @@ their SHA-256 hashes, so the page downloads them from its own origin and checks 
 
   python tools/installer_site.py <release zip> <output folder>
 
-The release zip is the one attached to the GitHub release (switch/wwe2k14-nx/wwe2k14-nx.nro and sa2.toml). The site
+The release zip is the one attached to the GitHub release (switch/wwe2k14-nx/wwe2k14-nx.nro and wwe2k14.toml). The site
 never holds game files: the page makes game_root from the player's own disc.
 """
 import hashlib
@@ -17,7 +17,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 SITE_FILES = ['index.html', 'app.js', 'core.js', 'style.css', 'game.json']
-IN_ZIP = {'nro': 'switch/wwe2k14-nx/wwe2k14-nx.nro', 'config': 'switch/wwe2k14-nx/sa2.toml'}
+IN_ZIP = {'nro': 'switch/wwe2k14-nx/wwe2k14-nx.nro', 'config': 'switch/wwe2k14-nx/wwe2k14.toml'}
 
 
 def main():
@@ -41,7 +41,7 @@ def main():
 
     with zipfile.ZipFile(release_zip) as z:
         publish('nro', z.read(IN_ZIP['nro']), 'wwe2k14-nx.nro')
-        publish('config', z.read(IN_ZIP['config']), 'sa2.toml')
+        publish('config', z.read(IN_ZIP['config']), 'wwe2k14.toml')
     publish('license', (ROOT / 'LICENSE').read_bytes(), 'LICENSE.txt')
     notices = (ROOT / 'THIRD_PARTY_NOTICES.md').read_bytes()
     publish('notices', notices, 'THIRD_PARTY_NOTICES.md')

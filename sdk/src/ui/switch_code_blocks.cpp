@@ -42,7 +42,7 @@
 
 // ssasr-nx (2026-11-25): the player's toml next to the NRO (app/CMakeLists.txt sets it per port).
 #ifndef REX_SWITCH_TOML_NAME
-#define REX_SWITCH_TOML_NAME "sa2.toml"
+#define REX_SWITCH_TOML_NAME "wwe2k14.toml"
 #endif
 
 extern "C" {
@@ -198,11 +198,16 @@ bool TomlSays(const char* key, const char* word) {
   const char* bar = strrchr(nro, '/');
   if (!bar) return false;
   char path[FS_MAX_PATH];
-  // ssasr-nx (2026-11-25): the port's toml name (app/CMakeLists.txt REX_SWITCH_TOML_NAME); sa2.toml by default.
-  const int n = snprintf(path, sizeof(path), "%s%.*s" REX_SWITCH_TOML_NAME, strchr(nro, ':') ? "" : "sdmc:",
-                         static_cast<int>(bar - nro + 1), nro);
-  if (n <= 0 || static_cast<size_t>(n) >= sizeof(path)) return false;
-  FILE* f = fopen(path, "r");
+  // ssasr-nx (2026-11-25): the port's toml name (REX_SWITCH_TOML_NAME).
+  // wwe2k14 (2026-12-02): until the app renames a 1.0.0 sa2.toml to the port's name, that one is read instead.
+  FILE* f = nullptr;
+  static const char* const kNames[] = {REX_SWITCH_TOML_NAME, "sa2.toml"};
+  for (const char* name : kNames) {
+    const int n = snprintf(path, sizeof(path), "%s%.*s%s", strchr(nro, ':') ? "" : "sdmc:",
+                           static_cast<int>(bar - nro + 1), nro, name);
+    if (n <= 0 || static_cast<size_t>(n) >= sizeof(path)) return false;
+    if ((f = fopen(path, "r"))) break;
+  }
   if (!f) return false;
   bool off = false;
   char line[256];
