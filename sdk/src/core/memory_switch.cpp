@@ -321,6 +321,11 @@ bool UnmapFileView(FileMappingHandle handle, void* base_address, size_t length) 
 REXCVAR_DEFINE_BOOL(banjo_window_blocks, true, "Banjo/Switch",
                     "The guest window on a 2 MB boundary, so that the kernel can use 2 MB blocks for the game's memory. "
                     "false: anywhere, on 4 KB pages, as up to version 1.0.5");
+// renut-ultimate ports 373/387 (ssasr-nx's L24): read by ui/switch_code_blocks.cpp from the toml itself, before the cvars;
+// defined here so the key is known. ssasr-nx: -0.35 ms a frame.
+REXCVAR_DEFINE_BOOL(ssasr_code_blocks_data, true, "Banjo/Switch",
+                    "With banjo_code_blocks: the NRO's relocated read-only part, data and bss on 2 MB blocks too "
+                    "(their size again in heap). false = the code and read-only data only");
 REXCVAR_DEFINE_BOOL(banjo_code_blocks, true, "Banjo/Switch",
                     "The NRO's code and read-only data on 2 MB blocks (ui/switch_code_blocks.cpp, which reads this key "
                     "from sa2.toml itself, because it runs before the cvars). false: on 4 KB pages, as up to version 1.0.5");

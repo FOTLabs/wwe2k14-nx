@@ -111,6 +111,27 @@ REXCVAR_DEFINE_BOOL(thread_signal_skip_idle, true, "Threading",
                     "nobody waiting): the waiters of each condition are counted under its own mutex. false = notify "
                     "on every signal, as before");
 
+// renut-ultimate port 146 (tw2de_nx's of 2026-10-25): a mutant's release takes mutex_ only when a thread is blocked.
+REXCVAR_DEFINE_BOOL(thread_mutant_release_lockfree, true, "Threading",
+                    "A mutant's release takes its condition's mutex only when a thread is blocked on it (the count "
+                    "and the blocked-waiter count as sequentially consistent atomics: either the waiter sees the "
+                    "mutant free, or the release sees the waiter and notifies it). tw2de_nx: 1.2-1.4 us a release "
+                    "saved. false = the mutex at every release, as before");
+
+namespace {
+bool MutantLockfree() {  // port 146, read once
+  static const bool on = REXCVAR_GET(thread_mutant_release_lockfree);
+  return on;
+}
+}  // namespace
+
+namespace rex::thread {
+// Release counts for the 10 s report (app/src/cpu/sa2_enhancements.cpp), each on its own cache line.
+alignas(64) std::atomic<uint64_t> g_mutant_releases{0};
+alignas(64) std::atomic<uint64_t> g_mutant_releases_woke{0};  // ... that found a blocked thread (took mutex_)
+alignas(64) std::atomic<uint64_t> g_semaphore_releases{0};
+}  // namespace rex::thread
+
 REXCVAR_DEFINE_INT32(thread_alertable_slice_ms, 8, "Threading",
                      "With thread_wait_blocking: longest an alertable wait sleeps before it re-checks the "
                      "APC queue (safety net; the wake-up normally arrives through the queued callback). "
@@ -435,7 +456,12 @@ class PosixConditionBase {
       // thread_signal_skip_idle: counted while blocked (under mutex_, which the wait releases only once this thread
       // is queued on the condition), so a signaller that changes the state under the same mutex sees every thread
       // its notify could wake. A thread that arrives later finds the state already changed and does not block.
-      ++cond_waiters_;
+      // Port 146: a sequentially consistent increment before the predicate's last test, so a mutant's release
+      // without mutex_ either is seen by that test or sees this waiter.
+      if (MutantLockfree())
+        __atomic_fetch_add(&cond_waiters_, 1u, __ATOMIC_SEQ_CST);
+      else
+        ++cond_waiters_;
       if (timeout == std::chrono::milliseconds::max()) {
         cond_.wait(lock, predicate);
         executed = true;  // Did not time out;
@@ -447,7 +473,10 @@ class PosixConditionBase {
         executed = cond_.wait_for(lock, timeout, predicate);
 #endif
       }
-      --cond_waiters_;
+      if (MutantLockfree())  // port 146: read without mutex_ by a mutant's release
+        __atomic_fetch_sub(&cond_waiters_, 1u, __ATOMIC_SEQ_CST);
+      else
+        --cond_waiters_;
     }
     if (executed) {
       if (interrupt && !signaled()) {
@@ -728,6 +757,7 @@ class PosixCondition<Semaphore> : public PosixConditionBase {
       *out_previous_count = count_;
     }
     count_ += release_count;
+    rex::thread::g_semaphore_releases.fetch_add(1, std::memory_order_relaxed);
     const uint32_t waiters = cond_waiters_;
     lock.unlock();
     static const bool wake_one = REXCVAR_GET(thread_semaphore_wake_one);  // renut-ultimate port 192
@@ -774,7 +804,31 @@ class PosixCondition<Mutant> : public PosixConditionBase {
   bool Signal() override { return Release(); }
 
   bool Release() {
+    // renut-ultimate port 146: released without mutex_ unless a thread is blocked on it. The count is lowered, then
+    // the blocked-waiter count read, both sequentially consistent. A waiter raises that count (under mutex_) before
+    // it tests the predicate a last time and blocks, so either it sees the count at 0 and takes the mutant, or the
+    // release sees it: it then takes mutex_ (the waiter is before its test or blocked) and notifies. The owner's id
+    // is read by its own thread only before the count reaches 0, and written by the next owner only after it saw 0.
+    if (MutantLockfree()) {
+      if (owner_ == std::this_thread::get_id() && __atomic_load_n(&count_, __ATOMIC_RELAXED) > 0) {
+        rex::thread::g_mutant_releases.fetch_add(1, std::memory_order_relaxed);
+        if (__atomic_fetch_sub(&count_, 1u, __ATOMIC_SEQ_CST) == 1) {
+          static const bool skip_idle = REXCVAR_GET(thread_signal_skip_idle);
+          if (__atomic_load_n(&cond_waiters_, __ATOMIC_SEQ_CST) != 0 || !skip_idle) {
+            rex::thread::g_mutant_releases_woke.fetch_add(1, std::memory_order_relaxed);
+            { std::lock_guard<std::mutex> lock(mutex_); }
+            cond_.notify_all();
+          } else {
+            REX_SYS_COUNT(rex::syscount::kSignalIdle, 1);
+          }
+          NotifyMulti();
+        }
+        return true;
+      }
+      return false;
+    }
     if (owner_ == std::this_thread::get_id() && count_ > 0) {
+      rex::thread::g_mutant_releases.fetch_add(1, std::memory_order_relaxed);
       bool released = false;
       {
         auto lock = std::unique_lock<std::mutex>(mutex_);
@@ -795,10 +849,15 @@ class PosixCondition<Mutant> : public PosixConditionBase {
 
  private:
   inline bool signaled() const override {
+    if (MutantLockfree())  // port 146
+      return __atomic_load_n(&count_, __ATOMIC_SEQ_CST) == 0 || owner_ == std::this_thread::get_id();
     return count_ == 0 || owner_ == std::this_thread::get_id();
   }
   inline void post_execution() override {
-    count_++;
+    if (MutantLockfree())  // port 146
+      __atomic_fetch_add(&count_, 1u, __ATOMIC_SEQ_CST);
+    else
+      count_++;
     owner_ = std::this_thread::get_id();
   }
   uint32_t count_;

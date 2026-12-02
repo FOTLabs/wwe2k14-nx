@@ -14,6 +14,11 @@
 #include <rex/platform.h>
 #include <rex/sys_counters.h>
 
+// Ports 146 / 192: release counts kept by sdk/src/core/threading_posix.cpp.
+namespace rex::thread {
+extern std::atomic<uint64_t> g_mutant_releases, g_mutant_releases_woke, g_semaphore_releases;
+}
+
 #ifndef SA2_BUILD_FLAVOR
 #define SA2_BUILD_FLAVOR "classic codegen"
 #endif
@@ -259,6 +264,17 @@ void StartReport() {
         if (e->amount_unit) line += fmt::format(" ({} {})", da, e->amount_unit);
       }
       if (!line.empty()) REXLOG_INFO("[enh] uses in the last {} s:{}", seconds, line);
+      {
+        // Ports 146 / 192: guest mutant and semaphore releases (sdk/src/core/threading_posix.cpp).
+        static uint64_t last_mut = 0, last_woke = 0, last_sem = 0;
+        const uint64_t mut = ::rex::thread::g_mutant_releases.load(std::memory_order_relaxed);
+        const uint64_t woke = ::rex::thread::g_mutant_releases_woke.load(std::memory_order_relaxed);
+        const uint64_t sem = ::rex::thread::g_semaphore_releases.load(std::memory_order_relaxed);
+        REXLOG_INFO("[sync] per second: mutant releases {:.0f} ({:.0f} found a blocked thread), semaphore releases {:.0f}",
+                    double(mut - last_mut) / seconds, double(woke - last_woke) / seconds,
+                    double(sem - last_sem) / seconds);
+        last_mut = mut; last_woke = woke; last_sem = sem;
+      }
       const uint64_t checks = g_verify_checks.load(std::memory_order_relaxed);
       const uint64_t differences = g_verify_differences.load(std::memory_order_relaxed);
       if (checks || differences)
