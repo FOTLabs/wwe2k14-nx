@@ -3,8 +3,8 @@
 An unofficial native Nintendo Switch port of the Xbox 360 version of **WWE 2K14** (Yuke's, 2013), made by static
 recompilation with ReXGlue and drawn natively with deko3d. No emulator.
 
-**You need your own copy of the game: the Xbox 360 USA/Europe disc,** `WWE 2K14 (USA, Europe) (En,Fr,De,Es,It)` (Title ID 545408B2, Media ID 0D94D1D2), the version the port is recompiled from and tested with. Nothing made from it is in this repository or in the releases: no game files,
-no code generated from `default.xex`, no shaders made from it.
+**For game owners only.** You need your own WWE 2K14 disc for the Xbox 360 (USA/Europe). No game files are in this
+repository or the releases, and piracy isn't supported.
 
 ## Play
 
