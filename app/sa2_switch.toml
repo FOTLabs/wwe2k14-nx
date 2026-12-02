@@ -1,105 +1,167 @@
-# Never close the game by itself (the build's own defaults close it at 300 s, or 120 s without a draw).
+# WWE 2K14 for Nintendo Switch - release configuration.
+# Tested gameplay, audio, manager textures and Switch button prompts.
+# Fatal errors only; routine logs, captures and profiling are disabled.
+
+# Release diagnostics (CPU core placement and the FPS overlay remain active).
+log_level = "critical"
+log_to_file = false
+log_flush_interval = 0
+log_network = ""
+log_file = ""
+log_noisy = false
+log_verbose = false
+switch_profile_report = false
+switch_profile_stacks = false
+sa2_enhancements_report_s = 0
+banjo_renut_stats = false
+renut_memory_report = 0.0
+renut_gpu_profile = 0.0
 wwe2k14_watch_exit_s = 0
 wwe2k14_watch_no_draw_exit_s = 0
-# WWE 2K14 test settings, read at start. Set up to measure, so logging and the profiler are on.
+wwe2k14_watch_dump_s = 0
+wwe2k14_stage_prof = 0
+wwe2k14_spike_ms = 0
+wwe2k14_cut_draws = 0
+wwe2k14_render_item_counts = false
+wwe2k14_lean_timing = true
+wwe2k14_bink_decode_stats = false
+wwe2k14_bink_trace = false
+wwe2k14_asset_trace = false
+wwe2k14_asset_trace_dir = ""
+wwe2k14_frame_capture_max = 0
+wwe2k14_tex_dump_dds = 0
+wwe2k14_tex_dump_dds_after = 0
+wwe2k14_prompt_dump = 0
+wwe2k14_dds_sweep_at = 0
+sa2_io_debug_log = 0
 
-# The game as a game_root folder beside the NRO. Also the built-in value from the next rebuild.
-asset_pack = false
-
-# Ends a stuck run by itself: 5 minutes at most, or 2 minutes without a draw. Thread dumps every 15 s while not drawing.
-wwe2k14_watch_dump_s = 15
-
-log_level = "info"
-log_to_file = true
-# Each file open and read, with the guest call stack, up to this many lines.
-sa2_io_debug_log = 3000
-# Off: the watchdog logs where each guest thread is, and both known console locks with a known config had the profiler on.
-switch_profile_stacks = true
-switch_profile_report = true
-# Off: the first console run stopped 2 ms after this layout took effect (the suspect, not proven).
-sa2_renut_core_layout = false
-renut_memory_report = 10.0
-renut_gpu_profile = 10.0
-
-# Faces by position, as on an Xbox pad (bottom = A).
+# Controller layout and HD rumble.
 input_xbox_layout = true
-
-# HD rumble: the 360's heavy (left) motor plays the Joy-Cons' low band, the light (right) motor the high band, shaped
-# on a thread of its own (rex/input/rumble_shaper.h). All apply at once. Percentages, Hz and ms.
+input_buttons_by_label = false
 input_rumble = true
-# 2026-11-10: softer after the first console feel (constant buzz during play): held rumble now fades out, so only
-# changes (hits) keep being felt, and the game's low background values are gated off.
-input_rumble_strength = 50      # overall
-input_rumble_gate = 15          # motor values below this percent are dropped (background rumble)
-input_rumble_fade_ms = 300      # a held rumble fades after its hit (0 = no fade, the old constant feel)
-input_rumble_fade_floor = 0     # ...down to this percent of the sustain level (0 = silent)
-input_rumble_low_hz = 160       # heavy motor's pitch when soft...
-input_rumble_low_hz_hit = 120   # ...and at full strength (a deeper thump)
-input_rumble_high_hz = 260      # light motor's pitch when soft...
-input_rumble_high_hz_hit = 320  # ...and at full strength (lower = less buzzy)
-input_rumble_blend = 10         # each motor's share in the other band
-input_rumble_other_hand = 50    # heavy motor in the right hand / light motor in the left (100 = both hands alike)
-input_rumble_kick = 60          # extra on each rise: hits and slams land harder (0 = off)
-input_rumble_kick_ms = 60       # how fast that extra fades
-input_rumble_sustain = 50       # held rumble relative to a hit, before the fade
-input_rumble_release_ms = 40    # fade when the game lowers a motor (0 = cut)
-input_rumble_hold_ms = 1000     # let go after this long without the game setting vibration (0 = hold, as XInput)
+input_rumble_strength = 100
+input_rumble_floor = 10
+input_rumble_cap = 65
+input_rumble_gamma = 160
+input_rumble_gate = 4
+input_rumble_fade_ms = 450
+input_rumble_fade_floor = 0
+input_rumble_low_hz = 160
+input_rumble_low_hz_hit = 120
+input_rumble_high_hz = 260
+input_rumble_high_hz_hit = 320
+input_rumble_blend = 15
+input_rumble_other_hand = 70
+input_rumble_kick = 40
+input_rumble_kick_ms = 80
+input_rumble_sustain = 60
+input_rumble_release_ms = 30
+input_rumble_hold_ms = 1000
 
-# true: a frame that misses 60 fps is shown as soon as it is ready instead of dropping to 30.
+# Movie playback: parallel slices enabled; old decoder experiments disabled.
+wwe2k14_bink_slice_reference_trace = false
+wwe2k14_bink_slice_verify_frames = 0
+wwe2k14_bink_parallel_slices = true
+sa2_cpu_native_sub_835A8DB8 = false
+sa2_cpu_native_sub_8359E1D8 = false
+sa2_cpu_native_sub_835B9470 = false
+sa2_cpu_native_sub_835B8AF8 = false
+sa2_cpu_native_sub_835ABFE8 = false
+sa2_cpu_native_sub_835A4A40 = false
+sa2_cpu_native_sub_835984A0 = false
+sa2_cpu_native_sub_835A82E0 = false
+sa2_cpu_native_sub_8359C848 = false
+sa2_cpu_native_sub_835ADEB8 = false
+sa2_cpu_native_sub_835A6170 = false
+sa2_cpu_native_sub_8359B210 = false
+sa2_cpu_native_sub_835AECD0 = false
+sa2_cpu_native_sub_835AD638 = false
+sa2_cpu_native_sub_8359E328 = false
+sa2_cpu_native_sub_835A0748 = false
+sa2_cpu_native_sub_835AE510 = false
+sa2_cpu_native_sub_835A9728 = false
+sa2_cpu_native_sub_835B0388 = false
+sa2_cpu_native_sub_835A1030 = false
+sa2_cpu_native_sub_835A92A8 = false
+sa2_cpu_native_sub_835B05B8 = false
+sa2_cpu_native_sub_835AFC28 = false
+sa2_cpu_native_sub_835B06D0 = false
+sa2_cpu_native_sub_835B4540 = false
+sa2_cpu_native_sub_835AF040 = false
+wwe2k14_bink_tick_load_ms = 0
+wwe2k14_bink_slow_ms = 0
+wwe2k14_bink_worker_priority = 0
+wwe2k14_bink_drain_ready_frames = false
+wwe2k14_bink_snd_priority = 56
+wwe2k14_bink_async_decode = false
+
+# Tested renderer, CPU and memory settings.
+blur_small_alloc_mb = 32
+asset_pack = false
+sa2_renut_core_layout = false
 sa2_vsync_relaxed = true
-
-# Colour resolves the hand-over refuses, with the reason ([rescensus]; 0 = off).
 wwe2k14_resolve_census = 0
-# Most samples for the main scene and other multisampled targets: 0 = the game's 4x; 2 = 2x; 1 = off (same resolution).
-# 1 (2026-11-09): at 4x every character in entrances and the post-match screen came out see-through (console49);
-# at 1x they are whole (console50) and the entrance GPU frame is cheaper (24.3 -> 16.8 ms at ~840 draws). Matches
-# draw at 1x anyway.
 wwe2k14_msaa_max = 1
-# The main game thread on core 0 alone, light threads may share it (wwe2k14_main_core; -1 = off). Needs the 10 s report.
-wwe2k14_main_core = 10  # 0 (plain exclusive) tested 2026-11-08: worse, the workers main waits on slowed (frame 19.5 -> 20.6 ms at ~1,100 draws)
-# The pinned main thread above the light threads sharing core 0 (0 = unchanged 0x3B; 58 = 0x3A to test): console
-# profiles had it runnable-but-not-running 0.4-1.1 ms a frame and waking 0.56-0.95 ms after the rope thread (PC ~0.1).
+wwe2k14_main_core = 10
 wwe2k14_main_priority = 0
-wwe2k14_stage_prof = 10  # 2026-11-08: per-stage frame costs by draws a frame ([stages] in the log)
-wwe2k14_pace_after_release = false  # 2026-11-08: console41 stuck on a loading screen with it on; A/B
-# Render task group table entry 4 (groups 24-26) recorded by the job worker, not main (wwe2k14_group_flip): PC
-# 2026-11-08 main ~2.0 -> ~1.55 ms of group work a frame, the worker ~1.1 -> ~1.4 (still done first); no hang, frames OK.
-wwe2k14_group_flip = ""  # "4" on console42: main cpu -0.8 ms but its job wait +0.7-0.9, frame no faster
-# Helper threads main waits on (rope, job worker, physics): their wake latency logged as [rope] (wwe2k14_rope_log),
-# and an optional priority boost above their 0x3B peers (wwe2k14_helper_boost = "rope,jobs,physics"; priority
-# wwe2k14_helper_priority, core mask wwe2k14_helper_mask = 0xE). A/B by this line alone, no rebuild.
+banjo_renut_stream_cache_idle_s = 600
+wwe2k14_stream_volatile = true
+wwe2k14_pace_after_release = false
+wwe2k14_swap_wait_late = true
+wwe2k14_group_flip = ""
 wwe2k14_rope_log = false
-wwe2k14_helper_boost = ""  # console43b "rope,jobs,physics": rope start 1.0-1.5 -> 0.5-0.6 ms, job worker 2.0-2.6 -> 0.9, main waits -0.5 ms, but main cpu +0.5: frame unchanged at 1,100 draws
-# The scene's end-of-frame strip copies left in the target's image (console61: 8 fewer image copies a frame, picture fine;
-# the GPU saving is within noise, about 0.1 ms).
+wwe2k14_helper_boost = "physics,rope"
+wwe2k14_helper_boost_ab = 0
+wwe2k14_physics_core0 = true
+wwe2k14_rope_core0 = true
+wwe2k14_d3d_boost = 0
+wwe2k14_d3d_priority = 57
+wwe2k14_d3d_mask = 0
+wwe2k14_d3d_boost_ab = 0
 wwe2k14_strip_handover = true
-# The scene's float depth (D24FS8) kept as 24-bit unorm with stencil, 4 bytes a sample instead of 8 (console63, 6-man Hell in a
-# Cell: GPU 22.1 -> about 20.0 ms with the shader split on, 43 -> 47.5 fps, picture fine).
 wwe2k14_depth_unorm24 = true
-# The match frame's two full-screen copies made "after all" (render/draw.cpp, 2026-11-11; console72, one-on-one: the depth
-# resolve is no longer drawn, the 1280x720 colour copy is gone, GPU 16.2-16.5 -> about 15.3 ms, picture fine).
-wwe2k14_depth_unused = true
+wwe2k14_depth_unused = false
 wwe2k14_clear_depth_only = true
 wwe2k14_depth_clear_take = true
 wwe2k14_overwrite_take_ps = "2F3E8D9D56040928,CA37495CF408790C,05A619DFCE2EB634,CE94D24C0E6BA31F"
-# The CPU skinning's faster native loop (wwe2k14_native_skin.cpp; console74, one-on-one, timed against the first loop in the
-# same run: 1.82 -> 1.39 ms a frame, 92 -> 71 ns a vertex; bit-identical on PC).
 wwe2k14_native_skin_fast = true
-
-# 2026-11-12, not yet run on the console: a frame past its refresh released at once (display_sync.cpp NextRelease),
-# and the renderer's per-draw savings (queued.cpp CaptureDelta, draw.cpp DrawStateLocked). Each its own key, to
-# bisect a bad picture.
+wwe2k14_skin_direct = 2
 wwe2k14_pace_release_past = true
 sa2_renut_marks_copy = false
 wwe2k14_capture_prefetch_next = true
 wwe2k14_capture_const_compare = true
+wwe2k14_marks_cards = false
 wwe2k14_reuse_bytes = true
 wwe2k14_header_by_base_memo = true
 wwe2k14_fetch_alloc_skip = true
-
-# 2026-11-12, not yet run on the console: the command list's native writers (wwe2k14_native_cmdwrite.cpp; PC verify
-# 0 differences over 27 M calls), pixel shaders without an unused alpha test (the cache has the variants), and the
-# display's gamma ramp as an 8-bit table uploaded on a change (present.cpp).
 wwe2k14_native_cmdwrite = true
+wwe2k14_cmdwrite_direct = true
 banjo_deko3d_alpha_spec = true
 wwe2k14_present_ramp_unorm = true
+wwe2k14_native_cmdplay = true
+wwe2k14_native_cmdplay_ops = "35,21,28,27,14"
+wwe2k14_native_cmdplay_op15 = true
+wwe2k14_native_cmdplay_op3 = true
+sa2_cpu_native_math_sincos = true
+sa2_cpu_native_math_mat4_mul = true
+sa2_cpu_native_math_vec4_mat4 = true
+sa2_cpu_native_math_vec4_mat4_b = true
+sa2_cpu_native_math_rot_y = true
+sa2_cpu_native_math_rot_z = true
+wwe2k14_heavy_scene_scale = 80
+wwe2k14_heavy_scene_draws = 1400
+wwe2k14_resolve_chain = true
+wwe2k14_draw_kick = 400
+wwe2k14_draw_kick_first = 200
+wwe2k14_queue_batch = true
+wwe2k14_kick_lean = true
+wwe2k14_draw_run = false
+wwe2k14_run_fast = true
+wwe2k14_run_fast_verify = 256
+wwe2k14_run_fast_verify_every = 4096
+wwe2k14_run_early = true
+wwe2k14_run_emit = true
+wwe2k14_draw_merge = true
+physical_alloc_widen_fallback = false
+wwe2k14_untile_null_guard = true
+wwe2k14_frame_capture_mem_mb = 192

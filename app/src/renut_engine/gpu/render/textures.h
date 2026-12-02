@@ -243,6 +243,26 @@ extern uint64_t g_texture_epoch;
 // texture uploads (content) or by resolves into the destination already there.
 extern uint64_t g_depth_epoch;
 TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetch, BindEffects *fx = nullptr);
+
+// wwe2k14 (2026-11-20, wwe2k14_frame_capture, render/draw.cpp): what the texture cache holds behind a bindless slot (a
+// descriptor index as SharedConstants carries it) or a header address, and a fresh hash of its guest bytes.
+struct CaptureTextureInfo {
+  uint32_t found = 0;  // 0 not found; 1 its slot, 2 its level-0 view, 3 a swizzle view, 4 a depth-words view, 5 by va,
+                       // 6 the resolve destination of its page
+  uint32_t slot = 0, view_swizzle = 0;
+  uint32_t key_va = 0, guest_va = 0;
+  uint32_t desc[6] = {};
+  uint32_t guest_format = 0, width = 0, height = 0, depth = 0, mip_levels = 0, host_format = 0, scale_code = 0;
+  uint32_t flags = 0;  // 1 uploaded, 2 gpu written, 4 render target, 8 dynamic, 16 lock driven, 32 extent known,
+                       // 64 stacked, 128 depth hand-over, 256 colour hand-over, 512 depth words
+  uint64_t content_hash = 0, last_hash = 0, fresh_hash = 0, fresh_full_hash = 0;
+  uint64_t checked_frame = 0, used_frame = 0;
+  uint32_t sample_pages[2] = {}, sample_sizes[2] = {};
+};
+bool CaptureTextureBySlotLocked(uint32_t index, CaptureTextureInfo &out);
+bool CaptureTextureByVaLocked(u32 texture_va, CaptureTextureInfo &out);
+// The resolve destination registered for a base page (what ResolvedAlias binds for another header): found 6.
+bool CaptureTextureByPageLocked(u32 base_page, CaptureTextureInfo &out);
 void LogTextureBindLocked(u32 slot_index, u32 texture_va, const TextureFetch &fetch, uint32_t host_slot, u32 pixel_shader);
 // wwe2k14_linear_trace: the base page of a traced texture the draw being made samples (0: none), cleared by the call;
 // 'slot': the fetch slot | the host slot << 8. LinearTraceLineLocked: whether a line is left (and takes it).
@@ -262,6 +282,8 @@ void FlushResolveMipsLocked(HostTexture &t);
 // content is a target's image ('mapping' as for DepthHandOverSlotLocked), or UINT32_MAX (its own texture); its
 // content overwritten (an upload) or the texture going.
 void ColourHandOverBeforeReadLocked(HostTexture &dest);
+// Put a resolve's current image into its own texture before a CPU readback.
+bool ColourMaterialiseLocked(HostTexture &dest);
 uint32_t ColourHandOverSlotLocked(HostTexture &dest, const plume::RenderComponentMapping &mapping, BindEffects *fx);
 void ColourHandOverForgetLocked(HostTexture &dest);
 

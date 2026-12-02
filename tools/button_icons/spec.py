@@ -121,3 +121,74 @@ for _hash, (_x0, _y0, _x1, _y1), _icon, _what in CONTROLLER_PICTURES:
         "hash": _hash, "width": 128, "height": 64, "format": "bc3",
         "patches": _patches([(_x0, _y0, _x1, _y1, _icon, None)]),
     })
+
+# In-match prompt icons (found on the PC, 2026-11-16, wwe2k14_tex_dump_dds during a match): each prompt is its own
+# small BC3 texture (game2dHD.pac, loaded when the prompt first shows), not a font glyph. Box: the icon's opaque part.
+#   (hash, width, height, box, position icon, letter icon, what)
+MATCH_PROMPTS = [
+    (0xD275F0006E24F9B0, 64, 64, (6, 16, 57, 47), "ZR", None, "reversal prompt (RT pill)"),
+    (0x1CE45AA5563F79E4, 64, 32, (10, 4, 63, 27), "L", None, "LB pill prompt"),
+    (0x22F5BFFB48B76A43, 32, 32, (0, 0, 31, 31), "RSTICK", None, "RS prompt"),
+    (0x02BFE518733ED867, 64, 64, (1, 1, 62, 62), "B", "A", "A button prompt (green ball)"),
+    # Full game2dHD.pac audit (2026-11-22): the HUD has several independent sizes/copies, not just the four
+    # prompts seen in the original match capture. In particular pin uses B, ring escape uses the larger LB,
+    # and comeback/QTE sequences use the 32x32 face buttons. Keep the original UV placement in padded textures.
+    (0x07A92BF501E04D42, 128, 64, (8, 8, 117, 55), "L", None, "large LB prompt (ring escape)"),
+    (0xA3DC3984692D81F0, 64, 32, (5, 4, 58, 27), "L", None, "centred LB prompt"),
+    (0xFB69741D5026C8DF, 32, 32, (0, 0, 31, 31), "B", "A", "small A prompt (comeback/QTE)"),
+    (0x69F972E055D05519, 32, 32, (0, 0, 31, 31), "A", "B", "small B prompt (comeback/QTE)"),
+    (0x6128A2021B4B0555, 32, 32, (0, 0, 31, 31), "Y", "X", "small X prompt (comeback/QTE)"),
+    (0x598C77743053E666, 32, 32, (0, 0, 31, 31), "X", "Y", "small Y prompt (comeback/QTE)"),
+    (0x435213059033E1AB, 64, 64, (1, 1, 62, 62), "A", "B", "B button prompt (pin)"),
+    (0x860D56C42D6AD08F, 64, 64, (1, 1, 62, 62), "Y", "X", "X button prompt"),
+    (0x7DEE25787E933444, 64, 64, (1, 1, 62, 62), "X", "Y", "Y button prompt"),
+    (0xA45D8FFF7812CC5B, 64, 32, (32, 0, 63, 31), "A", "B", "B prompt in right half of padded texture"),
+    (0x9D28C49290A6AD17, 128, 32, (96, 0, 127, 31), "X", "Y", "Y prompt at right of padded texture"),
+    (0x86DC088EB0A3DF63, 32, 32, (0, 0, 31, 31), "RSTICK", None, "alternate RS prompt"),
+    (0x01DDC9A3209355D1, 32, 32, (0, 0, 31, 31), "LSTICK", None, "LS prompt"),
+    (0x5A561DF739AF1A57, 32, 32, (0, 0, 31, 31), "LSTICK", None, "alternate LS prompt"),
+]
+for _hash, _w, _h, (_x0, _y0, _x1, _y1), _pos, _let, _what in MATCH_PROMPTS:
+    TEXTURES.append({
+        "what": "%s, %dx%d BC3" % (_what, _w, _h),
+        "hash": _hash, "width": _w, "height": _h, "format": "bc3",
+        "patches": _patches([(_x0, _y0, _x1, _y1, _pos, _let)]),
+    })
+
+# The tag-team prompt combines RB + Y in one texture. Replace both buttons independently; leave its plus sign
+# (x 77..89) and spacing intact. Block alignment expands RB's patch only to x 16..71.
+TEXTURES.append({
+    "what": "combined RB + Y tag-team prompt, 128x32 BC3",
+    "hash": 0x76DB366E13BDAEF4, "width": 128, "height": 32, "format": "bc3",
+    "patches": _patches([(17, 4, 70, 27, "R", None), (96, 0, 127, 31, "X", "Y")]),
+})
+
+# Face-button prompt icons not seen yet (B, X, Y, or an A whose bytes differ): texture_replace.cpp's
+# FaceIconByContent picks one of these for a 64x64 BC3 texture holding a ball (clear corners, opaque edge middles)
+# of one Xbox face colour, whatever its hash (of ~900 dumped textures only the A ball passes; the red "F" finisher
+# badge does not). Their "hash" is a tag, FACE_TAG | width << 24 | height << 8 | colour (1 green A, 2 red B, 3 blue
+# X, 4 amber Y).
+FACE_TAG = 0xFACE000000000000
+_FACES = {1: ("B", "A"), 2: ("A", "B"), 3: ("Y", "X"), 4: ("X", "Y")}
+for _size in (64,):
+    for _hue, (_pos, _let) in _FACES.items():
+        TEXTURES.append({
+            "what": "any %dx%d face-button prompt of Xbox colour %d (by content)" % (_size, _size, _hue),
+            "hash": FACE_TAG | _size << 24 | _size << 8 | _hue, "width": _size, "height": _size, "format": "bc3",
+            "patches": _patches([(1, 1, _size - 2, _size - 2, _pos, _let)]),
+        })
+
+# The Controls screen's pad picture (pause menu > Controls; 512 x 512 BC3; a white 360 pad with red callout lines):
+# the pad's rectangle shows the icon pack's handheld-mode Switch instead, callouts redrawn to its controls (pad.py).
+# texture_replace.cpp's PadByLayout also finds it by the face buttons' colours at these places.
+CONTROLS_PAD_HASH = 0x7E5850C1F6187F4F
+CONTROLS_PAD_RECT = (88, 116, 452, 376)  # x0, y0, x1, y1 (exclusive), 4-texel aligned
+TEXTURES.append({
+    "what": "Controls screen pad picture (360 pad -> the pack's handheld Switch), 512x512 BC3",
+    "hash": CONTROLS_PAD_HASH, "width": 512, "height": 512, "format": "bc3",
+    "patches": [{
+        "x": CONTROLS_PAD_RECT[0], "y": CONTROLS_PAD_RECT[1],
+        "w": CONTROLS_PAD_RECT[2] - CONTROLS_PAD_RECT[0], "h": CONTROLS_PAD_RECT[3] - CONTROLS_PAD_RECT[1],
+        "position": "SWITCH_PAD:position", "letter": "SWITCH_PAD:letter", "premultiplied": True,
+    }],
+})

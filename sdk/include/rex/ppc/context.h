@@ -88,18 +88,28 @@ struct CRRegister {
   }
 
   template <typename T>
-  inline void compare(T left, T right, const XERRegister& xer) noexcept {
+  REX_SMALL_HELPER void compare(T left, T right, const XERRegister& xer) noexcept {  // (diet_ops.h: forced inline)
     lt = left < right;
     gt = left > right;
     eq = left == right;
+    REX_NX_CENSUS_IF(xer.so, 11);
+#if defined(REX_NX_XER_SO_ZERO)
+    so = 0;  // near-exact #5 (renut-ultimate port 140): diet_ops.h
+#else
     so = xer.so;
+#endif
   }
 
-  inline void compare(double left, double right) noexcept {
+  REX_SMALL_HELPER void compare(double left, double right) noexcept {
 #ifndef REX_NO_FAST_FCMP
     // Codegen diet: same truth table, but the quiet comparison builtins let one fcmp serve all four
     // flags (the relational operators and == compiled to fcmpe and fcmp pairs plus NaN tests).
+    REX_NX_CENSUS_IF(__builtin_isunordered(left, right), 5);
+#if defined(REX_NX_FCMP_NO_UN)
+    un = 0;  // near-exact #41: lt, gt and eq are 0 for a NaN either way
+#else
     un = __builtin_isunordered(left, right);
+#endif
     lt = __builtin_isless(left, right);
     gt = __builtin_isgreater(left, right);
     eq = left == right;

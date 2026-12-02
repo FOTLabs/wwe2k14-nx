@@ -42,6 +42,14 @@ KNOWN_VECTOR_FMA = {
 EXE = '.exe' if os.name == 'nt' else ''
 
 
+# WWE 2K14, 2026-11-14 PGO/LTO: __imp__sub_82B95A30+0x1e0,
+# fmla v31.2d,v24.2d,v24.2d packs the guest's explicit fmadds:
+# lane 0 = f3 + f5*f5 (f2), lane 1 = f4 + f7*f7 (f3).
+# fcvt s31,d31 before it rounds the first f3; fcvtn after it rounds both
+# results to single. This is not contraction of separate guest mul/adds.
+WWE2K14_VECTOR_FMA = {'__imp__sub_82B95A30': 1}
+
+
 def generated_calls():
     """name -> the recompiled functions its generated C++ body calls directly (app/generated/*/ *_recomp.*.cpp)."""
     import glob
@@ -74,6 +82,8 @@ def chain_to(calls, f, targets, depth=4, seen=()):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument('--game', choices=('sa2', 'wwe2k14'), default='sa2',
+                    help='game-specific audited vector-FMA pairings (default: sa2)')
     ap.add_argument('--elf', default=os.path.join(ROOT, 'out', 'nx', 'sa2'))
     ap.add_argument('--nro', default=os.path.join(ROOT, 'out', 'nx', 'sa2.nro'))
     ap.add_argument('--halts', default=','.join(KNOWN_HALTS),
@@ -156,7 +166,8 @@ def main():
     if unknown:
         failures.append('branch-to-self outside the known guest halts (a polling loop without its barrier?): '
                         + ', '.join(unknown[:20]))
-    paired = {k: v for k, v in vector_fma.items() if KNOWN_VECTOR_FMA.get(k) == v}
+    audited_fma = WWE2K14_VECTOR_FMA if a.game == 'wwe2k14' else KNOWN_VECTOR_FMA
+    paired = {k: v for k, v in vector_fma.items() if audited_fma.get(k) == v}
     leaked = collections.Counter({k: v for k, v in vector_fma.items() if k not in paired})
     print(f'fused multiply-adds in recompiled functions: scalar {scalar_fma} (the guest\'s own), vector '
           f'{sum(leaked.values())} in {len(leaked)} functions (must be 0)'

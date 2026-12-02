@@ -21,6 +21,16 @@
 
 #include <span>
 
+#include <rex/cvar.h>
+
+// wwe2k14 (2026-11-20, the dark managers): reads whose destination (physical address) overlaps a window, and failed
+// reads into physical memory, logged.
+REXCVAR_DEFINE_INT32(wwe2k14_read_watch_lo, 0, "Filesystem",
+                     "Log ([readwatch]) every file read whose destination's physical address overlaps "
+                     "[wwe2k14_read_watch_lo, wwe2k14_read_watch_hi) (decimal), and failed reads into physical memory. "
+                     "0/0: off");
+REXCVAR_DEFINE_INT32(wwe2k14_read_watch_hi, 0, "Filesystem", "See wwe2k14_read_watch_lo");
+
 namespace rex::system {
 
 XFile::XFile(KernelState* kernel_state, rex::filesystem::File* file, bool synchronous)
@@ -177,6 +187,19 @@ X_STATUS XFile::ReadInternal(uint32_t buffer_guest_address, uint32_t buffer_leng
           }
         }
       }
+    }
+  }
+
+  if (static const int64_t watch_lo = REXCVAR_GET(wwe2k14_read_watch_lo),
+      watch_hi = REXCVAR_GET(wwe2k14_read_watch_hi);
+      watch_hi > watch_lo) {
+    const int64_t phys = int64_t(buffer_guest_address & 0x1FFFFFFFu);
+    const bool overlaps = phys < watch_hi && phys + int64_t(buffer_length) > watch_lo;
+    const bool failed_physical = result != X_STATUS_SUCCESS && buffer_guest_address >= 0xA0000000u;
+    if (overlaps || failed_physical || bytes_read != buffer_length) {
+      REXSYS_INFO("[readwatch] '{}' at {} len {:#x} -> buf {:08X} (phys {:08X}): status {:08X}, {} bytes",
+                  file_->entry()->path(), byte_offset, buffer_length, buffer_guest_address, uint32_t(phys),
+                  uint32_t(result), bytes_read);
     }
   }
 

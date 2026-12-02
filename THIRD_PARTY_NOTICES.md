@@ -1,13 +1,15 @@
 # Third-party notices
 
 This port is built on the work of other projects. Their licenses apply to their code and to the parts of this
-repository derived from it. New code written for this port is copyright (c) 2026 ChanseyIsTheBest and is under the
+repository derived from it. New code written for this port is copyright (c) 2026 the wwe2k14-nx authors (code taken from sa2-nx stays
+copyright ChanseyIsTheBest) and is under the
 license of the folder it is in (see below).
 
 ## Projects this port is derived from
 
 | Project | Used for | License |
 |---|---|---|
+| [renut_nx_ultimate_base](https://github.com/ChanseyIsTheBest/renut_nx_ultimate_base) / [blur-nx](https://github.com/ChanseyIsTheBest/blur-nx) by ChanseyIsTheBest, with the work of the ports it gathers (tw2de_nx, TFU-nx via S4ep1-nx, ssasr-nx, sasrt-nx, fnxf_xiii) | Host small-block allocator (port 151), lean render ideas (242, 247–248); adapted from revision `1a886e408182e39e26c625c2ac18d12d9abc2ae2`. Semaphore wake-one (192), the APC check (152), store cards' address once (160), lock-free mutant release (146), data and bss on 2 MB blocks (373/387: `sdk/src/ui/switch_code_blocks.cpp`), forced-inline helpers (71) and the near-exact switches with their census (140: `sdk/include/rex/ppc/diet_ops.h`, `tools/near_exact.py`); adapted from revision `b724b9f6` | GPL-3.0 |
 | [sa2-nx](https://github.com/ChanseyIsTheBest/sa2-nx) by ChanseyIsTheBest | The base of this repository (baf523b) | GPL-3.0 |
 | [mk9-nx](https://github.com/Thorhax/mk9-nx) by Thorhax | The Direct3D function census and the stubs of `app/src/me/game_api_stubs.cpp` | GPL-3.0 |
 | [wwe2k14-recomp](https://github.com/Jarrodfeng/wwe2k14-recomp) by Jarrodfeng | WWE 2K14's function boundaries and jump tables (`games/wwe2k14/config`), the job dispatcher fix (`app/src/wwe2k14_job_dispatch_fix.cpp`) | BSD-3-Clause (`games/wwe2k14/LICENSE.jarrodfeng`) |
@@ -114,6 +116,7 @@ pack itself is not in this repository.
 
 ## Trademarks
 
-Sonic Adventure 2 and Sonic the Hedgehog are trademarks of SEGA; the icon (`app/icon.jpg`) is SEGA's artwork. Nintendo
-Switch is a trademark of Nintendo. Xbox 360 and Xbox Live Arcade are trademarks of Microsoft. This project is not
-affiliated with or endorsed by any of them.
+WWE and WWE 2K14 are trademarks of World Wrestling Entertainment, LLC; 2K is a trademark of Take-Two Interactive
+Software, Inc. Nintendo Switch is a trademark of Nintendo. Xbox 360 is a trademark of Microsoft. This project is not
+affiliated with, endorsed or sponsored by any of them. The homebrew menu icon (`app/icon.jpg`) is plain text made for
+this port and contains no artwork of the game or of WWE.

@@ -1,9 +1,11 @@
+#include "renut_engine/gpu/banjo_renut_checks.h"
 // banjo-nx (2026-10-17): see banjo_renut_tuning.h.
 #include "renut_engine/gpu/backend/render_thread.h"
 #include "renut_engine/gpu/backend/video.h"
 #include <rex/frame_latency.h>
 #include "renut_engine/display_sync.h"
 #include "renut_engine/gpu/banjo_renut_tuning.h"
+#include "wwe2k14_stage_prof.h"  // wwe2k14 (2026-11-14): wwe2k14_spike_ms counters
 #include "renut_engine/gpu/render/draw_prof.h"  // wwe2k14 (2026-11-11)
 #include "renut_engine/gpu/banjo_renut_record.h"
 #if defined(PLUME_DEKO3D)
@@ -390,6 +392,9 @@ REXCVAR_DEFINE_INT32(banjo_renut_ab_target, 0, "Banjo",
                      "switched off and on every banjo_renut_ab_s seconds; the \"[renut A/B]\" line every 10 s gives "
                      "both halves' frame rate, render thread and GPU time")
     .range(0, 18);
+REXCVAR_DEFINE_BOOL(banjo_renut_stats, true, "Banjo/Diagnostics",
+                    "Collect renderer statistics and build the periodic diagnostic reports (A/B tests still collect)")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 REXCVAR_DEFINE_INT32(banjo_renut_ab_s, 4, "Banjo", "Renut's renderer: the half-period of banjo_renut_ab_target, in seconds")
     .range(1, 60);
 REXCVAR_DEFINE_BOOL(banjo_renut_push_point_only, true, "Banjo/Enhancements",
@@ -474,7 +479,7 @@ REXCVAR_DEFINE_INT32(banjo_renut_stream_cache_mb, 128, "Banjo",
 REXCVAR_DEFINE_INT32(banjo_renut_stream_cache_idle_s, 20, "Banjo",
                      "banjo_renut_memory_policy: a cached copy no draw read for this many seconds (at 30 frames a "
                      "second) goes (Renut: 120 s)")
-    .range(2, 120);
+    .range(2, 3600);  // wwe2k14 (2026-11-14): was 120; the Switch toml sets 600 (s-camera-cut-spikes cause 2)
 REXCVAR_DEFINE_INT32(banjo_renut_upload_trim_frames, 900, "Banjo",
                      "banjo_renut_memory_policy: upload ring chunks beyond what the frames since the last trim used "
                      "(a loading frame's texture uploads grow the ring by 32 MB chunks) are released after this many "
@@ -496,6 +501,8 @@ void BanjoTlbTestTick();
 std::atomic<uint64_t> g_shared_reused{0}, g_shared_uploaded{0};
 // banjo_renut_exact_streams' counts and banjo_renut_memory_policy's evictions, for the same report.
 std::atomic<uint64_t> g_exact_checks{0}, g_exact_bytes{0}, g_exact_stale{0}, g_late_stale{0}, g_reserve_evicted{0};
+// wwe2k14 (2026-11-15, i-stream-cache): the converted streams by reason (render thread), for the same report.
+std::atomic<uint64_t> g_stream_conv[kConvReasons]{}, g_stream_conv_bytes{0}, g_stream_hash_bytes{0};
 // Package 27c: how the checks spread over a frame (the design of cheaper ones): checks of a copy already checked in the
 // same frame, the kicks that start the intervals, and the game's fence queries.
 std::atomic<uint64_t> g_exact_repeat{0}, g_exact_repeat_bytes{0}, g_kicks{0}, g_fence_queries{0};
@@ -537,6 +544,7 @@ int64_t SteadyMs() {
 
 void NotePipelineBuilt() {
   g_pipelines_built.fetch_add(1, std::memory_order_relaxed);
+  ::wwe2k14::stageprof::SpikeCount(::wwe2k14::stageprof::kSpPipeBuilt);  // wwe2k14 (2026-11-14): wwe2k14_spike_ms
   g_last_build_ms.store(SteadyMs(), std::memory_order_relaxed);
 }
 
@@ -656,7 +664,12 @@ void AbApply(int target, bool on) {
 
 }  // namespace
 
+bool StatsEnabled() {
+  return REXCVAR_GET(banjo_renut_stats) || REXCVAR_GET(banjo_renut_ab_target) != 0;
+}
+
 void StatsGameFrame() {
+  if (!StatsEnabled()) return;
   const auto now = std::chrono::steady_clock::now();
   std::lock_guard lock(g_stats.mutex);
   if (g_stats.start == std::chrono::steady_clock::time_point{}) {
@@ -696,12 +709,30 @@ void StatsGameFrame() {
   const uint64_t bool_built = g_bool_built.exchange(0, std::memory_order_relaxed);
   const uint64_t tess_corners = g_tess_corners.exchange(0, std::memory_order_relaxed);
   const uint64_t tess_vertices = g_tess_vertices.exchange(0, std::memory_order_relaxed);
+  // wwe2k14 (2026-11-15, i-stream-cache): the streams converted at the flushes, a render frame, by reason.
+  std::string conversions;
+  {
+    uint64_t c[kConvReasons];
+    for (int i = 0; i < kConvReasons; ++i)
+      c[i] = g_stream_conv[i].exchange(0, std::memory_order_relaxed);
+    const double frames = t.render_frames ? double(t.render_frames) : 1.0;
+    const double total = double(c[kConvNew] + c[kConvUnpromoted] + c[kConvChanged] + c[kConvVolatile] +
+                                c[kConvDynamic] + c[kConvUncached]);
+    conversions = fmt::format(
+        "; stream conversions {:.1f} a frame: {:.2f} new, {:.1f} unpromoted, {:.1f} changed, {:.1f} changed not hashed "
+        "(wwe2k14_stream_volatile), {:.1f} dynamic, {:.1f} uncached, {:.3f} evicted; {:.0f} KB converted, {:.0f} KB "
+        "hashed after conversion a frame",
+        total / frames, c[kConvNew] / frames, c[kConvUnpromoted] / frames, c[kConvChanged] / frames,
+        c[kConvVolatile] / frames, c[kConvDynamic] / frames, c[kConvUncached] / frames, c[kConvEvicted] / frames,
+        double(g_stream_conv_bytes.exchange(0, std::memory_order_relaxed)) / 1024.0 / frames,
+        double(g_stream_hash_bytes.exchange(0, std::memory_order_relaxed)) / 1024.0 / frames);
+  }
   REXLOG_INFO("[renut] {:.1f} s: {} game frames ({:.2f} fps), render thread busy {:.2f} ms a frame ({} frames), "
               "GPU {:.2f} ms a frame ({} frames); {} draws, SharedConstants reused by {} (banjo_renut_shared_dedupe); "
               "cached streams: {} checks of {:.1f} MB ({} of them, {:.1f} MB, of a copy already checked in the frame; {} "
               "answered by the interval memo, {:.1f} MB not read again; {} kicks, {} fence queries), {} stale caught (banjo_renut_exact_streams), {} found stale late; {} textures released under the reserve (banjo_renut_memory_policy); specialised bools: {} "
               "draws, {} of them on the generic pipeline while theirs was built, {} pipelines built "
-              "(banjo_gpu_bool_spec); tessellation: {} grid vertices for {} corners (banjo_gpu_tess_grid)",
+              "(banjo_gpu_bool_spec); tessellation: {} grid vertices for {} corners (banjo_gpu_tess_grid){}",
               since, t.game_frames, double(t.game_frames) / since,
               t.render_frames ? t.render_ms / double(t.render_frames) : 0.0, t.render_frames,
               t.gpu_frames ? t.gpu_ms / double(t.gpu_frames) : 0.0, t.gpu_frames, reused + uploaded, reused,
@@ -709,7 +740,7 @@ void StatsGameFrame() {
               double(exact_repeat_bytes) / double(1u << 20), exact_memo, double(exact_memo_bytes) / double(1u << 20),
               kicks, fence_queries, exact_stale, late_stale, evicted,
               bool_draws,
-              bool_generic, bool_built, tess_vertices, tess_corners);
+              bool_generic, bool_built, tess_vertices, tess_corners, conversions);
   if (g_latched_ready.load(std::memory_order_acquire) && g_latched.store_cards) {
     const uint64_t clean = g_cards_clean.exchange(0, std::memory_order_relaxed);
     const uint64_t clean_bytes = g_cards_clean_bytes.exchange(0, std::memory_order_relaxed);
@@ -859,6 +890,7 @@ void StatsGameFrame() {
 
 void StatsRenderThreadFrame(double busy_ms) {
   ControlNvkLocked();  // banjo_gpu_nvk_draw_contract (the Switch): requests and guards, once a frame
+  if (!StatsEnabled()) return;
   int half, target;
   bool apply;
   {
@@ -877,6 +909,7 @@ void StatsRenderThreadFrame(double busy_ms) {
 }
 
 void StatsGpuFrame(double ms) {
+  if (!StatsEnabled()) return;
   std::lock_guard lock(g_stats.mutex);
   ++g_stats.total.gpu_frames;
   g_stats.total.gpu_ms += ms;
@@ -1090,6 +1123,17 @@ void CountFenceQuery() {
 
 void CountLateStale(uint64_t copies) {
   g_late_stale.fetch_add(copies, std::memory_order_relaxed);
+}
+
+
+void CountStreamConversion(StreamConversionReason reason, uint64_t hashed_bytes) {
+  g_stream_conv[reason].fetch_add(1, std::memory_order_relaxed);
+  if (hashed_bytes)
+    g_stream_hash_bytes.fetch_add(hashed_bytes, std::memory_order_relaxed);
+}
+
+void CountStreamConverted(uint64_t guest_bytes) {
+  g_stream_conv_bytes.fetch_add(guest_bytes, std::memory_order_relaxed);
 }
 
 uint64_t TextureReserveBytes() {
@@ -1315,6 +1359,7 @@ uint64_t PmullHash(const void *data, size_t size, uint64_t seed) {
 }
 
 void OnRenderThreadStart() {
+  checks::TextureFetchSelfCheck();
 #if REX_PLATFORM_SWITCH
   const bool priority_ok = RexSwitchSetCurrentThreadPriorityOk(kRenderThreadPriority);
   const int32_t core = REXCVAR_GET(banjo_ring_core);

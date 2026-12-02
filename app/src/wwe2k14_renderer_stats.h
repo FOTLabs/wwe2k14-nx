@@ -9,6 +9,8 @@
 #include <chrono>
 #include <cstdint>
 
+#include "wwe2k14_stage_prof.h"  // wwe2k14 (2026-11-13): Ticks, On (Scope's timed mode)
+
 namespace wwe2k14::stats {
 
 enum Kind : int {
@@ -37,19 +39,47 @@ enum Dropped : int {
 extern std::atomic<uint64_t> g_dropped[kDroppedKinds];
 inline void NoteDropped(Dropped why) { g_dropped[why].fetch_add(1, std::memory_order_relaxed); }
 
+// wwe2k14 (2026-11-13, wwe2k14_lean_timing): how Scope times a call, latched once (-1: not yet).
+//   kScopeClock:   steady_clock at both ends (clock_gettime twice a draw), a call count and a time; the key off.
+//   kScopeCount:   the call count only (the [frames] line's and the watchdog's); the key on, wwe2k14_stage_prof off.
+//   kScopeTicks:   the count and the time by the system tick (stageprof::Ticks); the key on, wwe2k14_stage_prof on.
+enum ScopeMode : int8_t { kScopeClock = 0, kScopeCount = 1, kScopeTicks = 2 };
+extern std::atomic<int8_t> g_scope_mode;
+int8_t LatchScopeMode();
+inline int8_t CurrentScopeMode() {
+  const int8_t m = g_scope_mode.load(std::memory_order_relaxed);
+  return m < 0 ? LatchScopeMode() : m;
+}
+// Whether the hooks' times are taken (the [frames] line's ms; 0 when only counted).
+inline bool HooksTimed() { return CurrentScopeMode() != kScopeCount; }
+
 // Times one call of a Direct3D function for as long as it is in scope.
 class Scope {
  public:
-  explicit Scope(Kind kind) : kind_(kind), start_(std::chrono::steady_clock::now()) {}
+  explicit Scope(Kind kind) : kind_(kind), mode_(CurrentScopeMode()) {
+    if (mode_ == kScopeClock)
+      start_ = std::chrono::steady_clock::now();
+    else if (mode_ == kScopeTicks)
+      t0_ = ::wwe2k14::stageprof::Ticks();
+  }
   ~Scope() {
-    const auto ns = std::chrono::steady_clock::now() - start_;
+    if (mode_ == kScopeClock) {
+      const auto ns = std::chrono::steady_clock::now() - start_;
+      g_counters[kind_].calls.fetch_add(1, std::memory_order_relaxed);
+      g_counters[kind_].ns.fetch_add(uint64_t(std::chrono::nanoseconds(ns).count()), std::memory_order_relaxed);
+      return;
+    }
     g_counters[kind_].calls.fetch_add(1, std::memory_order_relaxed);
-    g_counters[kind_].ns.fetch_add(uint64_t(std::chrono::nanoseconds(ns).count()), std::memory_order_relaxed);
+    if (mode_ == kScopeTicks)
+      g_counters[kind_].ns.fetch_add(::wwe2k14::stageprof::TicksToNs(::wwe2k14::stageprof::Ticks() - t0_),
+                                     std::memory_order_relaxed);
   }
 
  private:
   Kind kind_;
-  std::chrono::steady_clock::time_point start_;
+  int8_t mode_;
+  std::chrono::steady_clock::time_point start_{};
+  uint64_t t0_ = 0;
 };
 
 // Called at each Swap, on the game's thread, with the new game frame number.

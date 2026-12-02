@@ -22,7 +22,17 @@
 #include <rex/hook.h>
 #include <rex/types.h>
 #include <rex/system/kernel_state.h>
+#include <rex/system/xthread.h>
 #include <rex/system/xtypes.h>
+
+#include <algorithm>
+#include <atomic>
+#include <vector>
+
+REXCVAR_DEFINE_BOOL(physical_alloc_widen_fallback, false, "Kernel",
+                    "When a ranged physical allocation (MmAllocatePhysicalMemoryEx) finds no free run in the "
+                    "caller's min/max window, retry below the window (keeping max), then anywhere in the heap, "
+                    "instead of returning 0 (WWE 2K14 ignores the failure and faults)");
 
 REXCVAR_DEFINE_BOOL(ignore_offset_for_ranged_allocations, false, "Kernel",
                     "Do not apply the heap's physical address offset to a physical allocation that has both a "
@@ -349,6 +359,62 @@ u32 NtQueryVirtualMemory_entry(u32 base_address,
   return X_STATUS_SUCCESS;
 }
 
+namespace {
+uint32_t GuestCallerLr() {
+  auto* thread = XThread::GetCurrentThread();
+  if (thread && thread->thread_state() && thread->thread_state()->context()) {
+    return static_cast<uint32_t>(thread->thread_state()->context()->lr);
+  }
+  return 0;
+}
+
+// One-shot dump of the parent physical heap (0-512 MB, 4 KB pages, shared by the 4 KB/64 KB/16 MB views) at
+// the first failed physical allocation: free space in the asked window and the whole heap, the largest live
+// allocations, and the guest caller.
+void LogPhysicalHeapState(uint32_t phys_low, uint32_t phys_high, uint32_t size, uint32_t alignment) {
+  auto* phys = REX_KERNEL_MEMORY()->GetPhysicalHeap();
+  struct Run {
+    uint32_t base, size;
+  };
+  std::vector<Run> live;
+  uint64_t free_total = 0, free_window = 0;
+  uint32_t largest_free = 0, largest_free_window = 0, free_runs = 0;
+  const uint64_t heap_end = uint64_t(phys->heap_base()) + phys->heap_size();
+  uint64_t addr = phys->heap_base();
+  while (addr < heap_end) {
+    memory::HeapAllocationInfo info;
+    if (!phys->QueryRegionInfo(uint32_t(addr), &info) || !info.region_size) {
+      break;
+    }
+    const uint64_t end = addr + info.region_size;
+    if (!info.state) {
+      ++free_runs;
+      free_total += info.region_size;
+      largest_free = std::max(largest_free, info.region_size);
+      const uint64_t lo = std::max<uint64_t>(addr, phys_low);
+      const uint64_t hi = std::min<uint64_t>(end, uint64_t(phys_high) + 1);
+      if (hi > lo) {
+        free_window += hi - lo;
+        largest_free_window = std::max(largest_free_window, uint32_t(hi - lo));
+      }
+    } else if (info.allocation_base == uint32_t(addr)) {
+      live.push_back({info.allocation_base, info.allocation_size});
+    }
+    addr = end;
+  }
+  std::sort(live.begin(), live.end(), [](const Run& a, const Run& b) { return a.size > b.size; });
+  REXKRNL_ERROR(
+      "[physheap] first failed physical allocation: {:#x} bytes, alignment {:#x}, window {:08X}-{:08X}, guest "
+      "lr {:08X}; window: {} KB free, largest free run {} KB; whole heap: {} KB free in {} runs, largest {} KB, "
+      "{} live allocations",
+      size, alignment, phys_low, phys_high, GuestCallerLr(), free_window >> 10, largest_free_window >> 10,
+      free_total >> 10, free_runs, largest_free >> 10, live.size());
+  for (size_t i = 0; i < live.size() && i < 12; ++i) {
+    REXKRNL_ERROR("[physheap]   top allocation {}: {:08X} {} KB", i, live[i].base, live[i].size >> 10);
+  }
+}
+}  // namespace
+
 u32 MmAllocatePhysicalMemoryEx_entry(u32 flags, u32 region_size, u32 protect_bits,
                                      u32 min_addr_range, u32 max_addr_range, u32 alignment) {
   REXKRNL_IMPORT_TRACE("MmAllocatePhysicalMemoryEx",
@@ -405,8 +471,35 @@ u32 MmAllocatePhysicalMemoryEx_entry(u32 flags, u32 region_size, u32 protect_bit
   uint32_t base_address;
   if (!heap->AllocRange(heap_min_addr, heap_max_addr, adjusted_size, adjusted_alignment,
                         allocation_type, protect, top_down, &base_address)) {
-    // Failed - assume no memory available.
-    return 0;
+    static std::atomic<bool> state_logged{false};
+    if (!state_logged.exchange(true)) {
+      LogPhysicalHeapState(heap->GetPhysicalAddress(heap_min_addr), heap->GetPhysicalAddress(heap_max_addr),
+                           adjusted_size, adjusted_alignment);
+    }
+    if (!REXCVAR_GET(physical_alloc_widen_fallback)) {
+      // Failed - assume no memory available.
+      return 0;
+    }
+    // Widen: first keep the caller's max and drop its min (top-down, so the closest free run below the
+    // window), then the whole heap. Same view, page size and alignment: an ordinary allocation of this heap.
+    const uint32_t heap_last = heap_base + (heap_size - 1);
+    bool ok = heap_min_addr > heap_base &&
+              heap->AllocRange(heap_base, heap_max_addr, adjusted_size, adjusted_alignment, allocation_type,
+                               protect, top_down, &base_address);
+    if (!ok && heap_max_addr < heap_last) {
+      ok = heap->AllocRange(heap_base, heap_last, adjusted_size, adjusted_alignment, allocation_type, protect,
+                            top_down, &base_address);
+    }
+    if (!ok) {
+      REXKRNL_ERROR("[physheap] widened physical allocation of {:#x} bytes failed too", adjusted_size);
+      return 0;
+    }
+    REXKRNL_WARN(
+        "[physheap] physical_alloc_widen_fallback: {:#x} bytes (align {:#x}) outside the asked window "
+        "{:08X}-{:08X}: got {:08X} (physical {:08X}), guest lr {:08X}",
+        adjusted_size, adjusted_alignment, heap->GetPhysicalAddress(heap_min_addr),
+        heap->GetPhysicalAddress(heap_max_addr), base_address, heap->GetPhysicalAddress(base_address),
+        GuestCallerLr());
   }
   REXKRNL_IMPORT_RESULT("MmAllocatePhysicalMemoryEx", "addr={:#x}", base_address);
 

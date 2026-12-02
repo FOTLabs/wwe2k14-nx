@@ -13,6 +13,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <string>
 #include <vector>
 #include <algorithm>
@@ -56,8 +57,21 @@ REXCVAR_DEFINE_STRING(input_script, "", "Input",
 REXCVAR_DEFINE_BOOL(input_rumble, false, "Input",
                     "Controller vibration (off by default: controllers only get "
                     "zero vibration). true = the game's vibration");
+REXCVAR_DEFINE_STRING(input_script_file, "", "Input",
+                      "Diagnostic: reload an input_script text file every 100 ms; times use the same first-poll clock")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 // HD rumble shaping (rex/input/rumble_shaper.h; used by the Switch driver). Percentages and Hz, all hot-reloadable.
-REXCVAR_DEFINE_INT32(input_rumble_strength, 50, "Input", "Rumble strength, percent (0-100)");
+// Defaults 2026-11-13: the middle between b29a8430 (too heavy) and 99a063d5 (too subtle); see rumble_shaper.h.
+REXCVAR_DEFINE_INT32(input_rumble_strength, 100, "Input",
+                     "Rumble strength, percent (0-100), applied on top of the floor/cap curve");
+REXCVAR_DEFINE_INT32(input_rumble_floor, 10, "Input",
+                     "Amplitude of the lightest motor value above the gate, percent (light moments: steps, grapples, "
+                     "taunts). Higher = light moments stronger");
+REXCVAR_DEFINE_INT32(input_rumble_cap, 65, "Input",
+                     "Amplitude of a full motor value, percent (slams, finishers). Higher = big hits stronger");
+REXCVAR_DEFINE_INT32(input_rumble_gamma, 160, "Input",
+                     "Curve from floor to cap, x100 (100 = straight line; higher = mid values nearer the floor, "
+                     "lighter; lower = mid values nearer the cap, heavier)");
 REXCVAR_DEFINE_INT32(input_rumble_low_hz, 160, "Input",
                      "Heavy (left) motor: low-band pitch in Hz when soft (41-626)");
 REXCVAR_DEFINE_INT32(input_rumble_low_hz_hit, 120, "Input",
@@ -66,24 +80,25 @@ REXCVAR_DEFINE_INT32(input_rumble_high_hz, 260, "Input",
                      "Light (right) motor: high-band pitch in Hz when soft (82-1252)");
 REXCVAR_DEFINE_INT32(input_rumble_high_hz_hit, 320, "Input",
                      "Light (right) motor: high-band pitch in Hz at full strength (brighter)");
-REXCVAR_DEFINE_INT32(input_rumble_blend, 10, "Input",
+REXCVAR_DEFINE_INT32(input_rumble_blend, 15, "Input",
                      "Percent of each motor also played in the other band (heavy adds edge, light adds body)");
-REXCVAR_DEFINE_INT32(input_rumble_other_hand, 50, "Input",
+REXCVAR_DEFINE_INT32(input_rumble_other_hand, 70, "Input",
                      "Percent of the heavy motor felt in the right hand and the light motor in the left (100 = same "
                      "in both hands)");
-REXCVAR_DEFINE_INT32(input_rumble_kick, 60, "Input",
+REXCVAR_DEFINE_INT32(input_rumble_kick, 40, "Input",
                      "Extra strength on each rise, percent of the rise (hits and slams land harder; 0 = off)");
-REXCVAR_DEFINE_INT32(input_rumble_kick_ms, 60, "Input", "How fast the kick fades, ms (time constant)");
-REXCVAR_DEFINE_INT32(input_rumble_sustain, 50, "Input",
+REXCVAR_DEFINE_INT32(input_rumble_kick_ms, 80, "Input", "How fast the kick fades, ms (time constant)");
+REXCVAR_DEFINE_INT32(input_rumble_sustain, 60, "Input",
                      "Held rumble level relative to a hit, percent (lower = long rumbles buzz less)");
-REXCVAR_DEFINE_INT32(input_rumble_fade_ms, 300, "Input",
+REXCVAR_DEFINE_INT32(input_rumble_fade_ms, 450, "Input",
                      "A held rumble fades after its hit, ms (time constant): constant rumble during play goes quiet "
                      "and only changes are felt. 0 = no fade");
 REXCVAR_DEFINE_INT32(input_rumble_fade_floor, 0, "Input",
                      "Where a held rumble fades to, percent of the sustain level (0 = silent)");
-REXCVAR_DEFINE_INT32(input_rumble_gate, 15, "Input",
-                     "Motor values below this percent are dropped (the game's low background rumble)");
-REXCVAR_DEFINE_INT32(input_rumble_release_ms, 40, "Input",
+REXCVAR_DEFINE_INT32(input_rumble_gate, 4, "Input",
+                     "Dead zone: motor values below this percent are dropped (raise to silence the game's low "
+                     "background rumble)");
+REXCVAR_DEFINE_INT32(input_rumble_release_ms, 30, "Input",
                      "Fall time when the game lowers a motor, ms (0 = cut at once)");
 REXCVAR_DEFINE_INT32(input_rumble_hold_ms, 1000, "Input",
                      "Let a motor go after this long without the game setting vibration, ms (a stall or a pause that "
@@ -108,6 +123,9 @@ RumbleTuning RumbleTuningFromCvars() {
   t.fade_ms = ms(REXCVAR_GET(input_rumble_fade_ms));
   t.fade_floor = pct(REXCVAR_GET(input_rumble_fade_floor));
   t.gate = float(std::clamp(REXCVAR_GET(input_rumble_gate), 0, 95)) / 100.0f;
+  t.floor = pct(REXCVAR_GET(input_rumble_floor));
+  t.cap = pct(REXCVAR_GET(input_rumble_cap));
+  t.gamma = float(std::clamp(REXCVAR_GET(input_rumble_gamma), 20, 500)) / 100.0f;
   return t;
 }
 
@@ -293,10 +311,8 @@ struct ScriptedPress {
   uint8_t lt = 0, rt = 0;
   int16_t lx = 0, ly = 0, rx = 0, ry = 0;
 };
-const std::vector<ScriptedPress>& InputScript() {
-  static const std::vector<ScriptedPress> presses = [] {
+std::vector<ScriptedPress> ParseInputScript(const std::string& text) {
     std::vector<ScriptedPress> out;
-    const std::string text = REXCVAR_GET(input_script);
     size_t at = 0;
     while (at < text.size()) {
       size_t end = text.find_first_of(",;", at);
@@ -331,7 +347,29 @@ const std::vector<ScriptedPress>& InputScript() {
     }
     if (!out.empty()) REXLOG_INFO("input_script: {} presses scripted", out.size());
     return out;
-  }();
+}
+const std::vector<ScriptedPress>& InputScript() {
+  static const std::vector<ScriptedPress> presses = ParseInputScript(REXCVAR_GET(input_script));
+  static const std::string file = REXCVAR_GET(input_script_file);
+  if (!file.empty()) {
+    // GetState, capabilities and keystrokes can be read by different threads.
+    // Each reader owns its cache so a reload cannot invalidate another's vector.
+    static thread_local std::vector<ScriptedPress> loaded = presses;
+    static thread_local std::string previous;
+    static thread_local std::chrono::steady_clock::time_point next{};
+    const auto now = std::chrono::steady_clock::now();
+    if (now >= next) {
+      next = now + std::chrono::milliseconds(100);
+      std::ifstream input(file);
+      std::string text;
+      std::getline(input, text);
+      if (input && text.size() <= 65536 && text != previous) {
+        loaded = ParseInputScript(text);
+        previous = std::move(text);
+      }
+    }
+    return loaded;
+  }
   return presses;
 }
 // What the script holds now for user 0 (the clock starts at the first poll).
@@ -619,3 +657,15 @@ std::unique_ptr<InputSystem> CreateDefaultInputSystem(bool tool_mode) {
 }
 
 }  // namespace rex::input
+
+// wwe2k14 (2026-11-20, wwe2k14_frame_capture): the frame capture's button requests (L+R+Minus on the Switch,
+// switch_input_driver.cpp); the renderer (render/draw.cpp FrameCaptureTick) captures the next frame after a new one.
+namespace {
+std::atomic<uint32_t> g_frame_capture_requests{0};
+}  // namespace
+extern "C" void RexFrameCaptureRequest(void) {
+  g_frame_capture_requests.fetch_add(1, std::memory_order_relaxed);
+}
+extern "C" uint32_t RexFrameCaptureRequests(void) {
+  return g_frame_capture_requests.load(std::memory_order_relaxed);
+}

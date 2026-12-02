@@ -81,6 +81,24 @@ REXCVAR_DEFINE_BOOL(sa2_renut_snapshot_deltas_verify, false, "SA2/Renderer",
 // wwe2k14 (2026-11-07): DrawKickLocked below.
 REXCVAR_DEFINE_INT32(wwe2k14_draw_kick, 200, "WWE2K14",
                      "Renut deko3d: a kick (the command list so far to the GPU) every this many draws (0 off)");
+// wwe2k14 (2026-11-13): DrawKickLocked below.
+REXCVAR_DEFINE_INT32(wwe2k14_draw_kick_first, 0, "WWE2K14",
+                     "Renut deko3d (wwe2k14_draw_kick): the frame's first command list is kicked at this many draws, "
+                     "the later ones every wwe2k14_draw_kick, so a longer interval does not start the GPU later in the "
+                     "frame. Same commands in the same order. 0: every wwe2k14_draw_kick, as before");
+// wwe2k14 (2026-11-13): QueueClear / QueueResolve below.
+REXCVAR_DEFINE_BOOL(wwe2k14_resolve_chain, false, "WWE2K14",
+                    "Renut's renderer (sa2_renut_snapshot_deltas): a clear or resolve is a delta of the device snapshot "
+                    "chain (the chunks and constant groups changed since the chain's last item) instead of a whole "
+                    "13,088-byte copy of the device; the render thread runs it on the chain's rebuilt device. It leaves "
+                    "the game's dirty masks as they are (the next draw takes them again). Not with "
+                    "sa2_renut_setters_precise. Off: the whole copy, as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(wwe2k14_resolve_chain_verify, false, "WWE2K14",
+                    "Tests (wwe2k14_resolve_chain): every chained clear and resolve also keeps the whole copy, and the "
+                    "render thread counts those whose rebuilt device differs from it in any byte it reads (the 10 s "
+                    "\"[renut] device snapshots\" line)")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 REXCVAR_DEFINE_BOOL(sa2_renut_setter_marks, true, "SA2/Renderer",
                     "Renut's renderer (sa2_renut_snapshot_deltas): a draw of the chain compares only the device chunks "
                     "marked since the previous one (gpu/sa2_setter_marks.h: by the Direct3D setters that store without "
@@ -120,6 +138,14 @@ REXCVAR_DEFINE_BOOL(wwe2k14_capture_const_compare, false, "WWE2K14",
                     "are the same, so fewer bytes go to the render thread; the shadow keeps the groups shipped. Counts "
                     "with the 10 s \"[renut] device snapshots\" line. Off: every dirty group shipped")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// wwe2k14 (2026-11-14): CaptureDelta's store-card gate (CardsUsable below).
+REXCVAR_DEFINE_BOOL(wwe2k14_marks_cards, false, "WWE2K14",
+                    "Renut's renderer (sa2_renut_setter_marks): a marked chunk whose device pages' store cards are "
+                    "still clean (no guest store since the chain last compared that page) is not compared or copied: "
+                    "its bytes cannot have changed. The every-32nd-draw check (every other draw with "
+                    "sa2_renut_snapshot_deltas_verify) counts a chunk the cards would have skipped that changed, and "
+                    "the first turns this off for the session. Off: every marked chunk compared, as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 REXCVAR_DECLARE(bool, sa2_renut_lockfree_queue);  // backend/render_thread.cpp
 
 namespace renut::gpu {
@@ -136,6 +162,8 @@ struct QueuedKeys {
   bool deltas = false, constants = false, batches = false, neon = false, deferred = false, narrow = false;
   bool verify = false, marks = false, check = false, copy = false, precise = false, spin = false;
   bool prefetch_next = false, const_compare = false;  // wwe2k14 (2026-11-11)
+  bool resolve_chain = false, resolve_verify = false;  // wwe2k14 (2026-11-13)
+  bool cards = false;                                  // wwe2k14 (2026-11-14)
 };
 QueuedKeys g_keys;
 [[gnu::noinline]] void LatchKeys() {
@@ -158,6 +186,16 @@ QueuedKeys g_keys;
   k.spin = REXCVAR_GET(sa2_renut_lockfree_queue);
   k.prefetch_next = k.deltas && REXCVAR_GET(wwe2k14_capture_prefetch_next);
   k.const_compare = k.deltas && REXCVAR_GET(wwe2k14_capture_const_compare);
+  // wwe2k14 (2026-11-13): the precise setters hold dirty bits apart until a draw consumes them, and a chained clear or
+  // resolve consumes none; the census builds count the chain's items as draws.
+#if defined(SA2_D3D_CENSUS_BUILD)
+  k.resolve_chain = false;
+#else
+  k.resolve_chain = k.deltas && !k.precise && REXCVAR_GET(wwe2k14_resolve_chain);
+#endif
+  k.resolve_verify = k.resolve_chain && REXCVAR_GET(wwe2k14_resolve_chain_verify);
+  // wwe2k14 (2026-11-14): only while the generated code marks the cards (SA2_GEN_STORE_CARDS).
+  k.cards = k.marks && g_banjo_store_cards && REXCVAR_GET(wwe2k14_marks_cards);
   k.ready = false;
   g_keys = k;
   std::atomic_thread_fence(std::memory_order_release);
@@ -511,6 +549,11 @@ struct DeltaChain {
   // marked (sa2_renut_marks_copy, the report's).
   uint64_t const_misses = 0, copied = 0;
   uint64_t const_dropped = 0;  // wwe2k14 (2026-11-11, wwe2k14_capture_const_compare): groups left out (the report's)
+  uint64_t ops = 0;  // wwe2k14 (2026-11-13, wwe2k14_resolve_chain): clears and resolves of the chain (the report's)
+  // wwe2k14 (2026-11-14, wwe2k14_marks_cards): marked chunks the cards skipped (the report's), the checks' chunks the
+  // cards would have skipped that changed (the session's), and whether that turned the gate off.
+  uint64_t card_skipped = 0, card_misses = 0;
+  bool cards_off = false;
   u32 const_check_next = 0;  // the first of the 16 groups the next check compares
   // The device at its last draw (the chunks; with wwe2k14_capture_const_compare the float constants too).
   alignas(64) u8 shadow[d3d::kDeviceSnapshotSize];
@@ -521,6 +564,7 @@ DeltaChain g_delta;
 // The render thread's side: the device the chain's draws rebuild.
 alignas(64) u8 g_delta_device[d3d::kDeviceSnapshotSize];
 std::atomic<uint64_t> g_delta_verified{0}, g_delta_differ{0};
+std::atomic<uint64_t> g_op_verified{0}, g_op_differ{0};  // wwe2k14 (2026-11-13, wwe2k14_resolve_chain_verify)
 // sa2_renut_snapshot_deltas_constants: the chain as a replay of the constant uploads' tracking (draw.h,
 // ReplayConstants): its id (a new one at each whole copy; the top bit keeps it apart from the command buffers'
 // replays, numbered from 1) and the float constant groups written since the upload last consumed them.
@@ -547,6 +591,62 @@ bool SettersPreciseOn() { return Keys().precise; }
 // wwe2k14 (2026-11-11): wwe2k14_capture_prefetch_next and wwe2k14_capture_const_compare (both with the deltas only).
 bool CapturePrefetchNextOn() { return Keys().prefetch_next; }
 bool ConstCompareOn() { return Keys().const_compare; }
+// wwe2k14 (2026-11-13): wwe2k14_resolve_chain and wwe2k14_resolve_chain_verify (with the deltas only).
+bool ResolveChainOn() { return Keys().resolve_chain; }
+bool ResolveChainVerifyOn() { return Keys().resolve_verify; }
+bool MarksCardsOn() { return Keys().cards; }  // wwe2k14 (2026-11-14)
+
+// wwe2k14 (2026-11-14, wwe2k14_marks_cards): the store cards (rex/system/xmemory.h, tools/store_cards.py) as a proof
+// that a marked chunk did not change. Every generated guest store outside the stack zeroes the card of its first
+// byte's 4 KB page (the byte at guest address ea >> 12, the guest window's first MB), and so do the hand natives
+// (sa2_hot_common.h Card) and the host writers of guest memory (MarkStoreCards); the generated code has no inline
+// memcpy/memset (tools/inline_memcalls.py is not applied to this tree: 0 REX_MEMCPY_CONST sites). Renut's copy checks
+// (render/draw.cpp PagesClean) read and set only the physical views' cards (0x7F000-0x7FFFF, 0xA0000-0xFFFFF), so the
+// cards of a device in the virtual heaps are this gate's alone. A chunk is skipped when the cards of its pages and of
+// the page before its first (an unaligned store that starts there may run into it unmarked) are all 1: no store since
+// the chain set them to 1, which it does before loading the bytes of every chunk it compares on them, so the bytes are
+// those the chain last compared (or, for a chunk not marked since, unchanged by the marks' own premise), which the
+// shadow and the render thread's device hold.
+inline bool CardsUsable(u32 device_va) {
+  return device_va >= 0x2000u && uint64_t(device_va) + d3d::kDeviceSnapshotSize <= 0x7F000000ull;
+}
+struct CardSpan {
+  u32 first, last;  // pages
+};
+inline CardSpan ChunkCards(u32 device_va, u32 i) {
+  const u32 at = device_va + DeltaChunkOffset(i);
+  return {(at >> 12) - 1, (at + DeltaChunkSize(i) - 1) >> 12};
+}
+inline bool CardsClean(const u8 *cards, CardSpan s) {
+  for (u32 p = s.first; p <= s.last; ++p)
+    if (!cards[p])
+      return false;
+  return true;
+}
+// The marked chunks (that the render thread reads) whose cards are clean, read before any card is set.
+inline sa2::renut::ChunkBits CardsSkippable(const u8 *cards, u32 device_va, const uint64_t (&todo)[2]) {
+  sa2::renut::ChunkBits skip{};
+  for (u32 word = 0; word < 2; ++word) {
+    for (uint64_t bits = todo[word] & kDeltaReadMask.w[word]; bits; bits &= bits - 1) {
+      const u32 i = word * 64 + u32(std::countr_zero(bits));
+      if (CardsClean(cards, ChunkCards(device_va, i)))
+        skip.w[word] |= uint64_t(1) << (i % 64);
+    }
+  }
+  return skip;
+}
+// Sets the cards of the chunks about to be compared to 1, then orders that before their loads (a store from another
+// thread after the fence zeroes its card again and is found at the next draw).
+inline void ArmCards(u8 *cards, u32 device_va, const uint64_t (&todo)[2]) {
+  for (u32 word = 0; word < 2; ++word) {
+    for (uint64_t bits = todo[word]; bits; bits &= bits - 1) {
+      const CardSpan s = ChunkCards(device_va, word * 64 + u32(std::countr_zero(bits)));
+      for (u32 p = s.first; p <= s.last; ++p)
+        cards[p] = 1;
+    }
+  }
+  std::atomic_thread_fence(std::memory_order_seq_cst);
+}
 
 // The original draw calls consume the device's dirty masks as they write
 // their packets; a snapshot taken after this has them clear, as the command
@@ -572,7 +672,8 @@ void ClearPending(d3d::Device *device) {
 }
 
 // sa2-nx (sa2_renut_snapshot_deltas), on the render thread: the device a queued draw reads.
-const u8 *DeviceForDraw(const DrawCapture &capture) {
+// wwe2k14 (2026-11-13, wwe2k14_resolve_chain): 'op' for a chained clear or resolve (its verify counts are its own).
+const u8 *DeviceForDraw(const DrawCapture &capture, bool op = false) {
   if (capture.snapshot == SnapshotKind::Whole) {
     g_chain_hint = {};  // not a chain draw (sa2_renut_chain_reuse)
     return capture.state.data();
@@ -635,7 +736,7 @@ const u8 *DeviceForDraw(const DrawCapture &capture) {
     }
   }
   if (!capture.verify.empty()) {
-    g_delta_verified.fetch_add(1, std::memory_order_relaxed);
+    (op ? g_op_verified : g_delta_verified).fetch_add(1, std::memory_order_relaxed);
     // sa2-nx (sa2_renut_snapshot_deltas_narrow): the bytes the render thread reads; with the narrow compare off, all.
     bool same;
     if (DeltasNarrowOn()) {
@@ -647,7 +748,7 @@ const u8 *DeviceForDraw(const DrawCapture &capture) {
       same = std::memcmp(g_delta_device, capture.verify.data(), d3d::kDeviceSnapshotSize) == 0;
     }
     if (!same) {
-      g_delta_differ.fetch_add(1, std::memory_order_relaxed);
+      (op ? g_op_differ : g_delta_differ).fetch_add(1, std::memory_order_relaxed);
       static uint32_t logged = 0;
       if (logged < 8) {
         ++logged;
@@ -655,10 +756,11 @@ const u8 *DeviceForDraw(const DrawCapture &capture) {
         while (at < d3d::kDeviceSnapshotSize &&
                (g_delta_device[at] == capture.verify[at] || (DeltasNarrowOn() && !DeltaByteRead(at))))
           ++at;
-        RGPU_WARN("Device snapshot delta: the rebuilt device differs from the device at +{} ({} draw): {:02X}, the "
-                  "device {:02X} (sa2_renut_snapshot_deltas_verify)",
-                  at, capture.snapshot == SnapshotKind::Rebase ? "a whole" : "a delta", g_delta_device[at],
-                  capture.verify[at]);
+        RGPU_WARN("Device snapshot delta: the rebuilt device differs from the device at +{} ({} {}): {:02X}, the "
+                  "device {:02X} ({})",
+                  at, capture.snapshot == SnapshotKind::Rebase ? "a whole" : "a delta",
+                  op ? "clear or resolve" : "draw", g_delta_device[at], capture.verify[at],
+                  op ? "wwe2k14_resolve_chain_verify" : "sa2_renut_snapshot_deltas_verify");
       }
     }
   }
@@ -673,10 +775,14 @@ const u8 *DeviceForDraw(const DrawCapture &capture) {
 
 void DrawKickLocked() {
   static const uint32_t every = uint32_t(std::max(REXCVAR_GET(wwe2k14_draw_kick), 0));
+  // wwe2k14 (2026-11-13, wwe2k14_draw_kick_first): the frame's first list (none of the frame's kick lists ended yet)
+  // kicked at 'first' draws; 0: at 'every', as before.
+  static const uint32_t first = uint32_t(std::max(REXCVAR_GET(wwe2k14_draw_kick_first), 0));
   if (every == 0)
     return;
   const uint32_t draws = Video::ListDrawsLocked();
-  if (draws == 0 || draws % every != 0)
+  const uint32_t interval = first != 0 && Video::KickListsUsedLocked() == 0 ? first : every;
+  if (draws == 0 || draws % interval != 0)
     return;
   drawprof::Mark(drawprof::kFills);
   FlushVertexFillsLocked();
@@ -734,7 +840,11 @@ DrawCapture *Capture(u32 device_va, const DrawCall &call) {
 
 // sa2-nx (2026-10-20, sa2_renut_snapshot_deltas): a draw of the chain. Requires g_delta.mutex, held until the capture
 // is queued.
-DrawCapture *CaptureDelta(u32 device_va, const DrawCall &call) {
+// wwe2k14 (2026-11-13, wwe2k14_resolve_chain): 'consume' false for a clear or resolve: the device's dirty masks
+// (m_Pending) are left as they are, as the whole copy left them. The delta still carries every group and chunk they
+// name (and the chain's own), so the render thread's device is complete; the next draw takes them again (the same
+// bytes again: a few redundant chunks and groups, no other change).
+DrawCapture *CaptureDelta(u32 device_va, const DrawCall &call, bool consume = true) {
   auto *device = GuestPtr<d3d::Device>(device_va);
   if (!device)
     return nullptr;
@@ -750,8 +860,12 @@ DrawCapture *CaptureDelta(u32 device_va, const DrawCall &call) {
   const auto *bytes = reinterpret_cast<const u8 *>(device);
   if (c.device != device) {
     // The chain's first draw (or a frame's): the whole device, which the render thread takes as its own.
-    for (auto &mask : device->m_Pending)
-      mask = 0;
+    // wwe2k14 (2026-11-13): not consumed by a clear or resolve; m_Pending (bytes 0-39) is not read by the render thread
+    // (kDeltaUnreadEnd), so its copy there may keep them.
+    if (consume) {
+      for (auto &mask : device->m_Pending)
+        mask = 0;
+    }
     capture->state.assign(bytes, bytes + d3d::kDeviceSnapshotSize);
     std::memcpy(c.shadow, bytes, d3d::kDeviceSnapshotSize);
     c.device = device;
@@ -792,10 +906,12 @@ DrawCapture *CaptureDelta(u32 device_va, const DrawCall &call) {
     // sa2-nx (2026-10-28, sa2_renut_setters_precise): the bits held apart need nothing (the precise setters marked
     // the bytes they changed; their constant groups did not change) and are consumed with the device's.
     const bool precise = sa2::renut::g_setters_precise;
-    sa2::renut::DropApart();
+    if (consume) {  // wwe2k14 (2026-11-13): a chained clear or resolve consumes no dirty bits (and runs without precise)
+      sa2::renut::DropApart();
+      for (auto &mask : device->m_Pending)
+        mask = 0;
+    }
     c.vs = c.ps = 0;
-    for (auto &mask : device->m_Pending)
-      mask = 0;
     std::vector<u8> &out = capture->state;
     if (out.size() < kDeltaMaxBytes)
       out.resize(kDeltaMaxBytes);  // once per pooled capture: written below, never cleared
@@ -831,7 +947,17 @@ DrawCapture *CaptureDelta(u32 device_va, const DrawCall &call) {
       // known first: prefetched together, the device's and the shadow's L2 misses overlap instead of each waiting on
       // the compare before it (the full compare's stall was on those loads, 47 % of CaptureDelta on the console).
       const sa2::renut::ChunkBits &mask = narrow ? kDeltaReadMask : kDeltaAllMask;
-      const uint64_t todo[2] = {marked.w[0] & mask.w[0], marked.w[1] & mask.w[1]};
+      uint64_t todo[2] = {marked.w[0] & mask.w[0], marked.w[1] & mask.w[1]};
+      // wwe2k14 (2026-11-14, wwe2k14_marks_cards): the marked chunks whose cards are clean are left out (their bytes
+      // are the shadow's and the render thread's), and the cards of the rest are set before their bytes are loaded.
+      if (MarksCardsOn() && !c.cards_off && CardsUsable(device_va)) {
+        u8 *const cards = detail::GuestVirtualBase();
+        const sa2::renut::ChunkBits skip = CardsSkippable(cards, device_va, todo);
+        todo[0] &= ~skip.w[0];
+        todo[1] &= ~skip.w[1];
+        c.card_skipped += u32(std::popcount(skip.w[0]) + std::popcount(skip.w[1]));
+        ArmCards(cards, device_va, todo);
+      }
       const u32 marked_count = u32(std::popcount(todo[0]) + std::popcount(todo[1]));
       if (MarksCopyOn()) {
         // sa2-nx (2026-10-28, sa2_renut_marks_copy): the marked chunks as they are, into the delta and the shadow
@@ -877,9 +1003,31 @@ DrawCapture *CaptureDelta(u32 device_va, const DrawCall &call) {
       }
     } else {
       const DeltaChunkList &list = narrow ? kDeltaReadChunks : kDeltaAllChunks;
+      // wwe2k14 (2026-11-14, wwe2k14_marks_cards): at a check, the marked chunks the cards would have skipped (read
+      // before any card is set), then the cards of every chunk compared here set before the compares' loads.
+      const bool cards_check = check && MarksCardsOn() && !c.cards_off && CardsUsable(device_va);
+      sa2::renut::ChunkBits card_skip{};
+      if (cards_check) {
+        u8 *const cards = detail::GuestVirtualBase();
+        const uint64_t marked_todo[2] = {marked.w[0], marked.w[1]};
+        card_skip = CardsSkippable(cards, device_va, marked_todo);
+        const sa2::renut::ChunkBits &all = narrow ? kDeltaReadMask : kDeltaAllMask;
+        const uint64_t every[2] = {all.w[0], all.w[1]};
+        ArmCards(cards, device_va, every);
+      }
       for (u32 k = 0; k < list.count; ++k) {
         const u32 i = list.index[k];
-        if (compare(i) && check && !(marked.w[i / 64] >> (i % 64) & 1)) {
+        const bool changed = compare(i);
+        if (changed && cards_check && (card_skip.w[i / 64] >> (i % 64) & 1)) {
+          // A chunk the cards called clean changed (a writer of guest memory that marks no card): the gate is off from
+          // here on; the verify mode keeps counting.
+          ++c.card_misses;
+          c.cards_off = !DeltasVerifyOn();
+          if (c.card_misses <= 32)
+            RGPU_WARN("Store cards: device chunk +{} (0x{:X}) changed under clean cards{} (wwe2k14_marks_cards)",
+                      DeltaChunkOffset(i), DeltaChunkOffset(i), c.cards_off ? "; the gate is off" : "");
+        }
+        if (changed && check && !(marked.w[i / 64] >> (i % 64) & 1)) {
           // A change no mark named: the marks are off from here on (this draw keeps it, as every draw will). The
           // verify mode, which checks every draw and so never uses them, keeps counting instead.
           ++c.misses;
@@ -983,6 +1131,9 @@ std::string SnapshotDeltaReport() {
     return {};
   uint64_t deltas, rebases, bytes, chunks, groups, whole, compared, checks, misses, copied, const_misses;
   uint64_t const_dropped;  // wwe2k14 (2026-11-11)
+  uint64_t ops;            // wwe2k14 (2026-11-13)
+  uint64_t card_skipped, card_misses;  // wwe2k14 (2026-11-14, wwe2k14_marks_cards)
+  bool cards_off;
   bool marks_off, precise;
   uint32_t by_chunk[128];  // wwe2k14 (2026-11-08)
   {
@@ -1005,6 +1156,12 @@ std::string SnapshotDeltaReport() {
     const_dropped = g_delta.const_dropped;  // wwe2k14 (2026-11-11, wwe2k14_capture_const_compare)
     g_delta.deltas = g_delta.rebases = g_delta.bytes = g_delta.chunks = g_delta.groups = 0;
     g_delta.compared = g_delta.checks = g_delta.copied = g_delta.const_dropped = 0;
+    ops = g_delta.ops;  // wwe2k14 (2026-11-13, wwe2k14_resolve_chain)
+    g_delta.ops = 0;
+    card_skipped = g_delta.card_skipped;  // wwe2k14 (2026-11-14, wwe2k14_marks_cards)
+    card_misses = g_delta.card_misses;    // the session's
+    cards_off = g_delta.cards_off;
+    g_delta.card_skipped = 0;
   }
   const uint64_t draws = deltas + rebases;
   if (!draws)
@@ -1027,6 +1184,10 @@ std::string SnapshotDeltaReport() {
         if (by_chunk[i])
           line += fmt::format(" 0x{:X}:{}", DeltaChunkOffset(i), by_chunk[i]);
     }
+    if (MarksCardsOn())  // wwe2k14 (2026-11-14)
+      line += fmt::format("; store cards (wwe2k14_marks_cards): {:.1f} marked chunks skipped a delta, {} skipped "
+                          "chunks found changed this session{}",
+                          double(card_skipped) / per_delta, card_misses, cards_off ? " (the gate is off)" : "");
     if (SettersPreciseOn())
       line += fmt::format("; precise setters (sa2_renut_setters_precise) {}, {} float constant groups changed "
                           "without a dirty bit this session",
@@ -1042,6 +1203,12 @@ std::string SnapshotDeltaReport() {
   if (DeltasVerifyOn()) {
     line += fmt::format("; verify: {} draws checked, {} differ", g_delta_verified.exchange(0, std::memory_order_relaxed),
                         g_delta_differ.exchange(0, std::memory_order_relaxed));
+  }
+  if (ResolveChainOn()) {  // wwe2k14 (2026-11-13): the draws counted above include these
+    line += fmt::format("; resolve chain (wwe2k14_resolve_chain): {} of them clears and resolves", ops);
+    if (ResolveChainVerifyOn() || DeltasVerifyOn())
+      line += fmt::format(" (verify: {} checked, {} differ)", g_op_verified.exchange(0, std::memory_order_relaxed),
+                          g_op_differ.exchange(0, std::memory_order_relaxed));
   }
   return line;
 }
@@ -1141,6 +1308,39 @@ void FlushDeferredVertices(u32 device_va) {
   QueueCapture(deferred.capture);
 }
 
+namespace {
+
+// wwe2k14 (2026-11-13, wwe2k14_resolve_chain): a clear or resolve as an item of the delta chain instead of a whole
+// 13,088-byte copy of the device (about 50 a frame: ~0.65 MB written on the Direct3D thread and read back cold on the
+// render thread). Requires g_delta.mutex, held until the item is queued (the chain's order is the queue's).
+// Exact: ClearStateLocked and ResolveStateLocked read only the render target and depth words (12816-12835, through
+// GatherTargets) and the viewport floats (0x3168-0x3177), which lie in the chunks every draw of the chain already
+// rebuilds and verifies (sa2_renut_snapshot_deltas_verify); the delta is made from the device at the same moment the
+// whole copy was taken (before N&B's own device work for the clear or resolve), with the same marks and dirty tags a
+// draw there would use. The game's dirty masks are left as they were (CaptureDelta's 'consume').
+DrawCapture *ChainOpCapture(u32 device_va) {
+  DrawCapture *args = CaptureDelta(device_va, DrawCall{}, false);
+  if (!args)
+    return nullptr;
+  ++g_delta.ops;
+  if (ResolveChainVerifyOn() && args->verify.empty()) {
+    const auto *bytes = GuestPtr<const u8>(device_va);
+    args->verify.assign(bytes, bytes + d3d::kDeviceSnapshotSize);
+  }
+  return args;
+}
+
+// On the render thread: the chain's device rebuilt to the item. The chain number moves on (DeviceForDraw), so the
+// next draw's derived-state memos (sa2_renut_chain_reuse: valid only at the memo's seq + 1) are not reused across it;
+// the hint is then cleared, as every item but a draw sees it.
+const u8 *ChainOpDevice(const DrawCapture &args) {
+  const u8 *device = DeviceForDraw(args, true);
+  g_chain_hint = {};
+  return device;
+}
+
+}  // namespace
+
 void QueueClear(u32 device_va, u32 flags, const ClearRect *rect, const float color[4], float depth,
                 u32 stencil) {
   FlushDeferredVertices(device_va);
@@ -1148,15 +1348,34 @@ void QueueClear(u32 device_va, u32 flags, const ClearRect *rect, const float col
   const auto *device = GuestPtr<const u8>(device_va);
   if (!device)
     return;
-  DrawCapture *args = g_capture_pool.Take();  // banjo-nx (2026-10-19): pooled, see DrawCapture
-  args->state.assign(device, device + d3d::kDeviceSnapshotSize);
+  // wwe2k14 (2026-11-13, wwe2k14_resolve_chain): a delta of the chain, made and queued under its lock.
+  const bool chained = ResolveChainOn();
+  ChainGuard chain;
+  DrawCapture *args;
+  if (chained) {
+    chain = ChainGuard(g_delta.mutex);
+    args = ChainOpCapture(device_va);
+    if (!args)
+      return;
+  } else {
+    args = g_capture_pool.Take();  // banjo-nx (2026-10-19): pooled, see DrawCapture
+    args->state.assign(device, device + d3d::kDeviceSnapshotSize);
+  }
   args->has_rect = rect != nullptr;
   args->rect = rect ? *rect : ClearRect{};
   std::memcpy(args->color, color, sizeof(args->color));
   args->flags = flags;
   args->depth = depth;
   args->stencil = stencil;
-  render_thread::Queue([args] {
+  if (chained) {
+    render_thread::QueueKind(render_thread::ItemKind::kClear, [args] {
+      ClearStateLocked(ChainOpDevice(*args), args->flags, args->has_rect ? &args->rect : nullptr, args->color,
+                       args->depth, args->stencil);
+      g_capture_pool.Give(args, true);
+    });
+    return;
+  }
+  render_thread::QueueKind(render_thread::ItemKind::kClear, [args] {
     ClearStateLocked(args->state.data(), args->flags, args->has_rect ? &args->rect : nullptr, args->color,
                      args->depth, args->stencil);
     g_capture_pool.Give(args, true);
@@ -1173,8 +1392,19 @@ void QueueResolve(u32 device_va, u32 flags, const ClearRect *source_rect, u32 de
     return;
   // The destination header as it is now: the game often builds it on the
   // stack (as for recorded resolves).
-  DrawCapture *args = g_capture_pool.Take();  // banjo-nx (2026-10-19): pooled, see DrawCapture
-  args->state.assign(device, device + d3d::kDeviceSnapshotSize);
+  // wwe2k14 (2026-11-13, wwe2k14_resolve_chain): a delta of the chain, made and queued under its lock.
+  const bool chained = ResolveChainOn();
+  ChainGuard chain;
+  DrawCapture *args;
+  if (chained) {
+    chain = ChainGuard(g_delta.mutex);
+    args = ChainOpCapture(device_va);
+    if (!args)
+      return;
+  } else {
+    args = g_capture_pool.Take();  // banjo-nx (2026-10-19): pooled, see DrawCapture
+    args->state.assign(device, device + d3d::kDeviceSnapshotSize);
+  }
   args->has_rect = source_rect != nullptr;
   args->rect = source_rect ? *source_rect : ClearRect{};
   args->has_color = clear_color != nullptr;
@@ -1192,7 +1422,17 @@ void QueueResolve(u32 device_va, u32 flags, const ClearRect *source_rect, u32 de
   args->dest_slice = dest_slice;
   args->depth = clear_depth;
   args->stencil = clear_stencil;
-  render_thread::Queue([args] {
+  if (chained) {
+    render_thread::QueueKind(render_thread::ItemKind::kResolve, [args] {
+      ResolveStateLocked(ChainOpDevice(*args), args->flags, args->has_rect ? &args->rect : nullptr,
+                         args->dest_texture_va, args->has_dest_format ? &args->dest_format : nullptr,
+                         args->dest_x, args->dest_y, args->dest_level, args->dest_slice,
+                         args->has_color ? args->color : nullptr, args->depth, args->stencil);
+      g_capture_pool.Give(args, true);
+    });
+    return;
+  }
+  render_thread::QueueKind(render_thread::ItemKind::kResolve, [args] {
     ResolveStateLocked(args->state.data(), args->flags, args->has_rect ? &args->rect : nullptr,
                        args->dest_texture_va, args->has_dest_format ? &args->dest_format : nullptr,
                        args->dest_x, args->dest_y, args->dest_level, args->dest_slice,

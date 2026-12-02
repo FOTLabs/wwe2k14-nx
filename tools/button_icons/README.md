@@ -45,5 +45,43 @@ LS/RS -> the sticks (pushed in: an arrow onto the stick), the D-pad -> the four 
 
 LT/RT's boxes in the atlas are tall and narrow (24 x 40), so the pack's wide ZL/ZR tabs come out small there.
 
-Not covered yet: any prompts drawn from other textures (in-match HUD prompts, other atlases) — find them with the
-dump the same way.
+Other textures can be added using the dump the same way. The in-match HUD uses separate textures, not the menu
+glyph atlas; matching that atlas alone does not cover gameplay prompts.
+
+Since 2026-11-15 a BC3 texture whose face cells (the X/Y/B/A boxes of the grid above) show the Xbox blue, amber, red
+and green gets the matching atlas's patches even when its hash differs from the PAC's copy (the second atlas,
+`b7cc925013ae3823`, had never once matched by hash in any log). Every prompt texture is logged once at its first
+upload: `[texreplace] prompt texture <hash> <w>x<h> <fmt> levels <n> page <p>: replaced yes (...)`, or `replaced NO`
+for a BC2/BC3 texture up to 512 x 512 holding all four Xbox face colours that no table fits (dump that one).
+
+Since 2026-11-16 (found on the PC with `wwe2k14_tex_dump_dds` during a match and on Pause > Controls):
+
+- In-match prompts are single-button BC3 textures loaded when the prompt first shows, keyed by hash in `spec.py`
+  `MATCH_PROMPTS`: the reversal RT pill (64x64), the LB pill (64x32), RS (32x32) and the green A ball (64x64). Only
+  these four were seen; for a face-button prompt not seen yet (B, X, Y, or a copy with other bytes),
+  `FaceIconByContent` in `texture_replace.cpp` takes any square 32/64 BC3 texture with clear corners and one Xbox face
+  colour (a quarter of its blocks) and gives it the generic icon of that size and colour (`FACE_TAG` entries).
+  Pills other than LB/RT (RB, LT) and other stick/D-pad prompts are not covered until their hashes are known.
+- The Controls screen's 512x512 pad picture (`CONTROLS_PAD_HASH`): `pad.py` draws a Switch Pro-style controller from
+  simple shapes over the 360 pad's rectangle (every control where the 360 pad has it, the callout lines redrawn, the
+  face buttons lettered per set with the pack's full-solid black glyphs); also found by its face colours
+  (`PadByLayout`). The callout labels are the game's text, not part of the picture.
+
+Since 2026-11-22 the complete `game2dHD.pac` button-art audit adds 15 exact-hash replacements beyond the four
+originally captured in a match:
+
+- All four 32x32 face buttons used by comeback/QTE sequences, and all four 64x64 face buttons (including B for pin).
+- The larger 128x64 LB ring-escape prompt and the other 64x32 LB copy.
+- B and Y icons placed at the right of wider, otherwise transparent textures. Their placement is preserved so the
+  game's UVs still select the icon.
+- Both LS copies, the other RS copy, and the combined RB + Y tag-team prompt. Only its buttons change; the plus
+  sign and spacing remain intact.
+
+The archive was decompressed offline, then its BPE entries decoded and DDS level-0 bytes hashed with XXH3, exactly
+as the runtime hashes staging rows. The original four hashes matched this extraction, confirming the byte layout.
+The extracted game art is private diagnostic output, not part of this repository. Exact matches also avoid the
+64x64 colour/shape fallback's inability to recognise the smaller and padded icons.
+
+The colour/shape fallback also requires an opaque centre. The hollow green success and red failure rings used
+by comeback/WrestleMania prompts share a face button's clear corners and coloured edge, but contain no letter.
+They must remain unchanged; replacing them overlays a different letter on the correctly mapped button beneath.

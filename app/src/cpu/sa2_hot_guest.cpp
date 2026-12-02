@@ -154,6 +154,13 @@ void Check(Hook& h, PPCContext& ctx, uint8_t* base) {
     std::memcpy(before.data() + off, Raw(base, w.r[i].addr), w.r[i].len);
     off += w.r[i].len;
   }
+  // The declared inputs outside the written ranges (Writes::Read), as they are before either run reads them.
+  uint8_t reads_before[Writes::kMaxReads * Writes::kMaxReadBytes];
+  size_t reads_total = 0;
+  for (int i = 0; i < w.n_in; ++i) {
+    std::memcpy(reads_before + reads_total, Raw(base, w.in[i].addr), w.in[i].len);
+    reads_total += w.in[i].len;
+  }
   const uint32_t hw_before = ctx.fpscr.getcsr();
   const uint32_t csr_before = ctx.fpscr.csr;
   const PPCContext in = ctx;  // inputs for the report
@@ -174,19 +181,21 @@ void Check(Hook& h, PPCContext& ctx, uint8_t* base) {
   h.orig(ctx, base);  // the call for real
   const uint32_t hw_orig = ctx.fpscr.getcsr();
 
-  std::string diff = CompareRegs(h.cmp, nat, ctx);
-  if (diff.empty() && (hw_native & rex::ppc::FPSCRRegister::GuestMask) != (hw_orig & rex::ppc::FPSCRRegister::GuestMask))
-    diff = fmt::format("hardware FPCR native={:#x} original={:#x}", hw_native, hw_orig);
-  if (diff.empty()) {
-    off = 0;
+  // The native result (registers n, hardware FPCR hw_n, written bytes n_out) against the original's (ctx, memory now).
+  auto compare = [&](const PPCContext& n, uint32_t hw_n, const std::vector<uint8_t>& n_out) {
+    std::string diff = CompareRegs(h.cmp, n, ctx);
+    if (diff.empty() && (hw_n & rex::ppc::FPSCRRegister::GuestMask) != (hw_orig & rex::ppc::FPSCRRegister::GuestMask))
+      diff = fmt::format("hardware FPCR native={:#x} original={:#x}", hw_n, hw_orig);
+    if (!diff.empty()) return diff;
+    size_t off = 0;
     for (int i = 0; i < w.n && diff.empty(); ++i) {
       const uint8_t* now = Raw(base, w.r[i].addr);
       for (uint32_t k = 0; k < w.r[i].len; ++k) {
-        if (now[k] != native_out[off + k]) {
+        if (now[k] != n_out[off + k]) {
           if (CmpNaN(h.cmp) && k / 4 * 4 + 4 <= w.r[i].len) {  // a float NaN word on both sides is equal
             const uint32_t q = k / 4 * 4;
             uint32_t x, y;
-            std::memcpy(&x, native_out.data() + off + q, 4);
+            std::memcpy(&x, n_out.data() + off + q, 4);
             std::memcpy(&y, now + q, 4);
             if (IsNaN32(__builtin_bswap32(x)) && IsNaN32(__builtin_bswap32(y))) {
               k = q + 3;
@@ -194,11 +203,70 @@ void Check(Hook& h, PPCContext& ctx, uint8_t* base) {
             }
           }
           diff = fmt::format("memory {:#010x} (+{} of range {:#010x}+{}) native={:#04x} original={:#04x}",
-                             w.r[i].addr + k, k, w.r[i].addr, w.r[i].len, native_out[off + k], now[k]);
+                             w.r[i].addr + k, k, w.r[i].addr, w.r[i].len, n_out[off + k], now[k]);
           break;
         }
       }
       off += w.r[i].len;
+    }
+    return diff;
+  };
+  std::string diff = compare(nat, hw_native, native_out);
+  // wwe2k14 (console83): sub_82C32A88 still tripped once (10:37:54, an output mantissa byte 0x2a vs 0x11) with the
+  // native op for op the generated code's: its matrix (r4, not a written range) was rewritten by another thread
+  // between the native's read and the original's, and again before the retry's (which reads it later still: any
+  // preemption of this thread in between makes that likely). With declared inputs the verdict uses one snapshot:
+  // taken before the native, compared again after the original; unchanged = both runs read exactly those bytes and
+  // a difference is real (the retry below still runs, for races inside the written ranges); changed = the runs read
+  // different inputs: not counted, the original's result stands, native stays on.
+  if (!diff.empty() && w.n_in > 0) {
+    size_t roff = 0;
+    bool moved = false;
+    for (int i = 0; i < w.n_in && !moved; ++i) {
+      moved = std::memcmp(reads_before + roff, Raw(base, w.in[i].addr), w.in[i].len) != 0;
+      roff += w.in[i].len;
+    }
+    if (moved) {
+      REXLOG_WARN("[hot] {} ({}): inputs read changed during a check ({}); not counted, native stays on", h.name,
+                  h.key->key, diff);
+      diff.clear();
+    }
+  }
+  // wwe2k14 (2026-11-14): one retry before a difference counts. The native reads the inputs first and the original
+  // reads them again afterwards: another guest thread writing them in between makes the two runs see different inputs
+  // (console78: sub_82296630 on the helper jobs thread, the same call r4=0xa4c217c0 r5=0xa4c21800 in two runs, v2
+  // element 1 native -x then 0, original +x both times; the native's own result did not repeat, so its inputs moved).
+  // The retry runs the native again from the same register inputs on the memory the original has just read, then puts
+  // the original's written bytes and hardware mode back. A real difference repeats (a native is deterministic for
+  // given inputs); an input inside a written range that another thread changed still differs: still reported.
+  // wwe2k14 (console82): the retry starts from the written ranges as they were before the call (what the original
+  // read there), not the original's output: sub_82C32A88 works in place (vector in and out at r3), so a retry over
+  // the original's output always differed and an input race on its matrix (r4) was reported as a DIFFERENCE (r10 =
+  // the result's second doubleword: z,w 12.0 vs 1.0 at 00:22:38, its only difference).
+  if (!diff.empty()) {
+    std::vector<uint8_t> orig_out(total), retry_out(total);
+    off = 0;
+    for (int i = 0; i < w.n; ++i) {
+      std::memcpy(orig_out.data() + off, Raw(base, w.r[i].addr), w.r[i].len);
+      std::memcpy(Raw(base, w.r[i].addr), before.data() + off, w.r[i].len);  // the inputs the original read
+      off += w.r[i].len;
+    }
+    PPCContext nat2 = in;
+    nat2.fpscr.setcsr(hw_before);
+    nat2.fpscr.csr = csr_before;
+    const bool ran = h.native(nat2, base);
+    const uint32_t hw_native2 = nat2.fpscr.getcsr();
+    off = 0;
+    for (int i = 0; i < w.n; ++i) {
+      std::memcpy(retry_out.data() + off, Raw(base, w.r[i].addr), w.r[i].len);
+      std::memcpy(Raw(base, w.r[i].addr), orig_out.data() + off, w.r[i].len);  // the original's bytes back
+      off += w.r[i].len;
+    }
+    ctx.fpscr.setcsr(hw_orig);  // the hardware mode the original left
+    if (ran && compare(nat2, hw_native2, retry_out).empty()) {
+      REXLOG_WARN("[hot] {} ({}): inputs changed during a check ({}); the retry matched, native stays on", h.name,
+                  h.key->key, diff);
+      diff.clear();
     }
   }
   const uint64_t n = h.checks.fetch_add(1, std::memory_order_relaxed) + 1;
@@ -234,3 +302,37 @@ SA2_HOT_HOOK(82CB0730, sa2_cpu_native_d3d_constants_a, "Native Direct3D constant
              sa2::hot::n_82CB0730, &sa2::hot::n_82CB0730::Writes, sa2::hot::Cmp::kReturn, 216, 0xA97944CBFFA1143Aull)
 SA2_HOT_HOOK(82CB0658, sa2_cpu_native_d3d_constants_b, "Native Direct3D constant upload (sub_82CB0658, constants 120+): one copy",
              sa2::hot::n_82CB0658, &sa2::hot::n_82CB0658::Writes, sa2::hot::Cmp::kReturn, 216, 0x9C7F63BCBF9EE982ull)
+
+// wwe2k14 (2026-11-13): hand-written natives of the hot vector-maths leaves (hot/wwe2k14_math.h: each function's own
+// operations with the generated helpers, values in host registers instead of the context and guest stack round trips;
+// every register and stack byte the original leaves is written, so the guard compares everything, NaN payloads
+// excepted). Console76 profile: main 2.7 + 1.9 + 1.4 + 0.8 %, the skinning worker 13.9 % (82C32A88) + 8.8 % + 4.5 %.
+// Off in code, on in sa2_switch.toml. These functions were bulk localized copies (localized_bulk.txt): their copies'
+// hooks expand to nothing (SA2_HAND_NATIVE_<ADDR>, sa2_hot_guest.h) and tools/localize_native.py leaves them out of the
+// bulk list (it reads the SA2_HOT_HOOK lines of this file). sub_82296630 had no hook: the generated code calls
+// __imp__sub_82296630 directly (tools/direct_calls.py) until tools/post_codegen.py runs again.
+#include "hot/wwe2k14_math.h"
+SA2_HOT_HOOK_DEFAULT(825D0618, sa2_cpu_native_math_sincos, false,
+                     "Native sincos (sub_825D0618): the VMX polynomial without the guest stack round trips",
+                     sa2::hot::math_825D0618, &sa2::hot::math_825D0618::Writes, sa2::hot::Cmp::kAllNaN, 344,
+                     0x07B1D2CB678D2570ull)
+SA2_HOT_HOOK_DEFAULT(82296630, sa2_cpu_native_math_mat4_mul, false,
+                     "Native 4x4 matrix multiply (sub_82296630): VMX in host registers",
+                     sa2::hot::math_82296630, &sa2::hot::math_82296630::Writes, sa2::hot::Cmp::kAllNaN, 192,
+                     0x57FFEC64D909AF08ull)
+SA2_HOT_HOOK_DEFAULT(82C32A88, sa2_cpu_native_math_vec4_mat4, false,
+                     "Native vec4 x mat4 (sub_82C32A88): no stack transpose, no __savefpr/__restfpr calls",
+                     sa2::hot::math_82C32A88, &sa2::hot::math_82C32A88::Writes, sa2::hot::Cmp::kAllNaN, 312,
+                     0xEC00FDF873FB4928ull)
+SA2_HOT_HOOK_DEFAULT(82C32BC0, sa2_cpu_native_math_vec4_mat4_b, false,
+                     "Native vec4 x mat4 (sub_82C32BC0, vector in r5): no stack transpose, no __savefpr/__restfpr calls",
+                     sa2::hot::math_82C32BC0, &sa2::hot::math_82C32BC0::Writes, sa2::hot::Cmp::kAllNaN, 312,
+                     0x3024BD715BE8B26Aull)
+SA2_HOT_HOOK_DEFAULT(82C32DE0, sa2_cpu_native_math_rot_y, false,
+                     "Native rotation matrix about Y (sub_82C32DE0) with the sincos inline",
+                     sa2::hot::math_82C32DE0, &sa2::hot::math_82C32DE0::Writes, sa2::hot::Cmp::kAllNaN, 232,
+                     0xE931D7B80FB10C04ull)
+SA2_HOT_HOOK_DEFAULT(82C32EC8, sa2_cpu_native_math_rot_z, false,
+                     "Native rotation matrix about Z (sub_82C32EC8) with the sincos inline",
+                     sa2::hot::math_82C32EC8, &sa2::hot::math_82C32EC8::Writes, sa2::hot::Cmp::kAllNaN, 232,
+                     0xEB70A12F6D6F56B5ull)

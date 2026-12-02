@@ -39,7 +39,11 @@ u32 AllocPhysicalBlock(u32 size) {
     return 0;
   }
   u32 guest_va = 0;
-  if (!heap->Alloc(size, 64u * 1024u,
+  // PhysicalHeap::Alloc always forces top-down, even when passed false.
+  // Use AllocRange to keep renderer buffers below the title's ranged movie
+  // and D3DX scratch allocations near the top of physical memory.
+  if (!heap->AllocRange(heap->heap_base(), heap->heap_base() + heap->heap_size() - 1,
+                   size, 64u * 1024u,
                    rex::memory::kMemoryAllocationReserve | rex::memory::kMemoryAllocationCommit,
                    rex::memory::kMemoryProtectRead | rex::memory::kMemoryProtectWrite,
                    false,  // WWE 2K14: bottom-up, clear of the ranged window at the top (see Init)

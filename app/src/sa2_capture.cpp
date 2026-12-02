@@ -51,6 +51,8 @@ REXCVAR_DEFINE_INT32(sa2_video_every, 1, "SA2",
                      "Record one game frame in this many (6 = 10 fps: minutes of footage to compare against a "
                      "reference without filling the disk)")
     .range(1, 600);
+REXCVAR_DEFINE_BOOL(sa2_video_latest, false, "SA2",
+                    "Diagnostic: overwrite the raw recording with the latest frame, keeping disk use bounded");
 
 std::atomic<uint64_t> g_sa2_game_frames{0};
 
@@ -279,7 +281,9 @@ void Record(std::function<bool(rex::ui::RawImage&)> grab, int start_s, int frame
         }
       }
     }
+    if (REXCVAR_GET(sa2_video_latest)) raw.seekp(0);
     raw.write(reinterpret_cast<const char*>(frame.data()), std::streamsize(frame.size()));
+    if (REXCVAR_GET(sa2_video_latest)) raw.flush();
     {
       // Full resolution, RGB only, the wall-clock regions zeroed (in 1280x720 terms; scaled to the image).
       full.resize(size_t(width) * height * 3);

@@ -19,6 +19,7 @@
 #include <rex/ppc/context.h>
 
 #include "renut_engine/gpu/sa2_renut_pacing.h"
+#include "wwe2k14_physics_boost.h"  // wwe2k14 (2026-11-15): SwapWaitAfterRelease
 #include "wwe2k14_stage_prof.h"
 
 REXCVAR_DEFINE_BOOL(wwe2k14_pace_after_release, false, "WWE2K14",
@@ -54,4 +55,7 @@ void PaceAtSwap(uint32_t device_va) {
 REX_HOOK_RAW(sub_82C3BB38) {
   __imp__sub_82C3BB38(ctx, base);
   if (const uint32_t device_va = wwe2k14::g_pending.exchange(0)) wwe2k14::Pace(device_va);
+  // wwe2k14 (2026-11-15, wwe2k14_swap_wait_late): the rest of the Swap's wait for the render thread (the frame before's
+  // present), on the Direct3D thread alone, before it plays the next list.
+  wwe2k14::physboost::SwapWaitAfterRelease();
 }

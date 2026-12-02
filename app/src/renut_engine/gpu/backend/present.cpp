@@ -21,6 +21,7 @@
 #include "renut_engine/gpu/backend/gpu_profile.h"
 #include "renut_engine/gpu/render/draw.h"
 #include "renut_engine/gpu/render/textures.h"
+#include "renut_engine/gpu/guest/guest_memory.h"
 #include "renut_engine/gpu/log.h"
 #include "renut_engine/gpu/overlay/overlay_ui.h"
 #include "renut_engine/gpu/overlay/overlay_drawer.h"  // banjo-nx (2026-10-19): HasLatest
@@ -643,6 +644,65 @@ std::mutex g_present_fence_mutex;
 PresentFence g_present_fences[kPresentFences];
 std::atomic<uint64_t> g_present_count{0};
 } // namespace
+
+bool Video::ReadbackTextureToGuestLocked(uint32_t texture_va, uint32_t level) {
+  auto& s = State();
+  HostTexture* t = FindHostTextureLocked(texture_va);
+  if (!t || !t->gpu_written || !t->texture || t->dimension != TextureDimension::Tex2D ||
+      t->stacked || level >= t->mip_levels || t->scale.code != 0 ||
+      t->info.conversion != TexelConversion::Copy || t->info.block_size != 1 ||
+      t->info.guest_block_bytes != 4 || t->host_format != plume::RenderFormat::R8G8B8A8_UNORM)
+    return false;
+  if (!EnsureCommandListLocked()) return false;
+  if ((t->colour_from || t->colour_current) && !ColourMaterialiseLocked(*t)) return false;
+  FlushResolveMipsLocked(*t);
+  const uint32_t width = std::max(t->width >> level, 1u);
+  const uint32_t height = std::max(t->height >> level, 1u);
+  const uint32_t host_width = std::max(t->alloc_width >> level, 1u);
+  const uint32_t host_height = std::max(t->alloc_height >> level, 1u);
+  const uint32_t pitch = (host_width * 4 + 255) & ~255u;
+  auto buffer = s.device->createBuffer(plume::RenderBufferDesc::ReadbackBuffer(uint64_t(pitch) * host_height));
+  if (!buffer) return false;
+  auto* cmd = CommandListLocked();
+  cmd->barriers(plume::RenderBarrierStage::COPY,
+                plume::RenderTextureBarrier(t->texture.get(), plume::RenderTextureLayout::COPY_SOURCE));
+  t->layout = plume::RenderTextureLayout::COPY_SOURCE;
+  cmd->copyTextureRegion(plume::RenderTextureCopyLocation::PlacedFootprint(buffer.get(), t->host_format,
+                          host_width, host_height, 1, pitch / 4),
+                        plume::RenderTextureCopyLocation::Subresource(t->texture.get(), level, 0));
+  detail::SubmitAndWaitLocked(s);
+  const auto* pixels = static_cast<const uint8_t*>(buffer->map());
+  if (!pixels) return false;
+  TextureFetch fetch;
+  std::copy(std::begin(t->desc), std::end(t->desc), std::begin(fetch.dword));
+  const auto layout = GetTextureLevelLayout(fetch, level);
+  const uint32_t physical = (layout.page << 12) + layout.offset;
+  auto* guest = GuestPhysicalPtr<uint8_t>(physical);
+  std::vector<uint8_t> row(size_t(width) * 4);
+  for (uint32_t y = 0; y < height; ++y) {
+    std::memcpy(row.data(), pixels + size_t(y) * pitch, row.size());
+    // Resolve images store logical RGBA. Their sampling views compensate for
+    // the guest's red/blue channel order; CPU readers need the stored guest
+    // order too, before applying its byte endianness.
+    if (t->view_swap_red_blue)
+      for (uint32_t x = 0; x < width; ++x)
+        std::swap(row[size_t(x) * 4], row[size_t(x) * 4 + 2]);
+    SwapEndian(fetch.Endian(), row.data(), row.data(), row.size());
+    const uint32_t gy = y + layout.tail_y_blocks;
+    if (fetch.Tiled()) {
+      for (uint32_t x = 0; x < width; ++x)
+        std::memcpy(guest + TiledOffset2D(x + layout.tail_x_blocks, gy, layout.pitch_texels, 2),
+                    row.data() + size_t(x) * 4, 4);
+    } else {
+      std::memcpy(guest + (size_t(gy) * layout.pitch_texels + layout.tail_x_blocks) * 4, row.data(), row.size());
+    }
+  }
+  buffer->unmap();
+  rex::memory::MarkStoreCardsAt(REX_KERNEL_MEMORY()->virtual_membase(), 0xA0000000u + physical, layout.slice_bytes);
+  RGPU_INFO("[readback] CPU lock texture {:08X} level {} {}x{} -> physical {:08X}",
+             texture_va, level, width, height, physical);
+  return true;
+}
 
 void Video::SetGammaRamp(const uint8_t *big_endian_words) {
   GammaRamp &g = g_gamma;

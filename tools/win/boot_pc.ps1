@@ -1,9 +1,9 @@
 # Boots the PC build for a fixed time and keeps its output, then stops it (the window starts minimised and muted).
-#   powershell -NoProfile -ExecutionPolicy Bypass -File tools\win\boot_pc.ps1 -Out F:\ufc3-work\wwe2k14\boot1 [-Seconds 120] [-GameRoot <disc image or folder>] [-Extra '--flag=value']
+#   powershell -NoProfile -ExecutionPolicy Bypass -File tools\win\boot_pc.ps1 -Out out\runs\boot1 [-Seconds 120] [-GameRoot <disc image or folder>] [-Extra '--flag=value']
 param(
     [Parameter(Mandatory)][string]$Out,
     [int]$Seconds = 120,
-    [string]$GameRoot = 'D:\WWE 2K14 (USA, Europe) (En,Fr,De,Es,It)\WWE 2K14 (USA, Europe) (En,Fr,De,Es,It).iso',
+    [string]$GameRoot = $(if ($env:WWE_ISO) { $env:WWE_ISO } else { 'assets\game_root' }),
     [string]$Extra = ''
 )
 $root = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path

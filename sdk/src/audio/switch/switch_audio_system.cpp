@@ -157,6 +157,11 @@ struct SwitchAudioSystem::Output {
   std::array<AudioOutBuffer, kBufferCount> buffers{};
   std::array<s16*, kBufferCount> samples{};
   std::array<float, kBufferSamples * 2> mix{};
+  // Guest-side dropouts (counting only, perf ids 33/34): a run of frames the game did deliver but
+  // that are exact digital silence, between frames with sound. A voice inside the game's mix that
+  // starves (a movie's audio not fed in time) shows here, while "requests without data" stays 0.
+  bool last_frame_sounding = false;
+  uint32_t gap_frames = 0;
 };
 
 std::unique_ptr<AudioSystem> SwitchAudioSystem::Create(
@@ -303,6 +308,7 @@ void SwitchAudioSystem::FillAndAppend(size_t buffer_index) {
     std::lock_guard<std::mutex> guard(drivers_mutex_);
     for (uint32_t frame = 0; frame < kFramesPerBuffer; ++frame) {
       float* out = output.mix.data() + frame * SwitchAudioDriver::kChannelSamples * 2;
+      bool frame_missing = false;
       for (SwitchAudioDriver* driver : drivers_) {
         // A client with nothing queued contributes silence and gets no
         // release, exactly as the SDL driver does on underrun.
@@ -310,6 +316,35 @@ void SwitchAudioSystem::FillAndAppend(size_t buffer_index) {
           ++frames_mixed;
         } else {
           ++frames_missing;
+          frame_missing = true;
+        }
+      }
+      if (frame_missing || drivers_.empty()) {
+        // A host underrun (already counted above) or no client: not a guest-side gap.
+        output.last_frame_sounding = false;
+        output.gap_frames = 0;
+        continue;
+      }
+      bool sounding = false;
+      for (size_t i = 0; i < SwitchAudioDriver::kChannelSamples * 2; ++i) {
+        if (out[i] != 0.0f) {
+          sounding = true;
+          break;
+        }
+      }
+      if (sounding) {
+        // Gaps up to 48 frames (256 ms) between sound; longer silence is taken as intended.
+        if (output.gap_frames > 0 && output.gap_frames <= 48) {
+          RexSwitchPerfAdd(33, output.gap_frames);
+          RexSwitchPerfAdd(34, 1);
+        }
+        output.gap_frames = 0;
+        output.last_frame_sounding = true;
+      } else if (output.last_frame_sounding || output.gap_frames > 0) {
+        output.last_frame_sounding = false;
+        ++output.gap_frames;
+        if (output.gap_frames > 48) {
+          output.gap_frames = 0;  // intended silence: stop tracking until sound returns
         }
       }
     }

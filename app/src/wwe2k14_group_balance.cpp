@@ -31,6 +31,8 @@
 #include <rex/ppc/context.h>
 #include <rex/system/xmemory.h>
 
+#include "wwe2k14_physics_boost.h"
+
 REXCVAR_DEFINE_STRING(wwe2k14_group_flip, "", "WWE2K14",
                       "Render task group table entries (comma-separated indices) whose thread is flipped between the "
                       "main thread and the job worker");
@@ -131,16 +133,27 @@ REX_HOOK_RAW(sub_82C2FA10) {
   }
 }
 REX_HOOK_RAW(sub_826C82C8) {
+  wwe2k14::physboost::RopeKick(base);  // wwe2k14 (2026-11-15, i-main-waits): before the kick (timing, lend state)
   if (RopeLog()) g_kick.store(NowNs());
   __imp__sub_826C82C8(ctx, base);
 }
 REX_HOOK_RAW(sub_826C82E0) {
-  if (!RopeLog()) return __imp__sub_826C82E0(ctx, base);
+  wwe2k14::physboost::RopeWorkBegin();  // wwe2k14 (2026-11-15, i-main-waits): the rope thread's simulation
+  if (!RopeLog()) {
+    __imp__sub_826C82E0(ctx, base);
+    wwe2k14::physboost::RopeWorkEnd();
+    return;
+  }
   g_work0.store(NowNs());
   __imp__sub_826C82E0(ctx, base);
   g_work1.store(NowNs());
+  wwe2k14::physboost::RopeWorkEnd();
 }
 REX_HOOK_RAW(sub_824FAF70) {
+  wwe2k14::physboost::TagScope tag(wwe2k14::physboost::kRope);  // [stages] "jobs rope" (2026-11-13)
+  // wwe2k14 (2026-11-15, wwe2k14_rope_core0): core 0 lent to the rope thread while main waits here; restored at scope
+  // end (declared after the tag, so destroyed before it).
+  wwe2k14::physboost::RopeWaitScope rope_lend;
   if (!RopeLog()) return __imp__sub_824FAF70(ctx, base);
   const int64_t t0 = NowNs();
   __imp__sub_824FAF70(ctx, base);

@@ -620,7 +620,10 @@ HostPathFile::HostPathFile(uint32_t file_access, HostPathEntry* entry,
    */
   if (file_handle_ && entry && entry->is_read_only() && !wants_write &&
       (REXCVAR_GET(sa2_io_cache_mb) > 0 || REXCVAR_GET(sa2_io_ranges_mb) > 0)) {
-    cache_id_ = IdOfPath(entry->path());
+    // wwe2k14 (2026-11-20): the absolute path (mount path included). entry->path() is relative to its device, so the
+    // same name in two devices (every DLC package's info/catalog.dlc, catalog_hd.arc, catalog_sd.arc) shared one id,
+    // and a read of one at the same offset and size as an earlier read of another was answered with the other's bytes.
+    cache_id_ = IdOfPath(entry->absolute_path());
   }
   // Startup trace / preload (startup_trace.cpp): same read-only condition, so saves and profiles
   // are never recorded or served from the preload store.

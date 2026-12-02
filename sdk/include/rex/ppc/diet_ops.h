@@ -27,6 +27,41 @@ extern "C" volatile unsigned long long g_rex_diet_census[6];
 #define REX_DIET_CENSUS(k) ((void)0)
 #endif
 
+// wwe2k14 (2026-12-02), renut-ultimate port 140 (blur-nx's near-exact switches): what each switch would change,
+// counted on the PC (REX_DIET_CENSUS_ON) while the exact forms run. Keys: 0 #1 signalling NaNs through a float copy
+// store, 1 #2 NaNs into a float-to-integer conversion, 2 #17 signed divisions by zero, 3 #17 INT_MIN / -1,
+// 4 unsigned divisions by zero, 5 #41 float compares with a NaN, 11 #5 integer compares that copy XER[SO] = 1.
+#if defined(REX_DIET_CENSUS_ON) && !defined(__SWITCH__)
+extern "C" volatile unsigned long long g_rex_nx_census[64];
+#define REX_NX_CENSUS(k) (g_rex_nx_census[k] = g_rex_nx_census[k] + 1)
+#define REX_NX_CENSUS_IF(c, k) ((c) ? (void)REX_NX_CENSUS(k) : (void)0)
+#define REX_NX_CENSUS_ON 1
+#else
+#define REX_NX_CENSUS(k) ((void)0)
+#define REX_NX_CENSUS_IF(c, k) ((void)0)
+#endif
+// The switches (CMake WWE_NEAR_EXACT_*, all OFF by default; OFF is exactly the code before):
+//   REX_NX_SNAN_PASS     #1  a float copy store keeps a signalling NaN's bits (as the Xenon's lfs/stfs pair does)
+//   REX_NX_FCTI_NO_NAN   #2  the float-to-integer conversions without the NaN select (AArch64: fcvtzs gives 0)
+//   REX_NX_DIV_NO_CHECK  #17 the signed divisions without the overflow select (AArch64: sdiv gives INT_MIN)
+//   REX_NX_FCMP_NO_UN    #41 a float compare leaves cr.un 0 (lt/gt/eq are already right for a NaN: all 0) (context.h)
+//   REX_NX_XER_SO_ZERO   #5  integer compares copy SO = 0 (no overflow-recording form in the code) (context.h)
+//   REX_NX_NO_TRAPS      #19 the divide-by-zero traps and twi asserts compiled out (tools/near_exact.py writes their
+//                            test as `REX_NX_TRAPS_ON && (...)`); a hit only logged a warning (the pch's ppc_trap)
+#if defined(REX_NX_NO_TRAPS)
+#define REX_NX_TRAPS_ON 0
+#else
+#define REX_NX_TRAPS_ON 1
+#endif
+
+// renut-ultimate port 71 (sasrt-nx): the small helpers forced inline. Inside a big function past GCC's growth limits
+// they were kept out of line (sasrt-nx: about 33,000 calls in its copies). Exact. REX_NO_FORCED_HELPERS: plain inline.
+#ifndef REX_NO_FORCED_HELPERS
+#define REX_SMALL_HELPER [[gnu::always_inline]] inline
+#else
+#define REX_SMALL_HELPER inline
+#endif
+
 namespace rex::ppc {
 
 /// fctiwz: truncate toward zero to int32 with PPC saturation, NaN -> 0x80000000. Returned as the s64 register image
@@ -34,10 +69,14 @@ namespace rex::ppc {
 /// The old expression was `isnan ? 0x80000000U : v >= INT_MAX ? INT_MAX : simde_mm_cvttsd_si32(v)`, where simde's
 /// portable version returns INT32_MIN for v <= INT32_MIN: that is exactly the saturating AArch64 fcvtzs (positive
 /// overflow -> INT32_MAX, negative overflow -> INT32_MIN); only NaN (fcvtzs gives 0) needs the select.
-inline int64_t fctiwz(double v) noexcept {
+REX_SMALL_HELPER int64_t fctiwz(double v) noexcept {
+  REX_NX_CENSUS_IF(__builtin_isnan(v), 1);
 #if defined(__aarch64__)
   int32_t r;
   asm("fcvtzs %w0, %d1" : "=r"(r) : "w"(v));
+#if defined(REX_NX_FCTI_NO_NAN)
+  return int64_t(r);  // #2: a NaN gives 0, not 0x80000000
+#endif
   return __builtin_isnan(v) ? int64_t(0x80000000U) : int64_t(r);
 #else
   if (__builtin_isnan(v))
@@ -57,9 +96,13 @@ inline int64_t fctiwz(double v) noexcept {
 /// INT64_MIN for exactly v == 2^63 (its test is `>`); the Xbox 360 and the AArch64 build give INT64_MAX there, and
 /// so does this helper: the one input where it differs from the old x86 code.
 inline int64_t fctidz(double v) noexcept {
+  REX_NX_CENSUS_IF(__builtin_isnan(v), 1);
 #if defined(__aarch64__)
   int64_t r;
   asm("fcvtzs %x0, %d1" : "=r"(r) : "w"(v));
+#if defined(REX_NX_FCTI_NO_NAN)
+  return r;  // #2
+#endif
   return __builtin_isnan(v) ? INT64_MIN : r;
 #else
   if (__builtin_isnan(v))
@@ -77,9 +120,12 @@ inline int64_t fctidz(double v) noexcept {
 /// 360). On AArch64 simde's portable version is `(int64_t)round(v)`: halves AWAY from zero (0.5 -> 1, 2.5 -> 3) in
 /// every mode, where the 360 and x86 give 0 and 2. `frinti` (to an integral double in the current mode, no inexact
 /// flag) and the saturating `fcvtzs` round as the 360 does: the helper CORRECTS that build.
-inline int64_t fctid(double v) noexcept {
+REX_SMALL_HELPER int64_t fctid(double v) noexcept {
+  REX_NX_CENSUS_IF(__builtin_isnan(v), 1);
+#if !(defined(REX_NX_FCTI_NO_NAN) && defined(__aarch64__))  // #2: frinti / fcvtzs give 0 for a NaN
   if (__builtin_isnan(v)) [[unlikely]]
     return INT64_MIN;
+#endif
 #if defined(__aarch64__)
   double integral;
   asm("frinti %d0, %d1" : "=w"(integral) : "w"(v));
@@ -97,8 +143,11 @@ inline int64_t fctid(double v) noexcept {
 /// everything else sign extended). Old: `isnan ? 0x80000000U : v >= INT_MAX ? INT_MAX : simde_mm_cvtsd_si32(v)`;
 /// on x86 this is that expression, on AArch64 the halves are corrected as for fctid.
 inline int64_t fctiw(double v) noexcept {
+  REX_NX_CENSUS_IF(__builtin_isnan(v), 1);
+#if !(defined(REX_NX_FCTI_NO_NAN) && defined(__aarch64__))  // #2
   if (__builtin_isnan(v)) [[unlikely]]
     return int64_t(0x80000000U);
+#endif
 #if defined(__aarch64__)
   double integral;
   asm("frinti %d0, %d1" : "=w"(integral) : "w"(v));
@@ -118,7 +167,8 @@ inline int64_t fctiw(double v) noexcept {
 /// are the instruction alone and the signed ones add a select for the overflow, which `sdiv` answers with INT_MIN.
 /// The C expression needs its guards (division by zero is undefined there) and the compiler keeps them as a branch.
 /// A divisor known at compile time keeps the C expression: the compiler makes a multiplication of it.
-inline uint32_t divwu(uint32_t n, uint32_t d) noexcept {
+REX_SMALL_HELPER uint32_t divwu(uint32_t n, uint32_t d) noexcept {
+  REX_NX_CENSUS_IF(d == 0, 4);
 #if defined(__aarch64__)
   if (!__builtin_constant_p(d)) {
     uint32_t q;
@@ -128,7 +178,8 @@ inline uint32_t divwu(uint32_t n, uint32_t d) noexcept {
 #endif
   return d ? n / d : 0;
 }
-inline uint64_t divdu(uint64_t n, uint64_t d) noexcept {
+REX_SMALL_HELPER uint64_t divdu(uint64_t n, uint64_t d) noexcept {
+  REX_NX_CENSUS_IF(d == 0, 4);
 #if defined(__aarch64__)
   if (!__builtin_constant_p(d)) {
     uint64_t q;
@@ -139,21 +190,31 @@ inline uint64_t divdu(uint64_t n, uint64_t d) noexcept {
   return d ? n / d : 0;
 }
 /// The result as the zero-extended word the old expression assigned to the 64-bit register.
-inline uint32_t divw(int32_t n, int32_t d) noexcept {
+REX_SMALL_HELPER uint32_t divw(int32_t n, int32_t d) noexcept {
+  REX_NX_CENSUS_IF(d == 0, 2);
+  REX_NX_CENSUS_IF(n == INT32_MIN && d == -1, 3);
 #if defined(__aarch64__)
   if (!__builtin_constant_p(d)) {
     int32_t q;
     asm("sdiv %w0, %w1, %w2" : "=r"(q) : "r"(n), "r"(d));
+#if defined(REX_NX_DIV_NO_CHECK)
+    return uint32_t(q);  // #17: INT_MIN / -1 gives INT_MIN, not 0
+#endif
     return uint32_t((n == INT32_MIN && d == -1) ? 0 : q);
   }
 #endif
   return uint32_t((d && !(n == INT32_MIN && d == -1)) ? n / d : 0);
 }
-inline int64_t divd(int64_t n, int64_t d) noexcept {
+REX_SMALL_HELPER int64_t divd(int64_t n, int64_t d) noexcept {
+  REX_NX_CENSUS_IF(d == 0, 2);
+  REX_NX_CENSUS_IF(n == INT64_MIN && d == -1, 3);
 #if defined(__aarch64__)
   if (!__builtin_constant_p(d)) {
     int64_t q;
     asm("sdiv %x0, %x1, %x2" : "=r"(q) : "r"(n), "r"(d));
+#if defined(REX_NX_DIV_NO_CHECK)
+    return q;  // #17
+#endif
     return (n == INT64_MIN && d == -1) ? 0 : q;
   }
 #endif
@@ -166,7 +227,7 @@ inline int64_t divd(int64_t n, int64_t d) noexcept {
 /// the mode. Only a denormal single reads differently with the mode on; it is converted with integer arithmetic
 /// (normalise the fraction, rebuild the double), so the function is pure and the compiler removes it when the
 /// register is not read again.
-inline double SingleToDoublePure(uint32_t bits) noexcept {
+REX_SMALL_HELPER double SingleToDoublePure(uint32_t bits) noexcept {
   REX_DIET_CENSUS(4);
   const uint32_t fraction = bits & 0x007FFFFFu;
   if ((bits & 0x7F800000u) == 0 && fraction != 0) [[unlikely]] {
@@ -180,8 +241,12 @@ inline double SingleToDoublePure(uint32_t bits) noexcept {
 
 /// stfs of the value such an lfs loaded: `float(double(single))` with the mode off is the single again, except
 /// that the two conversions quiet a signalling NaN (they set the top fraction bit and keep the rest).
-inline uint32_t QuietSingleBits(uint32_t bits) noexcept {
+REX_SMALL_HELPER uint32_t QuietSingleBits(uint32_t bits) noexcept {
   REX_DIET_CENSUS(5);
+  REX_NX_CENSUS_IF((bits & 0x7FFFFFFFu) > 0x7F800000u && (bits & 0x00400000u) == 0, 0);
+#if defined(REX_NX_SNAN_PASS)
+  return bits;  // #1: the signalling NaN's bits kept, as the Xenon's lfs / stfs pair keeps them
+#endif
   return (bits & 0x7FFFFFFFu) > 0x7F800000u ? (bits | 0x00400000u) : bits;
 }
 

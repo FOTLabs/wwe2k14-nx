@@ -5,6 +5,7 @@
  */
 #include "renut_engine/gpu/backend/video.h"
 
+#include <algorithm>  // wwe2k14 (2026-11-15): std::min (wwe2k14_kick_lean)
 #include <cstdio>
 #include <mutex>
 #include <deque>
@@ -89,6 +90,15 @@ REXCVAR_DEFINE_BOOL(sa2_renut_double_buffer, false, "SA2/Renderer",
                     "the next refresh instead of queueing behind one already waiting). Off by default: a frame that "
                     "misses a refresh then waits a whole one, which hurts where frames are close to the budget (split "
                     "screen). Takes effect at start")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// wwe2k14 (2026-11-15, side-session note i-queue-kick): RingCleaner and KickLocked below.
+REXCVAR_DEFINE_BOOL(wwe2k14_kick_lean, false, "WWE2K14",
+                    "Renut deko3d (banjo_deko3d_ring_cleaner): the upload ranges a kick hands to the cleaning thread go "
+                    "in pieces of 128 KB, and a submit that needs a piece the thread is still cleaning cleans that piece "
+                    "itself (a second clean of the same lines changes nothing) instead of sleeping until the thread is "
+                    "done: the render thread never waits on the cleaner. Same commands, same memory, same order. Kick "
+                    "counts and times (calls, submits, cleaner, recording drain, submit) on the 10 s [latency] line. "
+                    "Off: whole ranges, and the submit waits for the thread, as before")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
 namespace renut::gpu {
@@ -517,6 +527,52 @@ constexpr uint32_t kKickListsAFrame = 3;
 constexpr uint32_t kEagerKickDraws = 100;
 static_assert(kKickListsAFrame <= VideoState::kKickLists);
 
+// wwe2k14 (2026-11-15, wwe2k14_kick_lean; side-session note i-queue-kick). With banjo_deko3d_eager_kicks (on) a list
+// is submitted at the kick that ends it, so the submit waits for the ranges handed off at that same kick: usually one
+// range (one 32 MB chunk), which the cleaning thread (background core, background priority) takes while the render
+// thread drains the record worker, and the render thread then sleeps until that thread is done with all of it (and is
+// woken through the kernel), even while the thread is preempted. With the key, the ranges go in kLeanPieceBytes
+// pieces, the render thread cleans every piece not yet taken itself (as before), and the one piece the thread may be
+// cleaning it cleans again instead of waiting (dc cvac by address reaches the line in any core's cache, and a clean of
+// a clean line is a no-op, so the memory the GPU reads is the same; nothing writes a handed-off range). It never
+// sleeps on the cleaner. Counters: KickLean below.
+bool KickLeanOn() {
+  static const bool on = REXCVAR_GET(wwe2k14_kick_lean);
+  return on;
+}
+constexpr uint64_t kLeanPieceBytes = 128u << 10;
+struct KickLean {
+  // Written by the render thread (KickLocked, RingCleaner::Wait), read by the report.
+  std::atomic<uint64_t> calls{0}, submits{0}, total_us{0}, wait_us{0}, drain_us{0}, submit_us{0}, recleaned{0},
+      pieces_render{0};
+};
+KickLean g_kick_lean;
+inline void LeanAdd(std::atomic<uint64_t> &n, uint64_t by) {
+  n.store(n.load(std::memory_order_relaxed) + by, std::memory_order_relaxed);
+}
+inline uint64_t LeanUs(std::chrono::steady_clock::time_point since) {
+  return uint64_t(
+      std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - since).count());
+}
+// Adds the scope's wall time to 'n' when the key is on.
+struct LeanTimer {
+  explicit LeanTimer(std::atomic<uint64_t> &n) : n_(n), on_(KickLeanOn()) {
+    if (on_)
+      start_ = std::chrono::steady_clock::now();
+  }
+  ~LeanTimer() {
+    if (on_)
+      LeanAdd(n_, LeanUs(start_));
+  }
+  LeanTimer(const LeanTimer &) = delete;
+  LeanTimer &operator=(const LeanTimer &) = delete;
+
+private:
+  std::atomic<uint64_t> &n_;
+  bool on_;
+  std::chrono::steady_clock::time_point start_{};
+};
+
 class RingCleaner {
 public:
   // The ranges, cleaned in order; the ticket that Wait takes for them.
@@ -525,8 +581,15 @@ public:
       return 0;
     std::lock_guard lock(mutex_);
     Start();
-    for (const UploadRing::Range &r : ranges)
-      queue_.push_back({r, ++last_ticket_});
+    const bool lean = KickLeanOn();  // wwe2k14 (2026-11-15, wwe2k14_kick_lean): in pieces
+    for (const UploadRing::Range &r : ranges) {
+      if (!lean) {
+        queue_.push_back({r, ++last_ticket_});
+        continue;
+      }
+      for (uint64_t b = r.begin; b < r.end; b += kLeanPieceBytes)
+        queue_.push_back({UploadRing::Range{r.buffer, b, std::min(r.end, b + kLeanPieceBytes)}, ++last_ticket_});
+    }
     const uint64_t ticket = last_ticket_;
     cv_.notify_one();
     return ticket;
@@ -535,6 +598,7 @@ public:
   // Every range up to 'ticket' (all of them for UINT64_MAX) is clean: those not started are cleaned here, and one the
   // thread is cleaning is waited for. (Tickets are in order: a range up to 'ticket' is queued, being cleaned, or done.)
   void Wait(uint64_t ticket) {
+    const bool lean = KickLeanOn();  // wwe2k14 (2026-11-15, wwe2k14_kick_lean)
     std::unique_lock lock(mutex_);
     if (ticket == UINT64_MAX)
       ticket = last_ticket_;
@@ -545,10 +609,21 @@ public:
         lock.unlock();
         Clean(job.range);
         banjo::renut_gpu::CountKickSubmit(2);
+        if (lean)
+          LeanAdd(g_kick_lean.pieces_render, 1);
         lock.lock();
       }
       if (working_ == 0 || working_ > ticket)
         return;
+      if (lean) {
+        // wwe2k14_kick_lean: the piece the thread is cleaning, cleaned here too (every piece before it is done: tickets
+        // are taken in order, and the thread holds one at a time); nothing else up to 'ticket' is left.
+        const UploadRing::Range range = working_range_;
+        lock.unlock();
+        Clean(range);
+        LeanAdd(g_kick_lean.recleaned, 1);
+        return;
+      }
       render_thread::WaitScope wait;
       done_cv_.wait(lock, [&] { return working_ == 0 || working_ > ticket; });
     }
@@ -581,6 +656,7 @@ private:
       const Job job = queue_.front();
       queue_.pop_front();
       working_ = job.ticket;
+      working_range_ = job.range;  // wwe2k14 (2026-11-15, wwe2k14_kick_lean)
       lock.unlock();
       Clean(job.range);
       banjo::renut_gpu::CountKickSubmit(1);
@@ -601,6 +677,7 @@ private:
   std::condition_variable cv_, done_cv_;
   std::deque<Job> queue_;
   uint64_t last_ticket_ = 0, working_ = 0;  // working_: the ticket of the range being cleaned, 0 for none
+  UploadRing::Range working_range_{};       // wwe2k14 (2026-11-15, wwe2k14_kick_lean): that range
   bool started_ = false;
 };
 
@@ -1072,6 +1149,11 @@ void Video::NoteDrawLocked() {
 
 uint32_t Video::ListDrawsLocked() { return State().list_draws; }
 
+uint32_t Video::KickListsUsedLocked() {  // wwe2k14 (2026-11-13, wwe2k14_draw_kick_first)
+  auto &s = State();
+  return s.kick_lists_used[s.frame];
+}
+
 void Video::NotePresentingSwap(uint64_t swap) {
   detail::g_presenting_swap = swap;  // the render thread, right before the present that submits the frame
 }
@@ -1080,11 +1162,36 @@ std::string Video::LatencyTrimReport() {
   return detail::LatencyTrimReport();  // atomics: no lock (the game thread's report)
 }
 
+std::string Video::KickLeanReport() {  // wwe2k14 (2026-11-15, wwe2k14_kick_lean)
+  if (!detail::KickLeanOn())
+    return {};
+  detail::KickLean &k = detail::g_kick_lean;
+  const auto take = [](std::atomic<uint64_t> &n) { return n.exchange(0, std::memory_order_relaxed); };
+  const uint64_t calls = take(k.calls), submits = take(k.submits), total = take(k.total_us), wait = take(k.wait_us),
+                 drain = take(k.drain_us), submit = take(k.submit_us), recleaned = take(k.recleaned),
+                 pieces = take(k.pieces_render);
+  static uint64_t last_presents = 0;  // the report's thread only
+  const uint64_t presents = Video::PresentCount();
+  const double frames = double(std::max<uint64_t>(presents - last_presents, 1));
+  last_presents = presents;
+  const double per_call = double(std::max<uint64_t>(calls, 1)), per_submit = double(std::max<uint64_t>(submits, 1));
+  return fmt::format("; kicks (wwe2k14_kick_lean): {:.1f} a frame ({:.1f} submitting a list), {:.0f} us a kick "
+                     "(cleaner {:.0f}, recording drain {:.0f} a list ended, submit {:.0f} a submit); cleaner pieces "
+                     "cleaned by the render thread {:.1f} a frame, of them taken over from the cleaner {:.1f} (no wait)",
+                     double(calls) / frames, double(submits) / frames, double(total) / per_call,
+                     double(wait) / per_call, double(drain) / per_submit, double(submit) / per_submit,
+                     double(pieces) / frames, double(recleaned) / frames);
+}
+
 void Video::KickLocked() {
   auto &s = State();
   if (!s.list_open || !IsDeko3D())
     return;
   const uint32_t cur = s.frame;
+  // wwe2k14 (2026-11-15, wwe2k14_kick_lean): the kick's calls and wall time (counted only with the key).
+  const detail::LeanTimer lean_total(detail::g_kick_lean.total_us);
+  if (detail::KickLeanOn())
+    detail::LeanAdd(detail::g_kick_lean.calls, 1);
 #if defined(PLUME_DEKO3D)
   // banjo-nx (2026-10-20): the frame before done? Seen at every kick (package 36i noted it only where a list went out
   // at the next kick, so with banjo_deko3d_eager_kicks "input -> GPU done" was seen later, not done later).
@@ -1099,10 +1206,13 @@ void Video::KickLocked() {
   }
   // The list ended at the last kick: its memory is clean (its ranges were handed off then).
   if (s.pending_list) {
-    if (detail::UseRingCleaner())
-      detail::RingCleaner::Instance().Wait(s.pending_ticket);
-    else
-      s.uploads[cur].Publish();
+    {
+      const detail::LeanTimer lean_wait(detail::g_kick_lean.wait_us);  // wwe2k14_kick_lean
+      if (detail::UseRingCleaner())
+        detail::RingCleaner::Instance().Wait(s.pending_ticket);
+      else
+        s.uploads[cur].Publish();
+    }
     const plume::RenderCommandList *lists[] = {s.pending_list};
     // banjo-nx (2026-10-20, banjo_deko3d_latency_trim): a fence for each kick submission, how far the GPU has got.
     plume::RenderCommandFence *fence = nullptr;
@@ -1115,7 +1225,12 @@ void Video::KickLocked() {
       fence = f.get();
     }
 #endif
-    s.queue->executeCommandLists(lists, 1, nullptr, 0, nullptr, 0, fence);
+    {
+      const detail::LeanTimer lean_submit(detail::g_kick_lean.submit_us);  // wwe2k14_kick_lean
+      s.queue->executeCommandLists(lists, 1, nullptr, 0, nullptr, 0, fence);
+    }
+    if (detail::KickLeanOn())
+      detail::LeanAdd(detail::g_kick_lean.submits, 1);
 #if defined(PLUME_DEKO3D)
     if (fence) {
       t.last_kick[cur] = plume::Deko3DCopyFence(fence);
@@ -1140,9 +1255,12 @@ void Video::KickLocked() {
       return;
   }
   detail::EndListTiming(s, false);
-  banjo::renut_gpu::record::Drain();
   plume::RenderCommandList *current = detail::SlotList(s, cur);
-  current->end();
+  {
+    const detail::LeanTimer lean_drain(detail::g_kick_lean.drain_us);  // wwe2k14_kick_lean: the recording's drain
+    banjo::renut_gpu::record::Drain();
+    current->end();
+  }
   s.pending_list = current;
   s.pending_ticket = detail::UseRingCleaner() ? ticket : 0;
   ++s.kick_lists_used[cur];
@@ -1159,10 +1277,13 @@ void Video::KickLocked() {
   // banjo-nx (2026-10-20, banjo_deko3d_eager_kicks): every list at its own kick, so the GPU works while the render
   // thread is still replaying the frame.
   if (((banjo::renut_gpu::LatencyTrimOn() && !detail::g_trim.sent[cur]) || eager) && s.pending_list) {
-    if (detail::UseRingCleaner())
-      detail::RingCleaner::Instance().Wait(s.pending_ticket);
-    else
-      s.uploads[cur].Publish();
+    {
+      const detail::LeanTimer lean_wait(detail::g_kick_lean.wait_us);  // wwe2k14_kick_lean
+      if (detail::UseRingCleaner())
+        detail::RingCleaner::Instance().Wait(s.pending_ticket);
+      else
+        s.uploads[cur].Publish();
+    }
     detail::LatencyTrim &t = detail::g_trim;
     plume::RenderCommandFence *fence = nullptr;
     if (t.kick_submits[cur] < VideoState::kKickLists) {
@@ -1172,7 +1293,12 @@ void Video::KickLocked() {
       fence = f.get();
     }
     const plume::RenderCommandList *lists[] = {s.pending_list};
-    s.queue->executeCommandLists(lists, 1, nullptr, 0, nullptr, 0, fence);
+    {
+      const detail::LeanTimer lean_submit(detail::g_kick_lean.submit_us);  // wwe2k14_kick_lean
+      s.queue->executeCommandLists(lists, 1, nullptr, 0, nullptr, 0, fence);
+    }
+    if (detail::KickLeanOn())
+      detail::LeanAdd(detail::g_kick_lean.submits, 1);
     if (fence) {
       t.last_kick[cur] = plume::Deko3DCopyFence(fence);
       ++t.kick_submits[cur];

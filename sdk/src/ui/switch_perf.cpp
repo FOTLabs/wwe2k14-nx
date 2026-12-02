@@ -369,13 +369,13 @@ void ApplyExclusiveCore(FILE* f, const std::vector<size_t>& order) {
       if (s.cpu < 60.0) break;
       if (R_SUCCEEDED(svcSetThreadCoreMask(s.handle.load(), k, bit))) {
         pinned = s.handle.load();
-        std::fprintf(f, "-- exclusive core %d for \"%s\" (CPU %.1f%%)\n", k, s.name, s.cpu);
+        if (f) std::fprintf(f, "-- exclusive core %d for \"%s\" (CPU %.1f%%)\n", k, s.name, s.cpu);
         // Above the light threads sharing K (RexSwitchPerfMainPriority): at the same 0x3B, Horizon lets a light
         // thread keep K until it blocks or the 10 ms tick while the main thread waits to run. They still get K
         // whenever the main thread waits.
         if (const int prio = g_main_priority.load(std::memory_order_relaxed); prio > 0) {
           const bool ok = R_SUCCEEDED(svcSetThreadPriority(pinned, static_cast<u32>(prio)));
-          std::fprintf(f, "-- priority 0x%X for \"%s\" (%s)\n", prio, s.name, ok ? "ok" : "FAILED");
+          if (f) std::fprintf(f, "-- priority 0x%X for \"%s\" (%s)\n", prio, s.name, ok ? "ok" : "FAILED");
         }
       }
       break;
@@ -392,7 +392,7 @@ void ApplyExclusiveCore(FILE* f, const std::vector<size_t>& order) {
       if (s.cpu < 35.0) break;
       if (R_SUCCEEDED(svcSetThreadPriority(s.handle.load(), 0x2B))) {
         raised = s.handle.load();
-        std::fprintf(f, "-- priority 0x2B for \"%s\" (CPU %.1f%%)\n", s.name, s.cpu);
+        if (f) std::fprintf(f, "-- priority 0x2B for \"%s\" (CPU %.1f%%)\n", s.name, s.cpu);
       }
       break;
     }
@@ -419,7 +419,7 @@ void ApplyExclusiveCore(FILE* f, const std::vector<size_t>& order) {
 }
 
 void Report(u64 elapsed_ticks, u64 tick_freq, u64 counters_last[kCounterCount],
-            const char* mode) {
+            const char* mode, bool write_report = true) {
   const double seconds = double(elapsed_ticks) / double(tick_freq);
 
   u64 counters_now[kCounterCount];
@@ -459,13 +459,14 @@ void Report(u64 elapsed_ticks, u64 tick_freq, u64 counters_last[kCounterCount],
   std::sort(order.begin(), order.end(),
             [](size_t a, size_t b) { return g_slots[a].cpu > g_slots[b].cpu; });
 
-  FILE* f = std::fopen(ReportPath().c_str(), "a");
+  // Core placement is a gameplay optimisation, independent of diagnostic file output. With reports disabled,
+  // keep only the thread CPU interval and affinity update, without opening a file or formatting the report.
+  FILE* f = write_report ? std::fopen(ReportPath().c_str(), "a") : nullptr;
+  ApplyExclusiveCore(f, order);
   if (!f) {
     g_sample_count = 0;
     return;
   }
-
-  ApplyExclusiveCore(f, order);
 
   u64 lim_used = 0, lim_cap = 0, proc_used = 0, proc_total = 0;
   LimitOfMapping(&lim_used, &lim_cap, &proc_used, &proc_total);
@@ -504,9 +505,11 @@ void Report(u64 elapsed_ticks, u64 tick_freq, u64 counters_last[kCounterCount],
   const u64 audio_peak = g_counters[23].exchange(0, std::memory_order_relaxed);
   std::fprintf(f,
                "     audio: %.0f client blocks mixed, %.0f requests without data, "
+               "%.0f silent gaps inside sound in the game's own blocks (%.0f blocks, up to 256 ms each), "
                "%.0f/%.0f audout buffers with non-zero PCM, %.0f saturated samples (above 1.0 before clipping), "
                "%.0f buffers with a peak of 0.98 or more, maximum peak %.3f | console in %s mode\n",
-               delta(24), delta(25), delta(26), delta(27), delta(21), delta(22), double(audio_peak) / 10000.0,
+               delta(24), delta(25), delta(34), delta(33), delta(26), delta(27), delta(21), delta(22),
+               double(audio_peak) / 10000.0,
                rex::ui::switch_saltynx::BaseMode(appletGetOperationMode() == AppletOperationMode_Console)
                    ? "docked"
                    : "handheld");
@@ -1031,7 +1034,8 @@ void ProfilerMain(void*) {
 
   // A short first report just to set the starting CPU time.
   u64 report_start = armGetSystemTick();
-  if (report) Report(1, tick_freq, counters_last, "startup");
+  if (report || g_exclusive_core.load(std::memory_order_relaxed) >= 0)
+    Report(1, tick_freq, counters_last, "startup", report);
   report_start = armGetSystemTick();
 
   size_t rr = 0;
@@ -1086,9 +1090,10 @@ void ProfilerMain(void*) {
     const u64 now = armGetSystemTick();
     // Once per second, FPS and resolution for the overlay (the profile report runs every 10 s).
     overlay.Step(now, tick_freq, true);
-    if (report && now - report_start >= kReportSeconds * tick_freq) {
-      Report(now - report_start, tick_freq, counters_last, kModes[mode_index].name);
-      if (g_ab_active.load(std::memory_order_relaxed)) {
+    if ((report || g_exclusive_core.load(std::memory_order_relaxed) >= 0) &&
+        now - report_start >= kReportSeconds * tick_freq) {
+      Report(now - report_start, tick_freq, counters_last, kModes[mode_index].name, report);
+      if (report && g_ab_active.load(std::memory_order_relaxed)) {
         mode_index = (mode_index + 1) % kModeCount;
         g_skip_mask.store(kModes[mode_index].mask, std::memory_order_relaxed);
         if (mode_index == 0) {

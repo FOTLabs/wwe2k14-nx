@@ -1,12 +1,12 @@
 # WWE 2K14 bulk localized copies (tools/localize_native.py --bulk), 2026-11-07: the game's maths library (matrix,
 # quaternion, trig: 0x82C30000-0x82C41000) and the CRT memcpy, ranked by their samples over all guest threads in the
 # console profile of a 1v1 (console28: 16,863 guest samples). One per line: <address> <share of the guest samples>
-82C32A88 2.35 % of the guest samples
-82C32DE0 1.94 % of the guest samples
+# 82C32A88 2.35 % of the guest samples - hand native since 2026-11-13 (sa2_hot_guest.cpp, hot/wwe2k14_math.h)
+# 82C32DE0 1.94 % of the guest samples - hand native since 2026-11-13 (sa2_hot_guest.cpp, hot/wwe2k14_math.h)
 82C79000 1.49 % of the guest samples
 82C40E60 1.26 % of the guest samples
-82C32EC8 1.11 % of the guest samples
-82C32BC0 0.84 % of the guest samples
+# 82C32EC8 1.11 % of the guest samples - hand native since 2026-11-13 (sa2_hot_guest.cpp, hot/wwe2k14_math.h)
+# 82C32BC0 0.84 % of the guest samples - hand native since 2026-11-13 (sa2_hot_guest.cpp, hot/wwe2k14_math.h)
 82C32CF8 0.82 % of the guest samples
 82C3AEA0 0.79 % of the guest samples
 82C40B58 0.63 % of the guest samples
@@ -49,7 +49,7 @@
 82261340 main and workers
 82C01FE0 main
 82BDED40 main
-825D0618 main and skinning
+# 825D0618 main and skinning - hand native since 2026-11-13 (sa2_hot_guest.cpp, hot/wwe2k14_math.h)
 827ED278 main
 82BD30E8 main and workers
 827F70D0 main
@@ -60,7 +60,7 @@
 82C24128 main
 # the Direct3D thread's game code
 # 82BB53D0 d3d thread: the command interpreter; its copy was slower (106 calls), and wwe2k14_cmd_census hooks it
-82BB5BE8 d3d thread
+# 82BB5BE8 d3d thread: the playback loop; replaced 2026-11-13 by the native player (src/wwe2k14_native_cmdplay.cpp)
 82C25E68 d3d thread
 82CAEA30 d3d thread
 82BB2348 d3d thread
@@ -132,3 +132,31 @@
 823A4FB8 worker
 82626FE8 worker
 8262B2F0 worker
+# 2026-11-21: Bink 2 movie decode (BinkDoFrame on the game thread; movie audio is decoded in it, so a slow decode
+# starves the movie's sound). Ranked by the main thread's samples in a PC profile of season movie 0401 (~18 % of it).
+835AF040 bink decode 4.2 %
+835B4540 bink decode 3.2 %
+835B06D0 bink decode 1.9 %
+835AFC28 bink decode 1.4 %
+835B05B8 bink decode 1.3 %
+835A92A8 bink decode 1.3 %
+835A1030 bink decode 0.9 %
+835B0388 bink decode 0.6 %
+835A9728 bink decode 0.6 %
+835AE510 bink decode 0.4 %
+835A0748 bink decode 0.3 %
+8359E328 bink decode 0.3 %
+835AD638 bink decode 0.2 %
+835AECD0 bink decode 0.2 %
+8359B210 bink decode 0.2 %
+835A6170 bink decode 0.2 %
+835ADEB8 bink decode 0.2 %
+8359C848 bink decode 0.1 %
+835A82E0 bink decode 0.1 %
+835984A0 bink decode 0.1 %
+835A4A40 bink decode 0.1 %
+835ABFE8 bink decode 0.1 %
+835B8AF8 bink decode 0.1 %
+835B9470 bink decode 0.1 %
+8359E1D8 bink decode 0.1 %
+835A8DB8 bink decode 0.1 %

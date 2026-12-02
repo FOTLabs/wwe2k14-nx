@@ -3,6 +3,7 @@
  */
 #include <unordered_set>
 #include "renut_engine/gpu/render/textures.h"
+#include "wwe2k14_stage_prof.h"  // wwe2k14 (2026-11-14): wwe2k14_spike_ms counters
 
 #include <algorithm>
 #include <bit>
@@ -510,6 +511,7 @@ bool Upload(HostTexture &t, const TextureFetch &fetch, bool defer_read) {
   auto &s = State();
   plume::RenderCommandList *cmd = s.command_list;
   static const uint32_t kProfileLabel = gpu_profile::Label("texture uploads");
+  ::wwe2k14::stageprof::SpikeCount(::wwe2k14::stageprof::kSpTexUpload);  // wwe2k14 (2026-11-14): wwe2k14_spike_ms
   gpu_profile::Mark(s, kProfileLabel);
   cmd->barriers(plume::RenderBarrierStage::COPY,
                 plume::RenderTextureBarrier(t.texture.get(), plume::RenderTextureLayout::COPY_DEST));
@@ -627,6 +629,7 @@ bool Create(HostTexture &t, const TextureFetch &fetch, bool render_target,
             plume::RenderFormat rt_format, bool swap_red_blue = false, RenderScale scale = {},
             bool host_levels = false) {
   ++g_texture_epoch;  // banjo-nx (CPU proposal 2)
+  ::wwe2k14::stageprof::SpikeCount(::wwe2k14::stageprof::kSpTexCreated);  // wwe2k14 (2026-11-14): wwe2k14_spike_ms
   u32 width, height, depth;
   fetch.Size(width, height, depth);
   t.dimension = HostDimension(fetch);
@@ -712,6 +715,23 @@ bool Create(HostTexture &t, const TextureFetch &fetch, bool render_target,
   t.view = t.texture->createTextureView(view_desc);
   if (!t.view)
     return false;
+  // wwe2k14 (2026-11-16, console90: Bobby Heenan's model drawn dark red with light squiggles, short on green, Switch
+  // only): each texture kind (guest format, swizzle, endian, tiling, signedness, dimension) the first time it is made,
+  // so a model's odd format shows in the log. Not render targets; at most 256 lines a run.
+  if (!render_target) {
+    static std::mutex kinds_mutex;
+    static std::unordered_set<uint32_t> kinds;
+    const uint32_t kind = uint32_t(fetch.Format()) | (fetch.Swizzle() << 6) | (fetch.Endian() << 18) |
+                          (uint32_t(fetch.Tiled()) << 20) | (uint32_t(AllSigned(fetch)) << 21) |
+                          (uint32_t(t.dimension) << 22) | (uint32_t(fetch.PackedMips()) << 24);
+    std::lock_guard<std::mutex> lock(kinds_mutex);
+    if (kinds.size() < 256 && kinds.insert(kind).second)
+      RGPU_INFO("[texkind] new: format {} host {} {}x{}x{} levels {} swizzle {:o} endian {} tiled {} signed {} dim {} "
+                "packed mips {} va {:08X}",
+                int(fetch.Format()), int(format), t.width, t.height, t.depth, t.mip_levels, fetch.Swizzle(),
+                fetch.Endian(), int(fetch.Tiled()), int(AllSigned(fetch)), int(t.dimension), int(fetch.PackedMips()),
+                t.guest_va);
+  }
   t.layout = plume::RenderTextureLayout::UNKNOWN;
   t.slot = Video::AllocateTextureSlotLocked();
   if (t.slot == kInvalidDescriptor)
@@ -2159,5 +2179,88 @@ uint32_t SamplerSlotUncached(const TextureFetch &fetch, RenderScale lod_scale) {
 }
 
 } // namespace
+
+// wwe2k14 (2026-11-20, wwe2k14_frame_capture; textures.h): the cache's view of a bindless slot, for the frame capture.
+namespace {
+bool FillCaptureInfo(const HostTexture &t, u32 key, u32 how, CaptureTextureInfo &out) {
+  out.found = how;
+  out.key_va = key;
+  out.guest_va = t.guest_va;
+  std::memcpy(out.desc, t.desc, sizeof(out.desc));
+  out.guest_format = u32(t.guest_format);
+  out.width = t.width;
+  out.height = t.height;
+  out.depth = t.depth;
+  out.mip_levels = t.mip_levels;
+  out.host_format = u32(t.host_format);
+  out.flags = (t.uploaded ? 1u : 0u) | (t.gpu_written ? 2u : 0u) | (t.render_target ? 4u : 0u) |
+              (t.dynamic ? 8u : 0u) | (t.lock_driven ? 16u : 0u) | (t.sample_known ? 32u : 0u) |
+              (t.stacked ? 64u : 0u) | (t.handed_from || t.held_current ? 128u : 0u) |
+              (t.colour_from || t.colour_current ? 256u : 0u) | (t.words ? 512u : 0u);
+  out.content_hash = t.content_hash;
+  out.last_hash = t.last_hash;
+  out.checked_frame = t.checked_frame;
+  out.used_frame = t.used_frame;
+  out.scale_code = t.scale.code;
+  for (u32 i = 0; i < 2; ++i) {
+    out.sample_pages[i] = t.sample_pages[i];
+    out.sample_sizes[i] = t.sample_sizes[i];
+  }
+  // The guest bytes now, hashed as the content check would (a tiled texture's SampleHash, a linear one's ContentHash):
+  // a texture whose hash now differs from content_hash was not uploaded again after its memory changed.
+  out.fresh_hash = 0;
+  out.fresh_full_hash = 0;
+  if (!t.gpu_written && t.sample_known) {
+    TextureFetch f;
+    std::memcpy(f.dword, t.desc, sizeof(f.dword));
+    HostTexture &m = const_cast<HostTexture &>(t);  // SampleHash/ContentHash only read (sample_known: no extent work)
+    out.fresh_hash = f.Tiled() ? SampleHash(f, m) : ContentHash(f, m);
+    out.fresh_full_hash = ContentHash(f, m);
+  }
+  return true;
+}
+} // namespace
+
+bool CaptureTextureBySlotLocked(uint32_t index, CaptureTextureInfo &out) {
+  out = CaptureTextureInfo{};
+  const uint32_t slot = index & ((1u << kResolutionScaleShift) - 1u);
+  out.slot = slot;
+  for (const auto &[va, tp] : g_textures) {
+    if (!tp)
+      continue;
+    const HostTexture &t = *tp;
+    if (t.slot == slot)
+      return FillCaptureInfo(t, va, 1, out);
+    if (t.level0_slot == slot)
+      return FillCaptureInfo(t, va, 2, out);
+    for (const auto &v : t.swizzle_views)
+      if (v.slot == slot) {
+        out.view_swizzle = v.swizzle;
+        return FillCaptureInfo(t, va, 3, out);
+      }
+    for (const auto &v : t.words_views)
+      if (v.slot == slot)
+        return FillCaptureInfo(t, va, 4, out);
+  }
+  return false;
+}
+
+bool CaptureTextureByVaLocked(u32 texture_va, CaptureTextureInfo &out) {
+  out = CaptureTextureInfo{};
+  const auto it = g_textures.find(texture_va);
+  if (it == g_textures.end() || !it->second)
+    return false;
+  out.slot = it->second->slot;
+  return FillCaptureInfo(*it->second, texture_va, 5, out);
+}
+
+bool CaptureTextureByPageLocked(u32 base_page, CaptureTextureInfo &out) {
+  out = CaptureTextureInfo{};
+  const auto it = g_resolve_targets.find(base_page);
+  if (it == g_resolve_targets.end() || !it->second)
+    return false;
+  out.slot = it->second->slot;
+  return FillCaptureInfo(*it->second, it->second->guest_va, 6, out);
+}
 
 } // namespace renut::gpu

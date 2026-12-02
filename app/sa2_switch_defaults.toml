@@ -4,10 +4,30 @@
 
 license_mask = 1
 
-# A test build ends itself: 5 minutes at most, or 2 minutes without a draw. 0 turns each off.
-wwe2k14_watch_exit_s = 300
-wwe2k14_watch_no_draw_exit_s = 120
-wwe2k14_watch_dump_s = 15
+# Release defaults: no timed exits, periodic diagnostics, captures or log-file writes.
+wwe2k14_watch_exit_s = 0
+wwe2k14_watch_no_draw_exit_s = 0
+wwe2k14_watch_dump_s = 0
+log_level = "critical"
+log_to_file = false
+log_flush_interval = 0
+switch_profile_stacks = false
+switch_profile_report = false
+sa2_enhancements_report_s = 0
+renut_memory_report = 0.0
+renut_gpu_profile = 0.0
+banjo_renut_stats = false
+wwe2k14_stage_prof = 0
+wwe2k14_spike_ms = 0
+wwe2k14_cut_draws = 0
+wwe2k14_render_item_counts = false
+wwe2k14_lean_timing = true
+wwe2k14_bink_decode_stats = false
+wwe2k14_bink_trace = false
+wwe2k14_asset_trace = false
+wwe2k14_frame_capture_max = 0
+wwe2k14_tex_dump_dds = 0
+wwe2k14_prompt_dump = 0
 
 # Renut's renderer on deko3d. The NRO has no Vulkan driver (build_switch.ps1 -NoNvk).
 sa2_renderer = "renut"

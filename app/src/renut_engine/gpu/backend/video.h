@@ -279,6 +279,9 @@ public:
   // and banjo_deko3d_latency_trim's 10 s report line (empty when off).
   static void NotePresentingSwap(uint64_t swap);
   static std::string LatencyTrimReport();
+  // wwe2k14 (2026-11-15, wwe2k14_kick_lean): the kicks' clause for the 10 s [latency] line ("; kicks ..."; empty when
+  // the key is off). Atomics: any thread.
+  static std::string KickLeanReport();
   // banjo-nx (2026-10-19, latency batch 3, renut_engine/display_sync.cpp): the guest presents so far, and whether the
   // GPU has finished the frame of the 'index'-th (1-based): 1 yes, 0 not yet, -1 unknown (no such present, or a back
   // end without fence copies). Any thread; PresentDone never waits.
@@ -304,6 +307,9 @@ public:
 
   // Opens the current frame's command list if it is not open yet.
   static bool EnsureCommandListLocked();
+  // Synchronize a GPU-written RGBA8 texture with its guest storage for a CPU lock.
+  // Render thread, State().mutex held; false also means no GPU-written copy exists.
+  static bool ReadbackTextureToGuestLocked(uint32_t texture_va, uint32_t level);
   // banjo-nx (2026-10-19, banjo_deko3d_kick_submit / banjo_deko3d_ring_cleaner): the game kicked its ring and its
   // fills are done (QueueKickFlush): the upload ring written so far goes to the cleaner, the list ended at the last
   // kick to the GPU, and the open list ends here when it holds enough draws. And a draw recorded into the open list.
@@ -311,6 +317,8 @@ public:
   static void NoteDrawLocked();
   // wwe2k14 (2026-11-07, wwe2k14_draw_kick): the open command list's draws so far.
   static uint32_t ListDrawsLocked();
+  // wwe2k14 (2026-11-13, wwe2k14_draw_kick_first): the kick lists the current frame has ended so far (0: its first).
+  static uint32_t KickListsUsedLocked();
   static plume::RenderCommandList *CommandListLocked();
   static UploadRing &UploadsLocked();
 

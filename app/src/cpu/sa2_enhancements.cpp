@@ -14,10 +14,12 @@
 #include <rex/platform.h>
 #include <rex/sys_counters.h>
 
+#if REX_PLATFORM_SWITCH
 // Ports 146 / 192: release counts kept by sdk/src/core/threading_posix.cpp.
 namespace rex::thread {
 extern std::atomic<uint64_t> g_mutant_releases, g_mutant_releases_woke, g_semaphore_releases;
 }
+#endif
 
 #ifndef SA2_BUILD_FLAVOR
 #define SA2_BUILD_FLAVOR "classic codegen"
@@ -79,6 +81,8 @@ volatile unsigned long long g_rex_flush_flow_checked = 0;  // a plain lossy coun
 // rex/ppc/diet_ops.h, REX_DIET_CENSUS_ON: executions of the any-mode float helpers in the game code (conversions,
 // compares, arithmetic, cold paths). Plain lossy counts too.
 volatile unsigned long long g_rex_diet_census[6] = {};
+// rex/ppc/diet_ops.h REX_NX_CENSUS: what each near-exact switch would change (renut-ultimate port 140).
+volatile unsigned long long g_rex_nx_census[64] = {};
 }
 namespace {
 std::atomic<uint64_t> g_flush_flow_mismatches{0};
@@ -264,6 +268,7 @@ void StartReport() {
         if (e->amount_unit) line += fmt::format(" ({} {})", da, e->amount_unit);
       }
       if (!line.empty()) REXLOG_INFO("[enh] uses in the last {} s:{}", seconds, line);
+#if REX_PLATFORM_SWITCH  // the counters are in threading_posix.cpp (not the Windows build)
       {
         // Ports 146 / 192: guest mutant and semaphore releases (sdk/src/core/threading_posix.cpp).
         static uint64_t last_mut = 0, last_woke = 0, last_sem = 0;
@@ -275,6 +280,7 @@ void StartReport() {
                     double(sem - last_sem) / seconds);
         last_mut = mut; last_woke = woke; last_sem = sem;
       }
+#endif
       const uint64_t checks = g_verify_checks.load(std::memory_order_relaxed);
       const uint64_t differences = g_verify_differences.load(std::memory_order_relaxed);
       if (checks || differences)
@@ -298,6 +304,13 @@ void StartReport() {
       if (REXCVAR_GET(sa2_diag_runtime_census)) {
         // sa2_diag_runtime_census: the SDK's counters (rex/sys_counters.h), as calls per second.
         using namespace rex::syscount;
+        // Near-exact census (renut-ultimate port 140): cumulative counts of what each switch would change. A switch
+        // is a candidate only while its count stays 0 over whole gameplay sessions.
+        REXLOG_INFO("[census] near-exact (cumulative): #1 signalling NaNs through float copies {}, #2 NaNs into "
+                    "float-to-integer {}, #17 signed divisions by zero {}, INT_MIN / -1 {}, unsigned divisions by "
+                    "zero {}, #41 float compares with a NaN {}, #5 compares copying XER[SO] = 1 {}",
+                    g_rex_nx_census[0], g_rex_nx_census[1], g_rex_nx_census[2], g_rex_nx_census[3],
+                    g_rex_nx_census[4], g_rex_nx_census[5], g_rex_nx_census[11]);
         static uint64_t last[kCensusCount] = {};
         const auto per_s = [&](unsigned id) {
           const uint64_t now = CensusRead(id);

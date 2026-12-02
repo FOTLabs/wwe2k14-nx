@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; connect-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'">
+<meta name="description" content="Make the wwe2k14-nx Switch folder from your own WWE 2K14 Xbox 360 disc, in your browser.">
+<title>wwe2k14-nx Installer</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<main>
+<header>
+  <p class="eyebrow">Unofficial Nintendo Switch port</p>
+  <h1>WWE 2K14 <span>NX</span></h1>
+  <p class="intro">Make the Switch folder from your own Xbox 360 disc. Everything happens here, in your browser: your game files are read on this computer and never uploaded.</p>
+</header>
+
+<section>
+  <h2><span class="step">01</span> Choose your game</h2>
+  <div class="choices">
+    <label><input type="radio" name="source" id="source-iso" checked> Disc image (.iso)</label>
+    <label><input type="radio" name="source" id="source-folder"> Extracted folder</label>
+    <label><input type="radio" name="source" id="source-update"> Update only</label>
+  </div>
+  <div id="iso-choice"><label class="file" for="iso">Select your WWE 2K14 disc image<input id="iso" type="file" accept=".iso"></label></div>
+  <div id="folder-choice" hidden><label class="file" for="folder">Select the folder that holds default.xex<input id="folder" type="file" webkitdirectory multiple></label></div>
+  <p id="update-choice" class="hint" hidden>Already installed? This writes only the new NRO and, if missing, the settings file. Pick the card (or its <code>switch/wwe2k14-nx</code> folder) in step 02; your <code>game_root</code>, saves and settings stay as they are.</p>
+  <p class="hint">You need your own copy of WWE 2K14 for the Xbox 360 (the USA/Europe disc). A rip of your disc as an .iso works, or its files extracted to a folder.</p>
+</section>
+
+<section>
+  <h2><span class="step">02</span> Write it</h2>
+  <div class="choices">
+    <label><input type="radio" name="output" id="output-folder" checked> Straight to the microSD card</label>
+    <label><input type="radio" name="output" id="output-zip"> As a ZIP (about 8.5 GB)</label>
+  </div>
+  <button id="create" type="button">Create <span aria-hidden="true">→</span></button>
+  <p id="status" role="status" aria-live="polite">Ready. Use Chrome or Edge on a computer.</p>
+  <p class="hint">For the card, pick its root folder when asked and allow editing. A stopped copy can be run again: files that are already complete are skipped.</p>
+</section>
+
+<section>
+  <h2><span class="step">03</span> Play</h2>
+  <ol>
+    <li>The card now holds <code>switch/wwe2k14-nx/</code> with <code>wwe2k14-nx.nro</code>, <code>sa2.toml</code> and <code>game_root</code>. If you made a ZIP, extract it to the root of the card first.</li>
+    <li>Launch through a title override (hold R while starting a game) so the port gets full memory. The album applet does not have enough.</li>
+    <li>The first boot builds caches and takes longer.</li>
+  </ol>
+</section>
+
+<footer>
+  <p><a href="https://github.com/FOTLabs/wwe2k14-nx">Source code</a> <span aria-hidden="true">·</span> <a href="https://github.com/FOTLabs/wwe2k14-nx/releases">Releases</a> <span aria-hidden="true">·</span> <a href="THIRD_PARTY_NOTICES.md">Credits &amp; licenses</a></p>
+  <p>Unofficial fan project, not affiliated with or endorsed by World Wrestling Entertainment, Take-Two Interactive / 2K, Yuke's, Nintendo or Microsoft. WWE and WWE 2K14 are trademarks of World Wrestling Entertainment, LLC; all trademarks belong to their owners. No game files are hosted or downloaded here: you provide your own game. Running homebrew needs custom firmware; use it at your own risk. GPL-3.0, no warranty.</p>
+</footer>
+</main>
+<script type="module" src="app.js"></script>
+</body>
+</html>

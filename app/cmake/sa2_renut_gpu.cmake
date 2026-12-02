@@ -148,3 +148,13 @@ endif()
 # The game's hooks into it (src/me, src/cpu: sa2_renut_yield.h) and the app's wiring (sa2_app.h).
 target_link_libraries(sa2 PRIVATE sa2_renut_gpu)
 target_compile_definitions(sa2 PRIVATE SA2_RENUT_RENDERER=1)
+
+# renut-ultimate ports 242/248: the render-owned draw/replay code only.
+# Keep guards in shared tuning/queue files: WWE also calls them from producer threads.
+option(WWE2K14_LEAN_RENDER_STATICS "Remove static-init guards in render-owned draw/replay files" ON)
+if(REXGLUE_PLATFORM_SWITCH AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND WWE2K14_LEAN_RENDER_STATICS)
+    set_property(SOURCE
+        "${CMAKE_SOURCE_DIR}/src/renut_engine/gpu/render/draw.cpp"
+        "${CMAKE_SOURCE_DIR}/src/renut_engine/gpu/guest/command_buffers.cpp"
+        TARGET_DIRECTORY sa2_renut_gpu APPEND PROPERTY COMPILE_OPTIONS "-fno-threadsafe-statics")
+endif()

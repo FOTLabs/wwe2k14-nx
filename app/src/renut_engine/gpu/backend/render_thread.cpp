@@ -58,6 +58,20 @@ REXCVAR_DEFINE_BOOL(sa2_renut_lockfree_queue, true, "SA2/Renderer",
                     "thread took back (two lock round trips a draw on two cores, and the wake decision under the lock). "
                     "Same order, same wakes. Off: the mutex and the vector")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// wwe2k14 (2026-11-13): ItemKind (render_thread.h); counted in Run's loops, reported by LateInputReport.
+REXCVAR_DEFINE_BOOL(wwe2k14_render_item_counts, false, "WWE2K14",
+                    "Diagnostics: the render thread counts the items it runs by kind (draw, clear, resolve, frame, "
+                    "fence or callback marker, other locked, other unlocked) and the 10 s [latency] line reports them "
+                    "a second. One plain increment an item on the render thread. Off: not counted")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// wwe2k14 (2026-11-15, side-session note i-queue-kick): RunRing's lock runs.
+REXCVAR_DEFINE_BOOL(wwe2k14_queue_batch, false, "WWE2K14",
+                    "Renut's render thread (with sa2_renut_lockfree_queue): consecutive published items that run with "
+                    "the renderer's lock take it once for the run (at most 32 items; given up before an item that runs "
+                    "without it and whenever the next item is not yet queued) instead of once each, and their slots go "
+                    "back to the ring after the lock is given up. Same items, same order, same work. Counts on the "
+                    "10 s [latency] line. Off: the lock once an item, as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
 #if defined(_WIN32)
 #ifndef NOMINMAX
@@ -79,7 +93,28 @@ struct Item {
   std::function<void()> work;
   bool locked = true;  // run with State().mutex held
   const void *prefetch[2] = {};  // sa2-nx (2026-10-20, sa2_renut_prefetch_next): fetched while the item before runs
+  ItemKind kind = ItemKind::kOther;  // wwe2k14 (2026-11-13, wwe2k14_render_item_counts)
 };
+
+// wwe2k14 (2026-11-13, wwe2k14_render_item_counts): the items the render thread ran, by kind. Only the render thread
+// writes them (Run's loops; not items run inline on another thread), so an increment is a load and a store (relaxed
+// atomics, which on AArch64 are plain ldr/str: no exclusive pair); the report's thread only reads them.
+bool g_count_items = false;  // latched by the render thread in Run, read only there
+std::atomic<uint64_t> g_item_counts[size_t(ItemKind::kCount)] = {};
+uint64_t g_item_counts_reported[size_t(ItemKind::kCount)] = {};  // the report's thread
+inline void CountItem(const Item &item) {
+  if (!g_count_items)
+    return;
+  std::atomic<uint64_t> &n = g_item_counts[size_t(item.kind)];
+  n.store(n.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+}
+
+// wwe2k14 (2026-11-15, wwe2k14_queue_batch): the render thread's counts (written only there, as g_item_counts): lock
+// runs taken, locked items run inside them, ring batches (a wake or a pass over published items, RunRing's outer loop).
+std::atomic<uint64_t> g_qb_runs{0}, g_qb_items{0}, g_qb_batches{0};
+inline void Bump(std::atomic<uint64_t> &n, uint64_t by = 1) {
+  n.store(n.load(std::memory_order_relaxed) + by, std::memory_order_relaxed);
+}
 
 // sa2-nx (2026-10-20, sa2_renut_prefetch_next): the next item's data into the cache (its first lines).
 inline void PrefetchItem(const Item &item) {
@@ -171,6 +206,10 @@ uint64_t g_items_queued = 0;
 uint64_t g_items_done = 0;
 uint64_t g_frames_queued = 0;
 uint64_t g_frames_done = 0;
+// wwe2k14 (2026-11-15, wwe2k14_swap_wait_late): frame items past their guest reads (FrameReadsDone, else their end),
+// and the running frame item's call not yet made (the thread running items).
+uint64_t g_frames_read = 0;
+bool g_frame_reads_pending = false;
 uint64_t g_fences_done = 0;  // fence completions written, plus callbacks reached
 uint64_t g_callbacks_reached = 0;
 uint64_t g_callbacks_run = 0;
@@ -212,9 +251,78 @@ void Execute(Item &item) {
 // seen by that last look, and one that read it true takes g_mutex before it notifies, so it cannot notify between the
 // look and the wait.
 constexpr size_t kRingRun = 256;
+
+// wwe2k14 (2026-11-15, wwe2k14_queue_batch; side-session note i-queue-kick): RunRing's inner loop with the renderer's
+// lock taken once for a run of consecutive published locked items. Each item had taken and given back State().mutex
+// (a newlib/libnx call pair, about 2.5 % of the render thread with the lock's other users in the console80 profile).
+// The run ends (the lock is given up) after kHoldItems items, before an item that runs without the lock, and when the
+// next item is not yet published, so the lock is never held while the thread waits for work or runs an unlocked item
+// (Video::Present, the destroy functions take it themselves), and another thread that wants it (the UI thread's
+// try_lock, SetGuestDevice, BeginShutdown, the memory report) waits at most one run (~32 draws, ~0.2 ms). No locked
+// item waits for a thread that takes State().mutex (the ring cleaner, the record worker, the pipeline prebuild worker
+// and the GPU fences do not take it), which per-item locking relied on as well. The closures of a run are destroyed
+// and their slots given back after the lock is given up (a closure's destructor never runs under a lock it did not
+// run under before); the slots go back at most kHoldItems items later, in a 16,384-slot ring. Items run in the same
+// order with the same work.
+constexpr size_t kHoldItems = 32;
+// The slots [from, to) back to the ring, their closures destroyed first; then g_dequeue (RunRing's reads).
+inline void GiveBack(uint64_t from, uint64_t to) {
+  for (uint64_t p = from; p < to; ++p) {
+    RingSlot &slot = g_ring[p & (kRingSlots - 1)];
+    slot.item.work = nullptr;
+    slot.seq.store(p + kRingSlots, std::memory_order_release);
+  }
+  g_dequeue.store(to, std::memory_order_relaxed);
+}
+void RunBatchHeld(uint64_t &pos, size_t &n, bool prefetch, bool batch_clock, Clock::time_point &item_start) {
+  std::unique_lock<std::mutex> held(State().mutex, std::defer_lock);
+  uint64_t owed = pos;  // the first slot not yet given back
+  size_t run = 0;       // items of the current lock run
+  do {
+    RingSlot &slot = g_ring[pos & (kRingSlots - 1)];
+    if (prefetch && RingReady(pos + 1))
+      PrefetchItem(g_ring[(pos + 1) & (kRingSlots - 1)].item);
+    if (!batch_clock)
+      g_item_start = item_start;
+    CountItem(slot.item);  // wwe2k14 (2026-11-13, wwe2k14_render_item_counts)
+    if (slot.item.locked) {
+      if (!held.owns_lock()) {
+        held.lock();
+        run = 0;
+        Bump(g_qb_runs);
+      }
+      ++run;
+      Bump(g_qb_items);
+    }
+    // An unlocked item never finds the lock held: the item before it ended the run (below).
+    slot.item.work();
+    ++pos;
+    ++n;
+    if (!batch_clock) {
+      const Clock::time_point end = Clock::now();
+      g_busy += end - item_start;
+      item_start = end;
+    }
+    // The run goes on only into a published locked item, within kHoldItems and this batch's kRingRun.
+    bool end_run = true;
+    if (held.owns_lock() && run < kHoldItems && n < kRingRun && RingReady(pos))
+      end_run = !g_ring[pos & (kRingSlots - 1)].item.locked;
+    if (end_run) {
+      if (held.owns_lock())
+        held.unlock();
+      GiveBack(owed, pos);
+      owed = pos;
+    }
+  } while (n < kRingRun && RingReady(pos));
+  if (held.owns_lock())  // (not expected: the last item ends its run above)
+    held.unlock();
+  GiveBack(owed, pos);
+}
+
 void RunRing() {
   static const bool batch_clock = REXCVAR_GET(sa2_renut_batch_clock);
   static const bool prefetch = REXCVAR_GET(sa2_renut_prefetch_next);
+  static const bool queue_batch = REXCVAR_GET(wwe2k14_queue_batch);  // wwe2k14 (2026-11-15)
   uint64_t pos = g_dequeue.load(std::memory_order_relaxed);
   for (;;) {
     if (!RingReady(pos)) {
@@ -245,12 +353,16 @@ void RunRing() {
       g_item_start = start;
     size_t n = 0;
     Clock::time_point item_start = start;
-    do {
+    if (queue_batch) {  // wwe2k14 (2026-11-15, wwe2k14_queue_batch)
+      Bump(g_qb_batches);
+      RunBatchHeld(pos, n, prefetch, batch_clock, item_start);
+    } else do {
       RingSlot &slot = g_ring[pos & (kRingSlots - 1)];
       if (prefetch && RingReady(pos + 1))
         PrefetchItem(g_ring[(pos + 1) & (kRingSlots - 1)].item);
       if (!batch_clock)
         g_item_start = item_start;
+      CountItem(slot.item);  // wwe2k14 (2026-11-13, wwe2k14_render_item_counts)
       Execute(slot.item);
       slot.item.work = nullptr;  // the closure's captures go now, as the batch's cleared vector freed them
       slot.seq.store(pos + kRingSlots, std::memory_order_release);
@@ -293,6 +405,7 @@ void Run() {
 #endif
   banjo::renut_gpu::OnRenderThreadStart();  // banjo-nx: its core and priority on the Switch
   t_render_thread = true;
+  g_count_items = REXCVAR_GET(wwe2k14_render_item_counts);  // wwe2k14 (2026-11-13): this thread's only
   if (LockfreeOn()) {
     RunRing();
     return;
@@ -329,12 +442,14 @@ void Run() {
       for (size_t i = 0; i < n; ++i) {
         if (prefetch && i + 1 < n)
           PrefetchItem(batch[i + 1]);
+        CountItem(batch[i]);  // wwe2k14 (2026-11-13, wwe2k14_render_item_counts)
         Execute(batch[i]);
       }
       g_busy += Clock::now() - start;
     } else {
       for (Item &item : batch) {
         g_item_start = start;
+        CountItem(item);  // wwe2k14 (2026-11-13, wwe2k14_render_item_counts)
         Execute(item);
         const Clock::time_point end = Clock::now();
         g_busy += end - start;
@@ -465,10 +580,10 @@ thread_local bool t_inline_running = false;
 thread_local std::vector<Item> t_inline_after;
 
 void Push(std::function<void()> work, bool locked, const void *prefetch0 = nullptr,
-          const void *prefetch1 = nullptr, bool draw = false) {
+          const void *prefetch1 = nullptr, bool draw = false, ItemKind kind = ItemKind::kOther) {
   Start();
   if (InlineOn()) {  // wwe2k14_render_inline
-    Item item{std::move(work), locked, {prefetch0, prefetch1}};
+    Item item{std::move(work), locked, {prefetch0, prefetch1}, kind};
     if (t_inline_running) {
       t_inline_after.push_back(std::move(item));
       return;
@@ -484,7 +599,7 @@ void Push(std::function<void()> work, bool locked, const void *prefetch0 = nullp
     return;
   }
   if (LockfreeOn()) {  // sa2-nx (sa2_renut_lockfree_queue)
-    Item item{std::move(work), locked, {prefetch0, prefetch1}};
+    Item item{std::move(work), locked, {prefetch0, prefetch1}, kind};
     if (g_accepting.load(std::memory_order_acquire) && PushRing(std::move(item), draw))
       return;
     // Stopping, or the render thread's own item in a full ring: run here, as a push while stopping did.
@@ -495,7 +610,7 @@ void Push(std::function<void()> work, bool locked, const void *prefetch0 = nullp
     std::unique_lock lock(g_mutex);
     // (Work queued by the render thread's own work runs after it.)
     if (g_running && !g_stopping) {
-      g_queue.push_back({std::move(work), locked, {prefetch0, prefetch1}});
+      g_queue.push_back({std::move(work), locked, {prefetch0, prefetch1}, kind});
       ++g_items_queued;
       // sa2-nx (sa2_renut_wake_batch): a draw wakes a sleeping render thread once enough are queued.
       const bool wake = (g_render_waiting && (!draw || g_queue.size() >= WakeBatch())) ||
@@ -507,7 +622,7 @@ void Push(std::function<void()> work, bool locked, const void *prefetch0 = nullp
     }
   }
   // Shutting down: nothing takes work any more, so run it here.
-  Item item{std::move(work), locked, {}};
+  Item item{std::move(work), locked, {}, kind};
   Execute(item);
 }
 
@@ -518,15 +633,26 @@ void Queue(std::function<void()> work) {
 }
 
 void QueueUnlocked(std::function<void()> work) {
-  Push(std::move(work), false);
+  Push(std::move(work), false, nullptr, nullptr, false, ItemKind::kOtherUnlocked);
 }
 
 void QueuePrefetched(const void *prefetch0, const void *prefetch1, std::function<void()> work) {
-  Push(std::move(work), true, prefetch0, prefetch1, true);  // sa2-nx: the game's draws (sa2_renut_wake_batch)
+  // sa2-nx: the game's draws (sa2_renut_wake_batch)
+  Push(std::move(work), true, prefetch0, prefetch1, true, ItemKind::kDraw);
 }
 
+void QueueKind(ItemKind kind, std::function<void()> work) {  // wwe2k14 (2026-11-13, wwe2k14_render_item_counts)
+  Push(std::move(work), true, nullptr, nullptr, false, kind);
+}
+
+namespace {
+void QueueUnlockedKind(ItemKind kind, std::function<void()> work) {  // wwe2k14 (2026-11-13)
+  Push(std::move(work), false, nullptr, nullptr, false, kind);
+}
+}  // namespace
+
 void QueueFenceCompletion(u32 completion_va, u32 fence, uint64_t after_callback) {
-  QueueUnlocked([completion_va, fence, after_callback] {
+  QueueUnlockedKind(ItemKind::kFence, [completion_va, fence, after_callback] {
     bool wake;
     {
       std::lock_guard lock(g_mutex);
@@ -543,7 +669,7 @@ void QueueFenceCompletion(u32 completion_va, u32 fence, uint64_t after_callback)
 }
 
 void QueueCallbackMarker(uint64_t seq) {
-  QueueUnlocked([seq] {
+  QueueUnlockedKind(ItemKind::kFence, [seq] {
     bool wake;
     {
       std::lock_guard lock(g_mutex);
@@ -650,50 +776,93 @@ void InstallLateInput() {
 std::string LateInputReport() {
   const uint64_t frames = g_delay_frames.exchange(0, std::memory_order_relaxed);
   const uint64_t total = g_delay_total_us.exchange(0, std::memory_order_relaxed);
-  return frames ? fmt::format("late input: the first controller read of a frame delayed {:.1f} ms on average ({} "
-                              "frames)",
-                              double(total) / 1000.0 / double(frames), frames)
-                : std::string("late input: no delay");
-}
-
-uint64_t QueueFrame(std::function<void()> work) {
-  {
-    std::lock_guard lock(g_mutex);
-    ++g_frames_queued;
+  std::string line = frames ? fmt::format("late input: the first controller read of a frame delayed {:.1f} ms on "
+                                          "average ({} frames)",
+                                          double(total) / 1000.0 / double(frames), frames)
+                            : std::string("late input: no delay");
+  // wwe2k14 (2026-11-13, wwe2k14_render_item_counts): the render thread's items a second since the last report.
+  static const bool counts = REXCVAR_GET(wwe2k14_render_item_counts);
+  if (counts) {
+    static Clock::time_point last{};  // none before the first report: its rates are taken over 10 s
+    const Clock::time_point now = Clock::now();
+    const double seconds =
+        last == Clock::time_point{} ? 10.0 : std::max(1e-3, std::chrono::duration<double>(now - last).count());
+    last = now;
+    uint64_t d[size_t(ItemKind::kCount)];
+    for (size_t i = 0; i < size_t(ItemKind::kCount); ++i) {
+      const uint64_t v = g_item_counts[i].load(std::memory_order_relaxed);
+      d[i] = v - g_item_counts_reported[i];
+      g_item_counts_reported[i] = v;
+    }
+    const auto rate = [&](ItemKind k) { return double(d[size_t(k)]) / seconds; };
+    line += fmt::format("; render items a second (wwe2k14_render_item_counts): draw {:.0f}, clear {:.0f}, resolve "
+                        "{:.0f}, frame {:.1f}, fence/marker {:.0f}, other locked {:.0f}, other unlocked {:.0f}",
+                        rate(ItemKind::kDraw), rate(ItemKind::kClear), rate(ItemKind::kResolve),
+                        rate(ItemKind::kFrame), rate(ItemKind::kFence), rate(ItemKind::kOther),
+                        rate(ItemKind::kOtherUnlocked));
   }
-  QueueUnlocked([work = std::move(work)] {
-    ::renut::gpu::drawprof::Mark(::renut::gpu::drawprof::kPresent);  // wwe2k14_draw_prof
-    work();
-    ::renut::gpu::drawprof::Mark(::renut::gpu::drawprof::kOutside);
-    // The frame's work includes this item's (the present); Run adds the whole
-    // item afterwards, so what is left of it counts to the next frame.
-    const Clock::duration so_far = Clock::now() - g_item_start;
-    const double busy_ms =
-        std::chrono::duration<double, std::milli>(g_busy + so_far - g_waited).count();
-    g_busy = -so_far;
-    g_waited = {};
-    frame_stats::OnRenderThreadFrame(busy_ms);
-    bool wake;
+  // wwe2k14 (2026-11-15, wwe2k14_queue_batch): lock runs and ring batches since the last report, per frame done.
+  static const bool queue_batch = REXCVAR_GET(wwe2k14_queue_batch);
+  if (queue_batch) {
+    static uint64_t last_runs = 0, last_items = 0, last_batches = 0, last_frames = 0;
+    const uint64_t runs = g_qb_runs.load(std::memory_order_relaxed);
+    const uint64_t items = g_qb_items.load(std::memory_order_relaxed);
+    const uint64_t batches = g_qb_batches.load(std::memory_order_relaxed);
+    uint64_t frames;
     {
       std::lock_guard lock(g_mutex);
-      ++g_frames_done;
-      wake = g_done_waiters > 0 || DoneNotifyAll();  // sa2-nx
+      frames = g_frames_done;
     }
-    if (wake)
-      g_done_cv.notify_all();
-  });
-  const auto waiting = std::chrono::steady_clock::now();
+    const uint64_t dr = runs - last_runs, di = items - last_items, db = batches - last_batches,
+                   df = frames - last_frames;
+    last_runs = runs;
+    last_items = items;
+    last_batches = batches;
+    last_frames = frames;
+    const double per_frame = double(std::max<uint64_t>(df, 1));
+    line += fmt::format("; queue batch (wwe2k14_queue_batch): {:.2f} locked items a lock ({:.0f} locks and {:.0f} "
+                        "ring batches a frame, {} frames)",
+                        dr ? double(di) / double(dr) : 0.0, double(dr) / per_frame, double(db) / per_frame, df);
+  }
+  line += Video::KickLeanReport();  // wwe2k14 (2026-11-15, wwe2k14_kick_lean; video.cpp): empty when off
+  return line;
+}
+
+namespace {
+// wwe2k14 (2026-11-15, wwe2k14_swap_wait_late): see FrameReadsDone. Once a frame item, on the thread running it.
+void FrameReadsDoneOnce() {
+  if (!g_frame_reads_pending)
+    return;
+  g_frame_reads_pending = false;
+  bool wake;
+  {
+    std::lock_guard lock(g_mutex);
+    ++g_frames_read;
+    wake = g_done_waiters > 0 || DoneNotifyAll();  // sa2-nx
+  }
+  if (wake)
+    g_done_cv.notify_all();
+}
+
+// The game thread (one Swap at a time): waits while more than kMaxFramesAhead frames are queued and not yet counted in
+// 'count' (g_frames_done, or g_frames_read), reports the wait (the D3D thread's "d3d wait render") and returns it.
+Clock::duration WaitFramesAhead(const uint64_t &count) {
+  const auto waiting = Clock::now();
   std::unique_lock lock(g_mutex);
   WakeForWaitLocked();  // sa2-nx (sa2_renut_wake_batch)
   ++g_done_waiters;  // sa2-nx (sa2_renut_done_notify_waiters)
-  g_done_cv.wait(lock, [] {
-    return !g_running || g_stopping || g_frames_queued - g_frames_done <= kMaxFramesAhead;
+  g_done_cv.wait(lock, [&count] {
+    return !g_running || g_stopping || g_frames_queued - count <= kMaxFramesAhead;
   });
   --g_done_waiters;
-  const uint64_t done = g_frames_done;
   lock.unlock();
-  const auto waited = std::chrono::steady_clock::now() - waiting;
+  const Clock::duration waited = Clock::now() - waiting;
   frame_stats::OnGameThreadWait(std::chrono::duration<double, std::milli>(waited).count());
+  return waited;
+}
+
+// The frame's whole frames-ahead wait (both parts when split), for the frame interval and the late input's slack.
+void NoteFrameWait(Clock::duration waited) {
   // banjo-nx (2026-10-19, banjo_late_input): this frame's slack (the game thread only: one Swap at a time).
   {
     // The game's frame interval (the game thread only), averaged over about 16 frames.
@@ -712,7 +881,64 @@ uint64_t QueueFrame(std::function<void()> work) {
       g_applied_delay_us.exchange(0, std::memory_order_relaxed);
   g_slack_next = (g_slack_next + 1) % kSlackFrames;
   g_slack_count = std::min(g_slack_count + 1, kSlackFrames);
-  return done;
+}
+
+// wwe2k14_swap_wait_late: the rest of a late QueueFrame's wait, owed by its thread, and the part already waited.
+thread_local bool t_wait_owed = false;
+thread_local Clock::duration t_waited_early{};
+}  // namespace
+
+void FrameReadsDone() {
+  FrameReadsDoneOnce();
+}
+
+bool FinishFrameWait() {
+  if (!t_wait_owed)
+    return false;
+  t_wait_owed = false;
+  NoteFrameWait(t_waited_early + WaitFramesAhead(g_frames_done));
+  return true;
+}
+
+uint64_t QueueFrame(std::function<void()> work, bool late) {
+  FinishFrameWait();  // wwe2k14 (2026-11-15, wwe2k14_swap_wait_late): one still owed (no release came) first
+  {
+    std::lock_guard lock(g_mutex);
+    ++g_frames_queued;
+  }
+  QueueUnlockedKind(ItemKind::kFrame, [work = std::move(work)] {
+    g_frame_reads_pending = true;  // wwe2k14 (2026-11-15, wwe2k14_swap_wait_late): counted by 'work' or below
+    ::renut::gpu::drawprof::Mark(::renut::gpu::drawprof::kPresent);  // wwe2k14_draw_prof
+    work();
+    FrameReadsDoneOnce();
+    ::renut::gpu::drawprof::Mark(::renut::gpu::drawprof::kOutside);
+    // The frame's work includes this item's (the present); Run adds the whole
+    // item afterwards, so what is left of it counts to the next frame.
+    const Clock::duration so_far = Clock::now() - g_item_start;
+    const double busy_ms =
+        std::chrono::duration<double, std::milli>(g_busy + so_far - g_waited).count();
+    g_busy = -so_far;
+    g_waited = {};
+    frame_stats::OnRenderThreadFrame(busy_ms);
+    bool wake;
+    {
+      std::lock_guard lock(g_mutex);
+      ++g_frames_done;
+      wake = g_done_waiters > 0 || DoneNotifyAll();  // sa2-nx
+    }
+    if (wake)
+      g_done_cv.notify_all();
+  });
+  if (late) {
+    // wwe2k14 (2026-11-15, wwe2k14_swap_wait_late): here only until the frame before is past its guest reads (all its
+    // draws, fills, kicks and fences ran: what the game writes from now on reaches no item of it); its present is
+    // waited for after the frame barrier's release (FinishFrameWait), before this thread queues anything more.
+    t_waited_early = WaitFramesAhead(g_frames_read);
+    t_wait_owed = true;
+    return FramesDone();
+  }
+  NoteFrameWait(WaitFramesAhead(g_frames_done));
+  return FramesDone();
 }
 
 uint64_t FramesDone() {

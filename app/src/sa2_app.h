@@ -2,6 +2,8 @@
 
 #pragma once
 
+#include "host_small_alloc.h"
+
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
@@ -25,6 +27,7 @@
 #include "sa2_dlc.h"
 #include "sa2_language.h"
 #include "sa2_pgo.h"
+#include "intro/fotlabs_intro.h"
 
 #if defined(SA2_BUILTIN_CONFIG)
 #include "sa2_builtin_config.h"  // generated from app/sa2_switch_defaults.toml (CMake)
@@ -111,6 +114,7 @@ class Sa2App : public rex::ReXApp {
   // Stage 2: with sa2_renderer_native = true the graphics system is the app's own native Vulkan renderer
   // (src/me), and the emulated Xenos GPU plugin is not loaded (ReXApp only loads it when config.graphics is empty).
   void OnPreSetup(rex::RuntimeConfig& config) override {
+    fotlabs::intro::Play();
     sa2::enh::ApplyGpuBoost();
     if (!rex::cvar::HasNonDefaultValue("ignore_offset_for_ranged_allocations"))
       rex::cvar::SetFlagByName("ignore_offset_for_ranged_allocations", "true");
@@ -173,6 +177,7 @@ class Sa2App : public rex::ReXApp {
   // Video recording of the game image for testing (sa2_video_s = N seconds after start; 0 = off). Taken from the
   // presenter's guest output, so it works minimized and nothing can cover it.
   void OnPostSetup() override {
+    wwe2k14::small_alloc::Enable();
     wwe2k14::debug::StartWatch(app_context(), window());
     // PC only: the sampling CPU profiler (sa2_cpu_profile_from_s) and the stack dump (sa2_stack_dump_s).
     nfsmw::perfil_pc::Arrancar();

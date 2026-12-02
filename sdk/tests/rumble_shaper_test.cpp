@@ -65,7 +65,7 @@ int main() {
     s.Step(65535, 0, 0, 0, kDt, t);
     s.Step(0, 0, 0, 0, kDt, t);
     const float falling = s.Output(t).hand[0].amp_low;
-    Check(falling > 0.0f && falling < 0.5f, "a release fades rather than cuts");
+    Check(falling > 0.0f && falling < t.cap, "a release fades rather than cuts");
     for (int i = 0; i < 60; ++i) s.Step(0, 0, 0, 0, kDt, t);
     Check(s.idle() && s.Output(t) == RumbleFrame{}, "a release ends at exact silence");
   }
@@ -85,13 +85,46 @@ int main() {
     soft.Step(0, 30000, 0, 30000, kDt, t);
     hard.Step(0, 65535, 0, 65535, kDt, t);
     Check(soft.Output(t).hand[1].freq_high < hard.Output(t).hand[1].freq_high, "a stronger light motor is brighter");
-    Check(soft.Output(t).hand[1].amp_high < 0.15f, "a light buzz stays light (curve)");
+    Check(soft.Output(t).hand[1].amp_high < 0.6f * hard.Output(t).hand[1].amp_high, "a light buzz stays light (curve)");
+  }
+
+  {
+    // Light moments are feelable (floor), full values reach the cap but no further.
+    RumbleShaper light, full;
+    light.Step(6000, 0, 6000, 0, kDt, t);
+    full.Step(65535, 0, 65535, 0, kDt, t);
+    Check(light.Output(t).hand[0].amp_low >= 0.09f, "a light value is felt at least at the floor");
+    Check(full.Output(t).hand[0].amp_low <= t.cap + 0.01f, "a full value stops at the cap");
+    std::printf("onset amp_low by motor value (left hand):");
+    for (int pct : {5, 10, 25, 50, 75, 100}) {
+      RumbleShaper s;
+      const uint16_t v = uint16_t(65535 * pct / 100);
+      s.Step(v, 0, v, 0, kDt, t);
+      std::printf(" %d%%=%.2f", pct, s.Output(t).hand[0].amp_low);
+    }
+    std::printf("\n");
   }
 
   {
     RumbleShaper s;
-    for (int i = 0; i < 100; ++i) s.Step(9000, 9000, 9000, 9000, kDt, t);
-    Check(s.Output(t).silent(), "a low background value under the gate is silent");
+    for (int i = 0; i < 100; ++i) s.Step(2000, 2000, 2000, 2000, kDt, t);
+    Check(s.Output(t).silent(), "a value under the gate is silent");
+    RumbleShaper b;
+    for (int i = 0; i < 200; ++i) b.Step(9000, 9000, 9000, 9000, kDt, t);
+    Check(b.Output(t).hand[0].amp_low <= 0.02f, "a held background value fades out");
+  }
+
+  {
+    // A zero from the game is silent promptly, kick included.
+    RumbleShaper s;
+    s.Step(65535, 65535, 65535, 65535, kDt, t);
+    int steps = 0;
+    while (!s.Output(t).silent() && steps < 100) {
+      s.Step(0, 0, 0, 0, kDt, t);
+      ++steps;
+    }
+    std::printf("full slam to silence after a zero: %d ms\n", int(steps * kDt));
+    Check(steps * kDt <= 160.0f, "a zero is silent within 160 ms");
   }
 
   {

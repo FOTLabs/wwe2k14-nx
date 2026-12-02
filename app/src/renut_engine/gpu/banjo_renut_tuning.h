@@ -149,6 +149,14 @@ void CountDrawKind(bool depth_only, bool depth_only_plain, bool writes_nothing, 
 void CountExactMemoHit(uint64_t bytes);  // a check answered by the interval memo (no bytes read)
 void CountFenceQuery();  // the game asked whether a fence is done (BlockOnFence / IsFencePending)
 void CountLateStale(uint64_t copies);
+// wwe2k14 (2026-11-15, i-stream-cache): the vertex streams FlushVertexFillsLocked converted, by why they were not
+// drawn from a cached copy (the [renut] 10 s line, per render frame): first sight of the stream key, bytes the same as
+// at its last conversion but not promoted yet (kStableFlushes) or no room, bytes changed, changed and not hashed
+// (wwe2k14_stream_volatile), entry marked dynamic, no entry (zero stride); and stream entries evicted idle.
+enum StreamConversionReason { kConvNew, kConvUnpromoted, kConvChanged, kConvVolatile, kConvDynamic, kConvUncached,
+                              kConvEvicted, kConvReasons };
+void CountStreamConversion(StreamConversionReason reason, uint64_t hashed_bytes);
+void CountStreamConverted(uint64_t guest_bytes);
 
 // banjo_renut_memory_policy (package 27; on by default on the Switch): Renut's memory limits are sized for a PC's
 // gigabytes; NVK on the console gives about 1,280 MB of GPU memory budget. Not an enhancement (no master switch): the

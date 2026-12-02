@@ -45,6 +45,10 @@
 // back to the original. In verify mode each sub_82BB27D8 call also checks one other writer in turn on its inputs, both
 // versions rolled back (a shadow check), so all thirteen are checked even before the regeneration. Without verify the
 // first 256 calls of each writer (process-wide) are checked the same way.
+// wwe2k14_cmdwrite_direct (2026-11-14): in plain native mode a writer whose 256 checks passed runs its Write<shape><op>
+// inline in its hook instead of through the out-of-line RunSlow/Exec dispatch and the indirect f.native call (console79
+// sampled RunSlow at 1.7 % of main: it is the native path's dispatcher, not a fallback). Same native, same decline
+// fallback, so the output is the same; the checks before that point run unchanged.
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -68,6 +72,10 @@ REXCVAR_DEFINE_BOOL(wwe2k14_native_cmdwrite, false, "WWE2K14",
 REXCVAR_DEFINE_BOOL(wwe2k14_cmdwrite_ab, false, "WWE2K14",
                     "Diagnostics: the native command writers and the recompiled ones in turn, 600 frames each (the "
                     "output is the same), so one run times both (with wwe2k14_cmdwrite_stats and wwe2k14_stage_prof)");
+REXCVAR_DEFINE_BOOL(wwe2k14_cmdwrite_direct, false, "WWE2K14",
+                    "With wwe2k14_native_cmdwrite (and no verify, A/B or stats): once a writer has passed its 256 "
+                    "checks, its hook runs the native inline (no out-of-line dispatch, no indirect call); the same "
+                    "native code and fallback, so the same output");
 REXCVAR_DEFINE_BOOL(wwe2k14_cmdwrite_stats, false, "WWE2K14",
                     "Diagnostics: the command writers' calls and time a frame, and the threads calling them, as "
                     "[cmdwrite] lines every 600 frames");
@@ -281,6 +289,7 @@ struct Fn {
   uint64_t hash;
   std::atomic<uint8_t> code{0};  // 0 not checked yet, 1 the code it was written from, 2 not (the original runs)
   std::atomic<bool> failed{false};
+  std::atomic<uint8_t> ready{0};  // wwe2k14_cmdwrite_direct: code 1, first 256 checked, not failed (cleared on failure)
   std::atomic<uint32_t> guarded{0};
   std::atomic<uint64_t> checks{0}, shadows{0}, declined{0};
 };
@@ -399,7 +408,10 @@ void Check(Fn& f, PPCContext& ctx, uint8_t* base, bool shadow) {
   const uint64_t n = (shadow ? f.shadows : f.checks).fetch_add(1, std::memory_order_relaxed) + 1;
   sa2::enh::VerifyCheck();
   if (!diff.empty()) {
-    if (!f.failed.exchange(true, std::memory_order_relaxed)) {
+    // failed first, then ready (seq_cst, paired with Exec's ready := 1 then failed re-read): never ready while failed.
+    const bool was_failed = f.failed.exchange(true, std::memory_order_seq_cst);
+    f.ready.store(0, std::memory_order_seq_cst);
+    if (!was_failed) {
       sa2::enh::VerifyDifference();
       REXLOG_ERROR("[cmdwrite] DIFFERENCE {}{}: {}; inputs r3={:#x} r4={:#x} r5={:#x} r6={:#x}; the original runs from now on",
                    f.name, shadow ? " (shadow check)" : "", diff, in.r3.u64, in.r4.u64, in.r5.u64, in.r6.u64);
@@ -411,7 +423,8 @@ void Check(Fn& f, PPCContext& ctx, uint8_t* base, bool shadow) {
 
 // ---------------------------------------------------------------------------------------------------------------------
 // The run mode, read once (cvars are loaded before the game's first frame): a byte load a call.
-enum : uint8_t { kUninit = 0, kGuest, kNative, kVerify, kAB, kStats = 0x80 };
+// kDirect: kNative with wwe2k14_cmdwrite_direct (Run's inline path for a ready writer; RunSlow sees it as kNative).
+enum : uint8_t { kUninit = 0, kGuest, kNative, kVerify, kAB, kDirect, kStats = 0x80 };
 std::atomic<uint8_t> g_mode{kUninit};
 uint8_t ReadMode() {
   const bool on = REXCVAR_GET(wwe2k14_native_cmdwrite);
@@ -425,6 +438,10 @@ uint8_t ReadMode() {
                 : m == kNative ? "native (first 256 calls of each checked)"
                                : "recompiled",
                 stats ? ", stats" : "");
+  if (m == kNative && !stats && REXCVAR_GET(wwe2k14_cmdwrite_direct)) {
+    m = kDirect;
+    REXLOG_INFO("[cmdwrite] direct: a writer past its 256 checks runs the native inline in its hook");
+  }
   if (stats) m |= kStats;
   g_mode.store(m, std::memory_order_relaxed);
   return m;
@@ -547,8 +564,11 @@ void Exec(Fn& f, PPCContext& ctx, uint8_t* base, uint8_t m) {
   } else if (f.guarded.load(std::memory_order_relaxed) < 256) [[unlikely]] {
     const uint32_t g = f.guarded.fetch_add(1, std::memory_order_relaxed) + 1;
     Check(f, ctx, base, false);
-    if (g == 256 && !f.failed.load(std::memory_order_relaxed))
+    if (g == 256 && !f.failed.load(std::memory_order_relaxed)) {
+      f.ready.store(1, std::memory_order_seq_cst);  // CodeOk passed above; a late difference in Check clears it
+      if (f.failed.load(std::memory_order_seq_cst)) f.ready.store(0, std::memory_order_seq_cst);
       REXLOG_INFO("[cmdwrite] {}: first 256 calls checked, no difference; native from now on", f.name);
+    }
   } else if (!f.native(ctx, base)) [[unlikely]] {
     f.declined.fetch_add(1, std::memory_order_relaxed);
     f.orig(ctx, base);
@@ -588,11 +608,24 @@ void Exec(Fn& f, PPCContext& ctx, uint8_t* base, uint8_t m) {
   if ((c & 255) == 0 || mode == kVerify) Window(m);
 }
 
-template <Fn& F>
+// N is F.native (Write<shape><op>), a template argument so that the direct path inlines it.
+template <Fn& F, bool (*N)(PPCContext&, uint8_t*)>
 inline void Run(PPCContext& ctx, uint8_t* base) {
   const uint8_t m = Mode();
-  if (m == kGuest) [[likely]] {  // all three settings at their defaults: the original, exactly as before
+  if (m == kGuest) [[likely]] {  // all settings at their defaults: the original, exactly as before
     F.orig(ctx, base);
+    return;
+  }
+  if (m == kDirect) {
+    // Exec's kNative tail for a writer whose checks are done (failed false, CodeOk true, guarded >= 256), inline.
+    if (F.ready.load(std::memory_order_relaxed)) [[likely]] {
+      if (!N(ctx, base)) [[unlikely]] {
+        F.declined.fetch_add(1, std::memory_order_relaxed);
+        F.orig(ctx, base);
+      }
+      return;
+    }
+    RunSlow(F, ctx, base, kNative);
     return;
   }
   RunSlow(F, ctx, base, m);
@@ -604,17 +637,17 @@ inline void Run(PPCContext& ctx, uint8_t* base) {
 using namespace wwe2k14::cmdwrite;
 
 // sub_82BB27D8 has one override, wwe2k14_stage_prof's counting hook (wwe2k14_stage_prof.cpp), which calls this.
-void wwe2k14_cmdwrite_82BB27D8(PPCContext& ctx, uint8_t* base) { Run<g_82BB27D8>(ctx, base); }
+void wwe2k14_cmdwrite_82BB27D8(PPCContext& ctx, uint8_t* base) { Run<g_82BB27D8, &WriteA1<21>>(ctx, base); }
 
-REX_HOOK_RAW(sub_82C1A998) { Run<g_82C1A998>(ctx, base); }
-REX_HOOK_RAW(sub_82BB1CF8) { Run<g_82BB1CF8>(ctx, base); }
-REX_HOOK_RAW(sub_82BB2700) { Run<g_82BB2700>(ctx, base); }
-REX_HOOK_RAW(sub_82BB20E8) { Run<g_82BB20E8>(ctx, base); }
-REX_HOOK_RAW(sub_82BB28A8) { Run<g_82BB28A8>(ctx, base); }
-REX_HOOK_RAW(sub_82BB29B0) { Run<g_82BB29B0>(ctx, base); }
-REX_HOOK_RAW(sub_82BB2AB8) { Run<g_82BB2AB8>(ctx, base); }
-REX_HOOK_RAW(sub_82BB2BC0) { Run<g_82BB2BC0>(ctx, base); }
-REX_HOOK_RAW(sub_82C1AA68) { Run<g_82C1AA68>(ctx, base); }
-REX_HOOK_RAW(sub_82C1AB70) { Run<g_82C1AB70>(ctx, base); }
-REX_HOOK_RAW(sub_82C1AC78) { Run<g_82C1AC78>(ctx, base); }
-REX_HOOK_RAW(sub_82C1AD80) { Run<g_82C1AD80>(ctx, base); }
+REX_HOOK_RAW(sub_82C1A998) { Run<g_82C1A998, &WriteA1<35>>(ctx, base); }
+REX_HOOK_RAW(sub_82BB1CF8) { Run<g_82BB1CF8, &WriteA2<28>>(ctx, base); }
+REX_HOOK_RAW(sub_82BB2700) { Run<g_82BB2700, &WriteA2<27>>(ctx, base); }
+REX_HOOK_RAW(sub_82BB20E8) { Run<g_82BB20E8, &WriteC<32>>(ctx, base); }
+REX_HOOK_RAW(sub_82BB28A8) { Run<g_82BB28A8, &WriteC<22>>(ctx, base); }
+REX_HOOK_RAW(sub_82BB29B0) { Run<g_82BB29B0, &WriteC<23>>(ctx, base); }
+REX_HOOK_RAW(sub_82BB2AB8) { Run<g_82BB2AB8, &WriteC<24>>(ctx, base); }
+REX_HOOK_RAW(sub_82BB2BC0) { Run<g_82BB2BC0, &WriteC<25>>(ctx, base); }
+REX_HOOK_RAW(sub_82C1AA68) { Run<g_82C1AA68, &WriteC<36>>(ctx, base); }
+REX_HOOK_RAW(sub_82C1AB70) { Run<g_82C1AB70, &WriteC<37>>(ctx, base); }
+REX_HOOK_RAW(sub_82C1AC78) { Run<g_82C1AC78, &WriteC<38>>(ctx, base); }
+REX_HOOK_RAW(sub_82C1AD80) { Run<g_82C1AD80, &WriteC<39>>(ctx, base); }

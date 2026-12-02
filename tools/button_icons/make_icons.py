@@ -18,6 +18,7 @@ from PIL import Image
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import icons  # noqa: E402
 import pack  # noqa: E402
+import pad  # noqa: E402
 import spec  # noqa: E402
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
@@ -139,12 +140,25 @@ def icon_art(name, w, h):
     return icons.icon(name, w, h)
 
 
+def pad_glyph(name, w, h):
+    """A dark button glyph for the pad picture (the pack's full-solid black, or our own drawing darkened)."""
+    if SOURCE["pack"]:
+        return pack.icon(SOURCE["pack"], "full_solid", "black", name, w, h)
+    img = icons.icon(name, w, h)
+    arr = np.asarray(img).astype(np.float64)
+    arr[..., :3] = 255 - arr[..., :3]
+    return Image.fromarray(np.round(arr).astype(np.uint8), "RGBA")
+
+
 def render_patch(p, which):
     """The RGBA art of one patch: transparent, with this set's icon in the patch's icon box."""
     name = p["position"] if which == "position" else p["letter"]
     ix, iy, iw, ih = p.get("icon_box", (0, 0, p["w"], p["h"]))
     img = Image.new("RGBA", (p["w"], p["h"]), (0, 0, 0, 0))
-    img.alpha_composite(icon_art(name, iw, ih), (ix, iy))
+    if name.startswith("SWITCH_PAD:"):  # the Controls screen's pad, drawn whole (pad.py)
+        img.alpha_composite(pad.draw(pad_glyph, name.split(":")[1], (p["x"], p["y"], p["x"] + p["w"], p["y"] + p["h"])))
+    else:
+        img.alpha_composite(icon_art(name, iw, ih), (ix, iy))
     if p.get("premultiplied"):
         arr = np.asarray(img).astype(np.float64)
         arr[..., :3] *= arr[..., 3:4] / 255.0

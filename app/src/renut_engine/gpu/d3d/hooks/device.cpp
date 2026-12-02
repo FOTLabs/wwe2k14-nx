@@ -47,6 +47,7 @@
 
 #include "renut_engine/perf/frame_stats.h"
 #include "wwe2k14_stage_prof.h"  // wwe2k14 (2026-11-08)
+#include "wwe2k14_physics_boost.h"  // wwe2k14 (2026-11-15): SwapWaitLate
 namespace wwe2k14 { void PaceAtSwap(uint32_t device_va); }
 #include "renut_engine/gpu/guest/callbacks.h"
 #include "renut_engine/gpu/guest/command_buffers.h"
@@ -933,6 +934,9 @@ void D3DDevice_Swap_hook(u32 device_va, u32 front_buffer, u32 /*parameters*/) {
     // (sa2_renut_gamma_ramp).
   }
 
+  // wwe2k14 (2026-11-15, wwe2k14_swap_wait_late; side-session note i-swap-wait-late): the frame before's present waited
+  // for after the frame barrier's release (wwe2k14_pace_defer.cpp), not here; not with a lockstep capture.
+  const bool wait_late = !capture_ticket && ::wwe2k14::physboost::SwapWaitLate();
   render_thread::QueueFrame([front_buffer, swap_ordinal] {
     PresentImage image;
     {
@@ -944,6 +948,9 @@ void D3DDevice_Swap_hook(u32 device_va, u32 front_buffer, u32 /*parameters*/) {
       AdvanceStreamCacheFrameLocked();
       LatchResolutionScaleLocked();
     }
+    // wwe2k14 (2026-11-15, wwe2k14_swap_wait_late): the frame's last guest reads are behind it (the unlocks the game
+    // made so far applied above); the present below reads none.
+    render_thread::FrameReadsDone();
     MaybeReportMemory();
     // The front buffer is the texture the game resolved the frame into.
     Video::NotePresentingSwap(swap_ordinal);  // banjo-nx (2026-10-20): the probe's "input -> GPU done"
@@ -954,7 +961,7 @@ void D3DDevice_Swap_hook(u32 device_va, u32 front_buffer, u32 /*parameters*/) {
     }
     rex::latency::NotePresented(swap_ordinal);  // banjo-nx (2026-10-19, input latency)
     banjo::display_sync::NotePresented(swap_ordinal);  // banjo-nx (2026-10-19, latency batch 3)
-  });
+  }, wait_late);
   RunReadyCallbacks();
   if (capture_ticket) {
     rex::ui::RawImage image;

@@ -206,6 +206,21 @@ ContentPackage::ContentPackage(KernelState* kernel_state, const std::string_view
   auto fs = kernel_state_->file_system();
   auto device = std::make_unique<rex::filesystem::HostPathDevice>(device_path_, package_path, false,
                                                                   /*allow_share_delete=*/true);
+  // wwe2k14 (2026-11-20, side-session note j-console93-crash-audio.md): the game opens its four DLC packages
+  // ~10 s into the title movie, and again after the title screen: each open was a full stat scan of the package
+  // (45-53 entries, 115-172 ms on the SD) and the movie's sound dropped out meanwhile. DLC never changes, so its
+  // tree comes from an index in the cache folder beside game_root's (validated by a listing at every mount).
+  if (data.content_type == XContentType::kMarketplaceContent) {
+    auto folder = package_path;
+    for (int up = 0; up < 6 && folder.has_parent_path() && folder.parent_path() != folder; ++up) {
+      folder = folder.parent_path();
+      std::error_code ec;
+      if (std::filesystem::is_directory(folder / "cache", ec)) {
+        device->UseIndexAt(folder / "cache" / rex::to_path("vfs_index_dlc_" + data.file_name() + ".bin"));
+        break;
+      }
+    }
+  }
   device->Initialize();
   fs->RegisterDevice(std::move(device));
   fs->RegisterSymbolicLink(root_name_ + ":", device_path_);
@@ -478,8 +493,11 @@ X_RESULT ContentManager::OpenContent(const std::string_view root_name, uint64_t 
   // What the game will find inside. If this says EMPTY and the profile is then reported as damaged, the
   // failure was in saving; if it lists the files with their sizes, the failure is in reading them or in
   // the contents themselves.
-  REXSYS_INFO("[save] open '{}' (root {}) in {} -> {}", data.file_name(), root_name,
-              rex::path_to_utf8(package_path), ThatHasInside(package_path));
+  // The listing is for saves (a damaged-profile report); a DLC package's would be another stat sweep of ~50 files.
+  if (data.content_type != XContentType::kMarketplaceContent) {
+    REXSYS_INFO("[save] open '{}' (root {}) in {} -> {}", data.file_name(), root_name,
+                rex::path_to_utf8(package_path), ThatHasInside(package_path));
+  }
   auto package = ResolvePackage(root_name, xuid, data);
   assert_not_null(package);
   package->LoadPackageLicenseMask(ResolvePackageHeaderPath(

@@ -49,6 +49,7 @@ endif()
 
 set(SA2_SOURCES
     src/main.cpp
+    src/intro/fotlabs_intro.cpp
     src/me/game_api_stubs.cpp
     # Stage 2, phase A: wraps the game's Direct3D candidates and logs them (cvar sa2_d3d_trace, off by default).
     # Video recordings of the game image for testing (cvar sa2_video_s; tools/make_video.sh makes the MP4).
@@ -63,6 +64,8 @@ set(SA2_SOURCES
     # sa2_hold_toggle), off by default.
     # PGO profile collection (the Switch build with SA2_PGO=generate; empty otherwise).
     src/sa2_pgo.cpp
+    src/host_small_alloc.cpp
+    src/wwe2k14_small_alloc.cpp
     # Windows: logs fatal host exceptions the SDK does not report (illegal instruction, ...) with module + offset.
     src/sa2_crash_log.cpp
     # Temporary hooks that log the callers of functions a boot crashed in.
@@ -75,10 +78,21 @@ set(SA2_SOURCES
     # WWE 2K14: the game's command-list writers, native (wwe2k14_native_cmdwrite).
     src/wwe2k14_native_cmdwrite.cpp
     src/wwe2k14_cmd_census.cpp
+    # WWE 2K14: the Direct3D thread's command-list player, native (wwe2k14_native_cmdplay).
+    src/wwe2k14_native_cmdplay.cpp
     src/wwe2k14_stage_prof.cpp
     src/wwe2k14_pace_defer.cpp
     src/wwe2k14_group_balance.cpp
     src/wwe2k14_helper_threads.cpp
+    # WWE 2K14: helper-boost in-run A/B, physics worker on core 0 while main waits, job waits by caller.
+    src/wwe2k14_physics_boost.cpp
+    # WWE 2K14: the movie texture copies skip a texture whose memory allocation failed (the WM30-menu / match-load crash).
+    src/wwe2k14_untile_guard.cpp
+    src/wwe2k14_asset_trace.cpp
+    # WWE 2K14: Bink 2 movie decode timing and the movie-audio fix.
+    src/wwe2k14_bink.cpp
+    src/wwe2k14_bink_slices.cpp
+    src/wwe2k14_bink_tick.cpp
     # Test builds: ends a stuck run by itself and logs every guest thread.
     src/wwe2k14_debug_watch.cpp
     # Stage 2: the native renderer (src/me, masseffect-nx's PM4-ring Vulkan renderer as adapted by banjo-nx). It
@@ -166,6 +180,12 @@ endif()
 option(SA2_RENUT_RENDERER "Link Renut's Direct3D-level renderer (sa2_renderer = renut)" ON)
 if(SA2_RENUT_RENDERER)
     include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/sa2_renut_gpu.cmake")
+    # wwe2k14 (2026-11-15, i-skin-direct): the native skinner (an sa2 source) includes render/vertex_format.h, which
+    # includes plume's interface header: plume's public include paths and definitions for that one source.
+    set_property(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/src/wwe2k14_native_skin.cpp" APPEND PROPERTY
+                 INCLUDE_DIRECTORIES "$<TARGET_PROPERTY:plume,INTERFACE_INCLUDE_DIRECTORIES>")
+    set_property(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/src/wwe2k14_native_skin.cpp" APPEND PROPERTY
+                 COMPILE_DEFINITIONS "$<TARGET_PROPERTY:plume,INTERFACE_COMPILE_DEFINITIONS>")
 endif()
 
 # SPIR-V initializers of the native renderer's EDRAM transfer / utility shaders (src/me/native/shaders), compiled
@@ -282,6 +302,20 @@ option(SA2_GEN_LOOP_LOCALS "ctx registers of call-free loops as locals for the l
 option(SA2_GEN_COLD_TRAPS "The trap helper out of line and cold" ON)
 option(SA2_GEN_PROMOTED_CALLS "Guarded direct calls at the promoted indirect call sites" ON)
 set(_sa2_round2_definitions "")
+# wwe2k14 (2026-12-02), renut-ultimate port 140 (blur-nx's near-exact switches, rex/ppc/diet_ops.h, context.h,
+# tools/near_exact.py): each NOT exact, each OFF until its PC census ('[census] near-exact', sa2_diag_runtime_census)
+# is 0 in every gameplay window on this game. OFF is exactly the code before.
+option(WWE_NX_SNAN_PASS "#1 float copy stores keep a signalling NaN's bits (NOT exact)" OFF)
+option(WWE_NX_FCTI_NO_NAN "#2 float-to-integer conversions without the NaN select (NOT exact)" OFF)
+option(WWE_NX_DIV_NO_CHECK "#17 signed divisions without the INT_MIN / -1 select (NOT exact)" OFF)
+option(WWE_NX_FCMP_NO_UN "#41 float compares leave cr.un 0 (NOT exact)" OFF)
+option(WWE_NX_XER_SO_ZERO "#5 integer compares copy SO = 0 (NOT exact)" OFF)
+option(WWE_NX_NO_TRAPS "#19 divide-by-zero traps and twi asserts compiled out (a hit only logged)" OFF)
+foreach(_nx SNAN_PASS FCTI_NO_NAN DIV_NO_CHECK FCMP_NO_UN XER_SO_ZERO NO_TRAPS)
+    if(WWE_NX_${_nx})
+        list(APPEND _sa2_round2_definitions REX_NX_${_nx})
+    endif()
+endforeach()
 if(NOT SA2_GEN_RO_CONSTANTS)
     list(APPEND _sa2_round2_definitions REX_RO_CONSTANTS_OFF)
 endif()
@@ -641,8 +675,8 @@ if(REXGLUE_PLATFORM_SWITCH)
     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/sa2_switch_defaults.toml")
     # The homebrew menu's entry: name, author, version and icon (app/icon.jpg, 256x256 JPEG).
     rexglue_switch_add_nro(sa2
-        NAME "WWE 2K14 (test)"
+        NAME "WWE 2K14"
         AUTHOR "wwe2k14-nx"
-        VERSION "0.0.1"
+        VERSION "1.0.1"
         ICON "${CMAKE_CURRENT_SOURCE_DIR}/icon.jpg")
 endif()

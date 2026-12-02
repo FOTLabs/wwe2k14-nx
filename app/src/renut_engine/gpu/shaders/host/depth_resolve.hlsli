@@ -54,7 +54,10 @@ uint EncodeFloat20e4(float depth)
 
 PSOutput main(PSInput input)
 {
-    const int2 texel = int2(input.position.xy) + int2(g_Push.translate);
+    // wwe2k14 (2026-11-13, wwe2k14_heavy_scene_scale): g_Push.scale 1 (every resolve but one of a scaled scene) is
+    // the destination pixel plus a whole translate, as before (the pixel centre's .5 truncated); below 1 the source
+    // texel is the nearest of the scene drawn into the top-left part of its target (depth is never filtered).
+    const int2 texel = int2(input.position.xy * g_Push.scale + g_Push.translate);
     const uint index = NonUniformResourceIndex(g_Push.textureIndex);
     uint stencil = 0;
 #if DEPTH_RESOLVE_MS

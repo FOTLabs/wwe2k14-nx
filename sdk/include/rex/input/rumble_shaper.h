@@ -20,34 +20,41 @@ namespace rex::input {
 // tested on a PC; the Switch input driver runs it on its rumble thread (switch_input_driver.cpp).
 //
 // What the shaping does, per motor:
-// - A gate: values below it are dropped (the low background rumble the game keeps on during play), and the rest is
-//   rescaled from the gate up, then a curve (x^2), so light buzzes stay light and hits stand out.
+// - A small dead zone (gate), then a response curve in amplitude: floor + (cap - floor) * x^gamma, x rescaled from
+//   the gate up. Any motor value above the gate is felt at least at the floor (light moments stay feelable), and a
+//   full value reaches the cap (slams and finishers stronger, but below a plain 1:1 mapping).
 // - Instant attack plus a "kick" on each rise that fades (kick_ms): a slam lands hard and short, then settles.
 // - A sustain level below full, which then fades (fade_ms) towards fade_floor while the game holds the motor: a
 //   constant rumble is felt as it starts and then goes quiet, so only changes (hits) keep being felt. A new rise
 //   brings it back, in proportion to how big the rise is.
-// - A short release (release_ms), so a motor stops instead of cutting off with a click.
+// - A short release (release_ms), so a motor stops instead of cutting off with a click. The kick falls with it, so
+//   a zero from the game is silent within about 100 ms.
 // - Pitch follows strength: the heavy motor's low band drops into a thump, the light motor's high band brightens.
 //
 // Each motor feeds both bands (blend): the heavy motor puts a bit of its second harmonic in the high band so it has
 // some edge, and the light motor puts a bit of its sub-octave in the low band so it has some body. A band's frequency
 // is the amplitude-weighted mix of what feeds it. The heavy motor favours the left hand and the light motor the right
 // hand, as on a 360 pad (other_hand = how much the other hand feels); a lone Joy-Con gets both motors in full.
+// Defaults (2026-11-13): between the first shaped version (b29a8430, felt on the console as too heavy, a constant
+// buzz) and the second (99a063d5, felt as too subtle: light moments were gated or curved to nothing).
 struct RumbleTuning {
-  float strength = 0.50f;      // overall gain, 0-1
+  float strength = 1.00f;      // overall gain, 0-1 (applied after the curve)
   float low_hz = 160.0f;       // heavy motor's pitch when soft
   float low_hz_hit = 120.0f;   // ...and at full strength
   float high_hz = 260.0f;      // light motor's pitch when soft
   float high_hz_hit = 320.0f;  // ...and at full strength
-  float blend = 0.10f;         // each motor's share in the other band, 0-1
-  float other_hand = 0.50f;    // each motor's share in the other hand, 0-1
-  float kick = 0.60f;          // extra on a rise, 0-1 of the rise
-  float kick_ms = 60.0f;       // the kick's fade time constant
-  float sustain = 0.50f;       // held level relative to the hit, 0-1
-  float fade_ms = 300.0f;      // a held rumble's fade time constant (0 = no fade)
+  float blend = 0.15f;         // each motor's share in the other band, 0-1
+  float other_hand = 0.70f;    // each motor's share in the other hand, 0-1
+  float kick = 0.40f;          // extra on a rise, 0-1 of the rise (sustain + kick = 1: a hit lands on the curve)
+  float kick_ms = 80.0f;       // the kick's fade time constant
+  float sustain = 0.60f;       // held level relative to the hit, 0-1
+  float fade_ms = 450.0f;      // a held rumble's fade time constant (0 = no fade)
   float fade_floor = 0.0f;     // where a held rumble fades to, 0-1 of sustain
-  float gate = 0.15f;          // motor values below this (0-1) are dropped
-  float release_ms = 40.0f;    // fall time constant when the game lowers a motor
+  float gate = 0.04f;          // motor values below this (0-1) are dropped (dead zone)
+  float floor = 0.10f;         // amplitude of the smallest value above the gate, 0-1
+  float cap = 0.65f;           // amplitude of a full motor value, 0-1
+  float gamma = 1.6f;          // curve between floor and cap (higher = light values stay nearer the floor)
+  float release_ms = 30.0f;    // fall time constant when the game lowers a motor
 };
 
 // One HD rumble value, the same fields as libnx's HidVibrationValue.
@@ -121,21 +128,25 @@ class RumbleShaper {
     float held = 0.0f;   // 1 just after a rise, fading to fade_floor while the motor is held
 
     void Step(uint16_t raw, uint16_t peak, float dt_ms, const RumbleTuning& t) {
-      const float target = Curve(raw, t.gate);
-      const float top = Curve(peak, t.gate);
+      const float target = Curve(raw, t);
+      const float top = Curve(peak, t);
       kick *= Decay(dt_ms, t.kick_ms);
       const float floor = std::clamp(t.fade_floor, 0.0f, 1.0f);
       held = t.fade_ms > 0.0f ? floor + (held - floor) * Decay(dt_ms, t.fade_ms) : 1.0f;
       if (top > level) {
         // A rise, or a pulse that came and went since the last step: instant attack, and a kick for the rise. Small
         // wobbles in a held value only bring the held level back a little.
+        // A start from silence is always felt in full.
         const float rise = top - level;
+        const float retrigger = kRetrigger * std::max(0.05f, std::clamp(t.cap, 0.0f, 1.0f));
         kick = std::max(kick, rise);
-        held = std::max(held, std::min(1.0f, rise / kRetrigger));
+        held = level == 0.0f ? 1.0f : std::max(held, std::min(1.0f, rise / retrigger));
         level = top;
       }
       if (target < level) {
-        level += (target - level) * (1.0f - Decay(dt_ms, t.release_ms));
+        const float fall = Decay(dt_ms, t.release_ms);
+        level += (target - level) * (1.0f - fall);
+        kick *= fall;  // the kick goes with the release, so a zero is silent promptly
       }
       if (level < kFloor) level = 0.0f;
       if (kick < kFloor) kick = 0.0f;
@@ -150,12 +161,17 @@ class RumbleShaper {
   };
 
   static constexpr float kFloor = 0.01f;
-  static constexpr float kRetrigger = 0.25f;  // a rise this big (curved) brings a held rumble fully back
+  static constexpr float kRetrigger = 0.25f;  // a rise this big (share of cap) brings a held rumble fully back
 
-  static float Curve(uint16_t raw, float gate) {
-    gate = std::clamp(gate, 0.0f, 0.95f);
+  // Motor value (0-65535) to amplitude before strength: 0 at or below the gate, else floor + (cap - floor) * x^gamma.
+  static float Curve(uint16_t raw, const RumbleTuning& t) {
+    const float gate = std::clamp(t.gate, 0.0f, 0.95f);
     const float x = (float(raw) / 65535.0f - gate) / (1.0f - gate);
-    return x > 0.0f ? x * x : 0.0f;
+    if (x <= 0.0f) return 0.0f;
+    const float cap = std::clamp(t.cap, 0.0f, 1.0f);
+    const float floor = std::clamp(t.floor, 0.0f, cap);
+    const float gamma = std::clamp(t.gamma, 0.2f, 5.0f);
+    return floor + (cap - floor) * std::pow(std::min(1.0f, x), gamma);
   }
   static float Decay(float dt_ms, float tau_ms) {
     return tau_ms > 0.0f ? std::exp(-dt_ms / tau_ms) : 0.0f;

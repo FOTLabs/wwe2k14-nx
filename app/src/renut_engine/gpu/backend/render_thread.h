@@ -36,6 +36,12 @@ void QueueUnlocked(std::function<void()> work);
 // sa2-nx (2026-10-20, sa2_renut_prefetch_next): as Queue, and the two addresses (each may be null) are prefetched while
 // the item before it runs.
 void QueuePrefetched(const void *prefetch0, const void *prefetch1, std::function<void()> work);
+// wwe2k14 (2026-11-13, wwe2k14_render_item_counts): what a queued item is, for the render thread's item counts (on the
+// 10 s [latency] line, LateInputReport). Queue, QueueUnlocked, QueuePrefetched, QueueFrame and the fence/marker queues
+// name their own; QueueKind names it for a locked item (the clears and resolves).
+enum class ItemKind : uint8_t { kOther, kOtherUnlocked, kDraw, kClear, kResolve, kFrame, kFence, kCount };
+// As Queue (State().mutex held), counted as 'kind'.
+void QueueKind(ItemKind kind, std::function<void()> work);
 
 // Writes 'fence' to the guest word at 'completion_va' (the device's fence
 // completion, which IsFencePending and BlockOnFence read) once the work queued
@@ -61,7 +67,15 @@ bool WaitForFenceProgress(std::chrono::milliseconds timeout);
 // more than kMaxFramesAhead frames are queued but not yet done. Returns the
 // number of frames the render thread has finished.
 constexpr uint64_t kMaxFramesAhead = 1;
-uint64_t QueueFrame(std::function<void()> work);
+// wwe2k14 (2026-11-15, wwe2k14_swap_wait_late): 'late' splits that wait. Here only until the frame before has passed
+// its guest reads (FrameReadsDone); the rest (its present) is owed by the calling thread and taken by FinishFrameWait,
+// or first thing at its next QueueFrame. The bound is the same: the caller queues nothing of the next frame before.
+uint64_t QueueFrame(std::function<void()> work, bool late = false);
+// The calling thread's owed rest of a late QueueFrame wait, if any; returns whether there was one.
+bool FinishFrameWait();
+// The render thread, inside a QueueFrame item's work: the frame reads no guest memory past this point (without the
+// call, the item's end counts).
+void FrameReadsDone();
 // banjo-nx (2026-10-19, banjo_late_input): the late input delay (rex::latency's frame read delay), and its line for the
 // 10 s report.
 void InstallLateInput();

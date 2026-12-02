@@ -19,6 +19,7 @@
 #include "rex/ui/switch_saltynx.h"
 
 REXCVAR_DECLARE(bool, input_xbox_layout);  // defined in switch_input_driver.cpp
+REXCVAR_DECLARE(bool, input_buttons_by_label);  // switch_input_driver.cpp: true overrides input_xbox_layout
 
 namespace rex::ui {
 
@@ -214,7 +215,7 @@ void ReadUiEntry(UiEntry& output, float touch_to_logical_x, float touch_to_logic
   }
 
   output = UiEntry{};
-  output.per_position = REXCVAR_GET(input_xbox_layout);
+  output.per_position = REXCVAR_GET(input_xbox_layout) && !REXCVAR_GET(input_buttons_by_label);
   padUpdate(&gamepad);
   output.connected_gamepad = padIsConnected(&gamepad);
   if (output.connected_gamepad) {

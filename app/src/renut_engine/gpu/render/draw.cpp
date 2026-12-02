@@ -2,6 +2,8 @@
  * @file    gpu/render/draw.cpp
  */
 #include "wwe2k14_renderer_stats.h"
+#include "wwe2k14_stage_prof.h"  // wwe2k14 (2026-11-14): wwe2k14_spike_ms counters
+#include "wwe2k14_skin_direct.h"  // wwe2k14 (2026-11-15, i-skin-direct)
 #include "renut_engine/gpu/render/draw.h"
 #include "renut_engine/gpu/render/draw_prof.h"
 
@@ -64,9 +66,27 @@ REXCVAR_DECLARE(int32_t, wwe2k14_bind_log);  // render/textures.cpp
 // wwe2k14 (2026-11-09): off: entrances and the post-match screen (the 4x 1280x736 scene, the only multisampled
 // colour resolves WWE 2K14 makes) came out black on the console through DrawResolveMS; the 2D engine's blit
 // (resolveTextureRegion) renders them. Cause in the drawn path not found yet.
+// wwe2k14 (2026-11-15, i-stream-cache): the vertex streams converted at every flush are guest buffers the game rewrites
+// (console82: ~22-48 a frame hashed whole after their conversion, ~0 of them ever promoted, the entry count flat in
+// gameplay). A stream whose bytes changed at kVolatileChanges conversions in a row is "volatile": TrackConvertedStream
+// stops hashing it after its conversion, except every kVolatileProbe-th conversion (a probe that finds the bytes held
+// puts it back on the normal path). Only the caching decision changes; every draw still binds a conversion made at
+// the flush or a copy proven as before.
+REXCVAR_DEFINE_BOOL(wwe2k14_stream_volatile, false, "WWE2K14",
+                    "Vertex streams rewritten at 8 conversions in a row are not hashed after each conversion (only "
+                    "every 16th, which can put them back on the cache path); the converted geometry is unchanged");
 REXCVAR_DEFINE_BOOL(wwe2k14_draw_resolve_ms, false, "WWE2K14",
                     "Multisampled colour resolves drawn (DrawResolveMS) instead of blitted, deko3d (black on the "
                     "console: entrances, 2026-11-09)");
+// wwe2k14 (2026-11-20): the frame capture (FrameCaptureTick / FrameCaptureDraw below).
+REXCVAR_DEFINE_INT32(wwe2k14_frame_capture_s, 0, "WWE2K14",
+                     "Diagnostics: this many seconds after the first draw, capture one whole frame to capture_<n>.bin/"
+                     ".txt beside the executable (0 off; L+R+Minus also captures the next frame on the Switch)");
+REXCVAR_DEFINE_INT32(wwe2k14_frame_capture_max, 4, "WWE2K14",
+                     "Diagnostics: the most frame captures in a run (L+R+Minus presses past it are ignored)");
+REXCVAR_DEFINE_INT32(wwe2k14_frame_capture_mem_mb, 192, "WWE2K14",
+                     "Diagnostics: the frame capture's guest memory dump cap in MB (texture extents and vertex streams)");
+
 REXCVAR_DEFINE_STRING(wwe2k14_const_dump_ps, "", "WWE2K14",
                       "Pixel shader hashes (hex, comma-separated): each distinct set of their draws' float constants "
                       "is logged once ([constfull], the non-zero VS and PS registers), up to 24 a shader: material "
@@ -89,6 +109,93 @@ REXCVAR_DEFINE_BOOL(sa2_renut_chain_reuse, true, "SA2/Renderer",
 REXCVAR_DEFINE_BOOL(sa2_renut_chain_reuse_verify, false, "SA2/Renderer",
                     "Tests (sa2_renut_chain_reuse): the key is made anyway and compared with the one taken; a "
                     "difference is logged and the made one used")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(wwe2k14_draw_run, false, "WWE2K14",
+                    "Reuse the previous draw's pipeline key when marked render-state chunks contain identical key "
+                    "bytes; keeps all shader, geometry, target and pipeline invalidation checks")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// wwe2k14 (2026-11-15, render-thread CPU): see PushSharedConstants and the run lines in DrawStateLocked.
+REXCVAR_DEFINE_BOOL(wwe2k14_run_fast, false, "WWE2K14",
+                    "Renut's renderer on deko3d (pushed constants): the pushed shared constants' lines compared in one "
+                    "branch-free pass with the compare keys latched (no static guard per line), and for a chain draw "
+                    "continuing the previous one (its push the last, the same render state, targets and viewport, no "
+                    "fetches, exports or points) the 7 lines it provably shares with that draw not compared. Same "
+                    "pushes. Off: the per-line loop")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_INT32(wwe2k14_run_fast_verify, 0, "WWE2K14",
+                     "Tests (wwe2k14_run_fast): the first N run draws compare the lines they skip with what the GPU "
+                     "holds; a difference logs a DIFFERENCE line and turns the run lines off for the run. 0: off")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_INT32(wwe2k14_run_fast_verify_every, 0, "WWE2K14",
+                     "Tests (wwe2k14_run_fast): after the first wwe2k14_run_fast_verify run draws, every Kth is "
+                     "checked the same way. 0: none after the first N")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// wwe2k14 (2026-11-15, render-thread CPU per run hit, i-run-early): see DrawStateLocked ("run early").
+REXCVAR_DEFINE_BOOL(wwe2k14_run_early, false, "WWE2K14",
+                    "Renut's renderer on deko3d (with wwe2k14_run_fast and sa2_renut_chain_reuse): a chain draw that "
+                    "continues the previous one with the same shaders, declaration, render state, targets, texture "
+                    "and viewport words (a run hit, decided at the top of the draw) takes that draw's targets, depth "
+                    "and pixel-shader decisions, viewport and shared constants instead of deriving them again; the "
+                    "texture headers, the geometry, streams, float constants and binds are still done per draw. Off: "
+                    "every chain draw derives them")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_INT32(wwe2k14_run_early_verify, 256, "WWE2K14",
+                     "Tests (wwe2k14_run_early): the first N early hits take the full path instead and compare its "
+                     "targets, pixel shader, texture mask, viewport and scissor, shared constants and pipeline key with "
+                     "what the early path would have used; a difference logs [runearly] DIFFERENCE and turns the early "
+                     "path off for the run. 0: none")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_INT32(wwe2k14_run_early_verify_every, 4096, "WWE2K14",
+                     "Tests (wwe2k14_run_early): after the first wwe2k14_run_early_verify early hits, every Kth is "
+                     "checked the same way. 0: none after the first N")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// wwe2k14 (2026-11-15, render-thread CPU per run hit, i-run-emit): see DrawStateLocked ("run emit").
+REXCVAR_DEFINE_BOOL(wwe2k14_run_emit, false, "WWE2K14",
+                    "Renut's renderer on deko3d (with wwe2k14_run_early and wwe2k14_reuse_bytes): the early run hit "
+                    "also takes a chain draw whose texture fetch constants, texture words, index buffer, streams or "
+                    "strides changed (and whose target, 0x29C0 and predication words did not): its textures are filled "
+                    "again instead of dropping the early path; and an early draw whose host bind state is provably the "
+                    "previous draw's (same list, no clear or resolve since, the same framebuffer, pipeline and uniform "
+                    "buffers, targets in their write layouts) records only its deltas: the targets, layout, pipeline "
+                    "and uniform binds and the pipeline key's tests are not made again. Off: every early draw binds "
+                    "as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_INT32(wwe2k14_run_emit_verify, 256, "WWE2K14",
+                     "Tests (wwe2k14_run_emit): the first N emitted draws (and widened early hits) take the full path "
+                     "instead and compare the host state (pipeline key and pipeline, framebuffer, layout, uniform "
+                     "bindings, target layouts, epochs; targets, viewport and shared constants for widened hits); a "
+                     "difference logs [runemit] DIFFERENCE and turns the emitter off for the run. 0: none")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_INT32(wwe2k14_run_emit_verify_every, 4096, "WWE2K14",
+                     "Tests (wwe2k14_run_emit): after the first wwe2k14_run_emit_verify, every Kth is checked the same "
+                     "way. 0: none after the first N")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// wwe2k14 (2026-11-15, wwe2k14_draw_merge; i-draw-merge.md): see DrawStateLocked ("draw merge").
+REXCVAR_DEFINE_BOOL(wwe2k14_draw_merge, false, "WWE2K14",
+                    "Renut's renderer on deko3d (with wwe2k14_run_emit): a chain draw that only changes float constants "
+                    "(no other device chunk changed, the same draw call, shaders and declaration as the previous chain "
+                    "draw) takes the previous draw's geometry and vertex streams instead of preparing and binding them "
+                    "again (tier b: separate host draws, only the constant updates between them; exact by construction). "
+                    "Also counts the runs of such draws for the 10 s line. Off: every draw prepares its geometry and "
+                    "streams")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_INT32(wwe2k14_draw_merge_verify, 64, "WWE2K14",
+                     "Tests (wwe2k14_draw_merge): the first N runs of constants-only draws (and every "
+                     "wwe2k14_draw_merge_verify_every-th after) take nothing from the previous draw: the geometry and "
+                     "streams are prepared and bound in full and compared with what would have been taken; a difference "
+                     "logs [merge] DIFFERENCE and turns the merge off for the run. 0: none")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_INT32(wwe2k14_draw_merge_verify_every, 1024, "WWE2K14",
+                     "Tests (wwe2k14_draw_merge): after the first wwe2k14_draw_merge_verify runs, every Kth run is "
+                     "checked the same way. 0: none after the first N")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_INT32(wwe2k14_draw_merge_max, 64, "WWE2K14",
+                     "wwe2k14_draw_merge: the most draws one merged run takes in a row; the next one starts a new run "
+                     "(prepares in full). 0 or less: no cap")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_INT32(wwe2k14_draw_merge_ab, 0, "WWE2K14",
+                     "wwe2k14_draw_merge A/B: frames per phase, the merge on in even phases and off in odd ones, with the "
+                     "render thread's time in the draws of each phase on the 10 s line. 0: off (merge always on)")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 // wwe2k14 (2026-11-11): see DrawStateLocked (the reuse of the previous chain draw's targets, texture words and viewport)
 // and FillTextures (the header-by-base map).
@@ -172,6 +279,19 @@ REXCVAR_DEFINE_BOOL(sa2_renut_colour_handover, true, "SA2/Renderer",
                     "frame's two copies of the scene (the front buffer and its copy) and the 512x512 passes' copies "
                     "are swaps of images. A draw into the target before then, or a sample that needs the copy's own "
                     "texture, copies it as before. The same pixels. Off: every resolve copied")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// wwe2k14 (2026-11-20, the dark managers): console97's frame capture had every dark character (Elizabeth, Heenan and
+// the others drawn without a wetness map of their own) sample its 1x1 wetness map (t14, 4_4_4_4, resolved whole from a
+// 1x1 colour target at load) through a hand-over view, and the wetness read high: ps 374283EE scales the diffuse by
+// 1 + (c246 - 1) * t14.x with c246 = (0.66, 0, 0, 1), so dark to black. The ones with a wetness map of their own (a
+// 1024x512 resolve, copied) were right, and the PC's copies of the same 1x1 maps too. A copy that small costs nothing.
+REXCVAR_DEFINE_INT32(wwe2k14_resolve_watch_lo, 0, "WWE2K14/Diagnostics",
+                     "Log ([reswatch]) every resolve whose destination's base is at or above this guest address and "
+                     "below wwe2k14_resolve_watch_hi (decimal). 0/0: off");
+REXCVAR_DEFINE_INT32(wwe2k14_resolve_watch_hi, 0, "WWE2K14/Diagnostics", "See wwe2k14_resolve_watch_lo");
+REXCVAR_DEFINE_INT32(wwe2k14_handover_min_texels, 4096, "WWE2K14",
+                     "Colour hand-over (sa2_renut_colour_handover) only for destinations of at least this many texels; "
+                     "smaller resolves are copied. 0: any size (as before 2026-11-20)")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
 REXCVAR_DECLARE(bool, sa2_renut_neon_compare);  // sa2-nx (2026-10-20): backend/queued.cpp
@@ -549,12 +669,16 @@ void SetRootDescriptor(plume::RenderCommandList *cmd, const plume::RenderBufferR
   g_bound.root_set[index] = true;
 }
 
+// wwe2k14 (2026-11-15, wwe2k14_draw_merge): vertex buffer binds recorded so far (the merge's verify and hold read it).
+uint64_t g_vb_binds = 0;
+
 void SetVertexBuffer(plume::RenderCommandList *cmd, const plume::RenderVertexBufferView &view,
                      const plume::RenderInputSlot &slot) {
   Bound::Stream &b = g_bound.streams[slot.index];
   if (b.set && SameReference(b.view.buffer, view.buffer) && b.view.size == view.size &&
       b.slot.stride == slot.stride && b.slot.classification == slot.classification)
     return;
+  ++g_vb_binds;
   cmd->setVertexBuffers(slot.index, &view, 1, &slot);
   b.set = true;
   b.view = view;
@@ -644,6 +768,7 @@ struct PendingStreamFill {
   u8 *host = nullptr;
   StreamKey key{};   // cacheable: the g_stream_cache entry
   bool cacheable = false;
+  bool dynamic = false;  // wwe2k14 (i-stream-cache): not cacheable because its entry is marked dynamic (else no entry)
 };
 struct PendingCopy {
   const u8 *src = nullptr;
@@ -937,6 +1062,8 @@ struct CachedStream {
   uint64_t checked_frame = UINT64_MAX;  // g_stream_cache_frame the copy was last checked in
   uint64_t proven_flush = UINT64_MAX;   // banjo-nx: g_flush_serial the copy was last hashed equal in
   uint64_t exact_frame = UINT64_MAX;    // banjo-nx: g_stream_cache_frame of its last exact check (repeat count)
+  u32 converted = 0;  // wwe2k14 (i-stream-cache): conversions TrackConvertedStream saw (0: first sight)
+  u32 changes = 0;    // wwe2k14 (wwe2k14_stream_volatile): conversions in a row whose bytes had changed
 };
 using StreamCache = std::unordered_map<StreamKey, CachedStream, StreamKeyHash>;
 StreamCache g_stream_cache;
@@ -1028,9 +1155,12 @@ bool PagesClean(const u8 *data, size_t bytes, uint64_t proven) {
   for (; page <= last; ++page) {
     u8 *a = cards + 0xA0000u + page, *c = cards + 0xC0000u + page;
     u8 *e = page ? cards + 0xE0000u + page - 1 : a, *f = page < 0x1000u ? cards + 0x7F000u + page : a;
+    // wwe2k14 (2026-11-15, i-run-early task 2): 1 and 3 (wwe2k14_skin_direct.h kSkinCardSeen) are "no write since a
+    // check"; 0 (a store, a host writer) and 2 (the native skinner) are written.
+    const auto noted = [](u8 v) { return v == 1 || v == ::wwe2k14::skin_direct::kSkinCardSeen; };
     if (diag) {
       ++g_card_diag[0];
-      const bool va = !*a, vc = !*c, ve = !*e, vf = !*f;
+      const bool va = !noted(*a), vc = !noted(*c), ve = !noted(*e), vf = !noted(*f);
       if (va || vc || ve || vf) {
         ++g_card_diag[1];
         g_card_diag[2] += va;
@@ -1043,12 +1173,29 @@ bool PagesClean(const u8 *data, size_t bytes, uint64_t proven) {
                                                   (ve ? 1u << 30 : 0) | (vf ? 1u << 31 : 0);
       }
     }
-    if (!__atomic_load_n(a, __ATOMIC_RELAXED) || !__atomic_load_n(c, __ATOMIC_RELAXED) ||
-        !__atomic_load_n(e, __ATOMIC_RELAXED) || !__atomic_load_n(f, __ATOMIC_RELAXED)) {
-      __atomic_store_n(a, u8(1), __ATOMIC_RELAXED);
-      __atomic_store_n(c, u8(1), __ATOMIC_RELAXED);
-      __atomic_store_n(e, u8(1), __ATOMIC_RELAXED);
-      __atomic_store_n(f, u8(1), __ATOMIC_RELAXED);
+    // wwe2k14 (2026-11-15, i-skin-direct): anything but 1 is written. Guest stores and host writers leave 0; the
+    // native skinner leaves 2 (wwe2k14_skin_direct.h kSkinCard: its own proof that no other writer followed it).
+    // wwe2k14 (2026-11-15, i-run-early task 2): a written card is noted as before (1), except the skinner's 2, which
+    // becomes 3 (kSkinCardSeen) by compare-and-swap: Renut's caches read 3 as 1, and the skinner's copy keeps its proof
+    // (it was refused at the flush whenever any check here had reset its pages' 2 to 1 first). The swap fails only when a
+    // store's 0 landed since the load, which then stays (written again at the next check; no proof for the skinner). A
+    // card already noted (1 or 3) is not written at all.
+    const u8 card_a = __atomic_load_n(a, __ATOMIC_RELAXED), card_c = __atomic_load_n(c, __ATOMIC_RELAXED);
+    const u8 card_e = __atomic_load_n(e, __ATOMIC_RELAXED), card_f = __atomic_load_n(f, __ATOMIC_RELAXED);
+    if (!noted(card_a) || !noted(card_c) || !noted(card_e) || !noted(card_f)) {
+      const auto note = [&noted](u8 *card, u8 seen) {
+        if (seen == ::wwe2k14::skin_direct::kSkinCard) {
+          u8 expected = ::wwe2k14::skin_direct::kSkinCard;
+          __atomic_compare_exchange_n(card, &expected, ::wwe2k14::skin_direct::kSkinCardSeen, false, __ATOMIC_RELAXED,
+                                      __ATOMIC_RELAXED);
+        } else if (!noted(seen)) {
+          __atomic_store_n(card, u8(1), __ATOMIC_RELAXED);
+        }
+      };
+      note(a, card_a);
+      note(c, card_c);
+      note(e, card_e);
+      note(f, card_f);
       g_page_serial[page] = serial;
     }
     if (g_page_serial[page] >= u32(proven))
@@ -1195,7 +1342,25 @@ void TrackConvertedStream(const PendingStreamFill &f) {
   CachedStream &c = it->second;
   if (c.dynamic || c.copy)
     return;
+  // wwe2k14 (2026-11-15, wwe2k14_stream_volatile): a stream rewritten at kVolatileChanges conversions in a row is
+  // hashed again only at every kVolatileProbe-th conversion. Skipped, it keeps stable 0 (its last hash differed) and
+  // no copy: the next draw converts it at the flush, as after a differing hash. A probe that finds the bytes held
+  // zeroes changes, so from then on it is hashed every time and promoted as before.
+  constexpr u32 kVolatileChanges = 8, kVolatileProbe = 16;
+  static const bool volatile_skip = REXCVAR_GET(wwe2k14_stream_volatile);
+  const u32 seen = c.converted++;
+  if (volatile_skip && c.changes >= kVolatileChanges && seen % kVolatileProbe != 0) {
+    banjo::renut_gpu::CountStreamConversion(banjo::renut_gpu::kConvVolatile, 0);
+    return;
+  }
   const uint64_t hash = HashGuestStream(f.key);
+  ::wwe2k14::stageprof::SpikeCount(::wwe2k14::stageprof::kSpStreamHashed);  // wwe2k14 (2026-11-14): wwe2k14_spike_ms
+  const bool same = seen != 0 && hash == c.hash;
+  banjo::renut_gpu::CountStreamConversion(seen == 0 ? banjo::renut_gpu::kConvNew
+                                          : same    ? banjo::renut_gpu::kConvUnpromoted
+                                                    : banjo::renut_gpu::kConvChanged,
+                                          uint64_t(f.count) * f.stride);
+  c.changes = same ? 0 : c.changes + 1;
   c.stable = hash == c.hash ? c.stable + 1 : 0;
   c.hash = hash;
   const u32 bytes = f.count * f.stream.host_stride;
@@ -1210,12 +1375,19 @@ void TrackConvertedStream(const PendingStreamFill &f) {
   ConvertVertices(f.stream, f.guest, f.stride, f.count, f.endian, copy.cpu);
   c.copy = copy;
   c.bytes = bytes;
+  ::wwe2k14::stageprof::SpikeCount(::wwe2k14::stageprof::kSpStreamNew);  // wwe2k14 (2026-11-14): wwe2k14_spike_ms
   c.checked_frame = g_stream_cache_frame;
   c.proven_flush = UINT64_MAX;  // banjo-nx: made at a flush; proven again at its first use after it
   g_stream_cache_bytes += bytes;
 }
 
+// wwe2k14 (2026-11-15, wwe2k14_run_emit): SyncBound's calls so far. Every draw, clear and resolve calls it once at its
+// top, so a draw that finds it one past the previous chain draw's value knows no clear or resolve ran in between (the
+// emitter's bind hold, DrawStateLocked).
+uint64_t g_sync_serial = 0;
+
 void SyncBound(VideoState &s) {
+  ++g_sync_serial;
   if (g_bound.generation != s.list_generation) {
     g_bound = Bound{};
     g_bound.generation = s.list_generation;
@@ -1410,6 +1582,581 @@ static bool OverwritesTarget(uint64_t ps_hash) {
   return !list.empty() && std::find(list.begin(), list.end(), ps_hash) != list.end();
 }
 static uint64_t g_copy_fix_counts[4];  // draws without their depth, depth-only clears, depth takes, colour takes
+
+// ---------------------------------------------------------------------------
+// Heavy-frame scene scale (wwe2k14, 2026-11-13, wwe2k14_heavy_scene_scale)
+// ---------------------------------------------------------------------------
+// After frames of many draws (above wwe2k14_heavy_scene_draws, off again below 23/28 of it, each change held at least
+// 30 frames) the main scene is drawn into the top-left wwe2k14_heavy_scene_scale percent of its targets: the targets
+// keep their size, the scene's draws get a viewport and scissor that much smaller (part clears too; whole clears stay
+// whole). Everything that reads the scene reads it through a resolve, and a resolve of a target holding scaled content
+// is drawn stretched back to the full destination (colour bilinear, depth nearest; the hand-overs and the strip run,
+// which would let textures sample the target's image as it is, are not used for it): every texture made from the
+// scene is full size, so the composite, the blurs, the distortion pass that samples the mid-scene copy and the HUD
+// read what they read before. No game shader reads the pixel position (out/deko3d_shaders: no gl_FragCoord in any).
+//  - The main scene: the colour target and depth target bound together in the most draws of the last frame (at least
+//    100 and 30% of its draws), single-sampled, the same size, at least 640x360, of a format the drawn copy takes.
+//  - This frame's phase: from the frame's start, every draw or clear binding the scene colour or depth (and nothing
+//    else) is scaled; once the scene's depth and its colour have both been resolved, the next draw or bind of other
+//    targets ends it (the 320x180 passes, then the composite and HUD into the same colour target at full size). A
+//    bind of the scene with another target before that (the viewport cannot differ per attachment), a full-size draw
+//    against the scene's depth while it holds the scaled scene, or a resolve that cannot be drawn stretched stops the
+//    feature for the rest of the run, logged once ([heavyscale] stopped); that frame may be wrong.
+//  - Content: each target remembers the size its last write was drawn at (0: full size, else the scaled part's width
+//    and height); a resolve stretches by that size, not by the scale of the frame it happens in, so a change of scale
+//    between frames never stretches a target by the wrong factor, and a resolve after the composite (the front
+//    buffer) is a plain copy again.
+//  - Cost: the scaled frames give up the hand-overs of the scene's end resolves (console72: about 1 ms for the colour
+//    copy and the drawn depth resolve), which the smaller scene must pay for first.
+//
+// Which frames, at what size (2026-11-13, dynamic):
+//  - wwe2k14_scene_scale_auto: by the GPU's measured time a frame (video.cpp CollectGpuTime: the sum of the frame's
+//    command lists' timestamp spans, gaps where the GPU waited on the CPU left out). It is read when a frame slot is
+//    reused, so at a frame's end the newest sample is two frames old (frame N decides N+1 knowing N-2); after a change
+//    the next kLatencySamples samples are dropped (drawn at the old size). Smoothed: the last kWindow samples under
+//    kSpikeUs (load stalls), the largest and smallest left out, the rest averaged; no decision on fewer than
+//    kMinSamples. Steps 100, 80, 70, 60, 50 percent, none below wwe2k14_scene_scale_min. There is no 90: the first step
+//    gives up the ~1 ms of hand-overs, and 90 (0.81 of the pixels) saves about 1.4 of the 7.2 ms scene at 460 MHz,
+//    nothing net; 80 (0.64) saves about 2.6 (1.6 net), 85 would net about 1.0 if the scene were all pixel work, which
+//    it is not (its vertex work stays).
+//    Model of a frame at scale s: T(s) = B * (1 - kSceneShare + kSceneShare * s^2 + kHandOverShare * (s < 1)), B the
+//    frame at full size (kSceneShare 0.5: the scene's 7.2 of a 14 ms match frame; kHandOverShare 0.07: 1 ms of it).
+//    Down: smoothed above wwe2k14_scene_scale_gpu_high_us, at least kDownDwell frames since the last change: to the
+//    largest smaller step predicted at or under high - (high - low) / 4, else the floor. Up: the next larger step
+//    predicted at or under wwe2k14_scene_scale_gpu_low_us in each of the last kUpRun fresh samples, at least the up
+//    dwell (kUpDwell frames, doubled up to kUpDwellMax when a step down follows a step up within kBounceFrames; back to
+//    kUpDwell after kCalmFrames without a step down). One step up at a time. At 100% nothing is scaled: the old path,
+//    hand-overs and all. With no main scene learned the scale goes back to 100.
+//  - wwe2k14_heavy_scene_draws (> 0, with wwe2k14_heavy_scene_scale < 100): frames after a frame of that many draws
+//    (off again below 23/28 of it, each change held 30 frames) are drawn at wwe2k14_heavy_scene_scale at most; with
+//    the auto mode too, the smaller of the two. 0: GPU time only.
+REXCVAR_DEFINE_INT32(wwe2k14_heavy_scene_scale, 100, "WWE2K14",
+                     "Main scene size in percent in heavy frames (wwe2k14_heavy_scene_draws), stretched back at its "
+                     "resolves (100 = off)")
+    .range(50, 100)
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_INT32(wwe2k14_heavy_scene_draws, 0, "WWE2K14",
+                     "Draws in a frame above which the next frames draw the main scene at wwe2k14_heavy_scene_scale "
+                     "at most; off again below 23/28 of it, each change held at least 30 frames (0 = off)")
+    .range(0, 1000000)
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(wwe2k14_scene_scale_auto, false, "WWE2K14",
+                    "Main scene size by the GPU's measured frame time: smaller (steps 80/70/60/50%) while the GPU is "
+                    "over wwe2k14_scene_scale_gpu_high_us, back up when the larger size is predicted under _low_us")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_INT32(wwe2k14_scene_scale_min, 60, "WWE2K14",
+                     "Smallest main scene size in percent of wwe2k14_scene_scale_auto")
+    .range(50, 80)
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_INT32(wwe2k14_scene_scale_gpu_high_us, 15800, "WWE2K14",
+                     "wwe2k14_scene_scale_auto: smoothed GPU time a frame (microseconds) above which the scene is "
+                     "drawn smaller")
+    .range(5000, 40000)
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_INT32(wwe2k14_scene_scale_gpu_low_us, 14000, "WWE2K14",
+                     "wwe2k14_scene_scale_auto: GPU time a frame (microseconds) the next larger size must be predicted "
+                     "under before the scene is drawn larger")
+    .range(4000, 40000)
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+
+namespace heavy {
+constexpr uint32_t kHoldFrames = 30;
+// The GPU-time controller (wwe2k14_scene_scale_auto).
+constexpr uint32_t kSteps[] = {100, 80, 70, 60, 50};
+constexpr uint32_t kStepCount = uint32_t(std::size(kSteps));
+constexpr uint32_t kWindow = 8, kMinSamples = 4, kLatencySamples = 3, kSpikeUs = 40000;
+constexpr uint32_t kDownDwell = 20, kUpDwell = 60, kUpDwellMax = 960, kUpRun = 30, kBounceFrames = 300,
+                   kCalmFrames = 1200;
+constexpr double kSceneShare = 0.5, kHandOverShare = 0.07;
+struct PairCount {
+  HostSurface *colour, *depth;
+  u32 colour_va, depth_va;
+  uint32_t draws;
+};
+struct State {
+  int init = 0;  // 0: settings not read yet; 1 on; -1 off
+  uint32_t percent = 100, on_draws = 0, off_draws = 0;
+  uint32_t draws_percent = 100;  // wwe2k14_heavy_scene_scale while the draw count says heavy (100: not used)
+  // wwe2k14_scene_scale_auto
+  bool autoscale = false;
+  uint32_t floor_step = 0;  // index of the smallest step allowed
+  uint32_t step = 0;        // index into kSteps
+  double high_us = 0.0, low_us = 0.0, down_to_us = 0.0;
+  uint32_t samples[kWindow] = {}, sample_count = 0, sample_next = 0, skip = 0;
+  double smoothed_us = 0.0;
+  uint64_t last_change = 0, last_up = 0, last_down = 0;
+  uint32_t up_dwell = kUpDwell, up_run = 0;
+  uint64_t step_frames[kStepCount] = {}, changes = 0, ups = 0, downs = 0;
+  double smoothed_sum = 0.0;
+  uint64_t smoothed_n = 0;
+  // The main scene (learned), its size and the scaled part, host pixels.
+  HostSurface *colour = nullptr, *depth = nullptr;
+  u32 colour_va = 0, depth_va = 0;
+  uint64_t epoch = 0;
+  uint32_t w = 0, h = 0, sw = 0, sh = 0;
+  float fx = 1.0f, fy = 1.0f;
+  bool active = false;  // frames scaled (the draw-count hysteresis)
+  uint32_t hold = 0;
+  bool phase = false;           // this frame: binds of the scene are scaled
+  bool colour_resolved = false, depth_resolved = false;  // this frame: the scene's scaled colour / depth resolved
+  bool closing = false;  // both: the next draw, or bind of other targets, ends the phase
+  bool drew_scaled = false;
+  // The size the targets' last write was drawn at: 0 x 0 full size, else the scaled part it went to (whole pixels).
+  uint32_t colour_cw = 0, colour_ch = 0, depth_cw = 0, depth_ch = 0;
+  bool colour_uniform = false, depth_uniform = false;  // the last write was a whole clear
+  bool colour_scaled = false, depth_scaled = false;    // the last write was in the phase (its end resolves' marks)
+  uint64_t frame = 0, blocked_until = 0;
+  uint32_t frame_draws = 0;
+  PairCount pairs[8] = {};
+  uint32_t pair_count = 0, last_pair = 0;
+  uint64_t frames = 0, frames_scaled = 0, stretched[2] = {}, aborts = 0, failures = 0, mixed = 0;
+  uint64_t reopens = 0;  // 2026-11-14: the scene drawn on after its resolves, scaled again (HeavyReopenLocked)
+  std::chrono::steady_clock::time_point last_report{};
+};
+State g;
+// The GPU's frame times (CollectGpuTime, render thread under the state lock; atomics all the same), microseconds.
+std::atomic<uint64_t> g_gpu_seq{0};
+std::atomic<uint32_t> g_gpu_us[16];
+// Set by ResolveStateLocked around one resolve of scaled content.
+struct Stretch {
+  bool on = false;
+  const HostSurface *source = nullptr;  // only the resolve's own copy of it (not a hand-over made on the way)
+  float fx = 1.0f, fy = 1.0f, max_x = 0.0f, max_y = 0.0f;
+};
+Stretch g_stretch;
+bool g_no_handover = false;
+}  // namespace heavy
+
+static bool HeavyFormatOk(plume::RenderFormat f) {
+  switch (f) {  // DrawResolveCopy's formats
+  case plume::RenderFormat::R8G8B8A8_UNORM:
+  case plume::RenderFormat::B8G8R8A8_UNORM:
+  case plume::RenderFormat::R16G16B16A16_UNORM:
+  case plume::RenderFormat::R16G16B16A16_FLOAT:
+  case plume::RenderFormat::R16G16_UNORM:
+  case plume::RenderFormat::R8G8_UNORM:
+  case plume::RenderFormat::R8_UNORM:
+  case plume::RenderFormat::R16_UNORM:
+  case plume::RenderFormat::R16_FLOAT:
+  case plume::RenderFormat::R16G16_FLOAT:
+  case plume::RenderFormat::R32_FLOAT:
+  case plume::RenderFormat::R32G32_FLOAT:
+  case plume::RenderFormat::R32G32B32A32_FLOAT:
+    return true;
+  default:
+    return false;
+  }
+}
+
+// The settings, read once (at the first frame's end); true when on.
+static bool HeavyOn() {
+  heavy::State &g = heavy::g;
+  if (g.init == 0) {
+    g.percent = 100;
+    g.draws_percent = uint32_t(std::clamp<int32_t>(REXCVAR_GET(wwe2k14_heavy_scene_scale), 50, 100));
+    g.on_draws = uint32_t(std::max<int32_t>(REXCVAR_GET(wwe2k14_heavy_scene_draws), 0));
+    if (!g.on_draws)
+      g.draws_percent = 100;  // the draw-count trigger is off
+    g.off_draws = uint32_t(uint64_t(g.on_draws) * 23 / 28);
+    g.autoscale = REXCVAR_GET(wwe2k14_scene_scale_auto);
+    const uint32_t min_percent = uint32_t(std::clamp<int32_t>(REXCVAR_GET(wwe2k14_scene_scale_min), 50, 80));
+    g.floor_step = 1;
+    for (uint32_t i = 1; i < heavy::kStepCount; ++i)
+      if (heavy::kSteps[i] >= min_percent)
+        g.floor_step = i;
+    g.high_us = double(REXCVAR_GET(wwe2k14_scene_scale_gpu_high_us));
+    g.low_us = std::min(double(REXCVAR_GET(wwe2k14_scene_scale_gpu_low_us)), g.high_us - 500.0);
+    g.down_to_us = g.high_us - (g.high_us - g.low_us) / 4.0;
+    g.init = -1;
+    if (g.autoscale || g.draws_percent < 100) {
+      if (IsDeko3D() && banjo::renut_gpu::DrawResolvesOn()) {
+        g.init = 1;
+        if (g.autoscale)
+          RGPU_INFO("[heavyscale] on (wwe2k14_scene_scale_auto): the main scene drawn at 100/80/70/60/50% (not below "
+                    "{}%) by the GPU's time a frame, stretched back at its resolves: smaller above {:.2f} ms "
+                    "(to a size predicted at {:.2f} ms), larger when predicted under {:.2f} ms",
+                    heavy::kSteps[g.floor_step], g.high_us / 1000.0, g.down_to_us / 1000.0, g.low_us / 1000.0);
+        if (g.autoscale)  // 2026-11-14
+          RGPU_WARN("[heavyscale] wwe2k14_scene_scale_auto: the GPU-time controller is not built in this tree; only "
+                    "wwe2k14_heavy_scene_draws / wwe2k14_heavy_scene_scale scale the scene");
+        if (g.draws_percent < 100)
+          RGPU_INFO("[heavyscale] on: the main scene drawn at {}% of its size at most, stretched back at its "
+                    "resolves, while frames have more than {} draws (off below {}; each change held {} frames)",
+                    g.draws_percent, g.on_draws, g.off_draws, heavy::kHoldFrames);
+      } else {
+        RGPU_WARN("[heavyscale] the scene scale (wwe2k14_scene_scale_auto / wwe2k14_heavy_scene_scale) needs the "
+                  "deko3d renderer with drawn resolves (banjo_deko3d_draw_resolves): off");
+      }
+    }
+  }
+  return g.init > 0;
+}
+
+static void HeavyDropLocked() {
+  heavy::State &g = heavy::g;
+  g.colour = g.depth = nullptr;
+  g.colour_va = g.depth_va = 0;
+  g.phase = g.colour_resolved = g.depth_resolved = g.closing = false;
+  g.colour_cw = g.colour_ch = g.depth_cw = g.depth_ch = 0;
+  g.colour_uniform = g.depth_uniform = false;
+  g.colour_scaled = g.depth_scaled = false;
+}
+
+// The scaled part for g.percent of the learned scene (whole pixels, edges rounded alike everywhere).
+static void HeavySizeLocked() {
+  heavy::State &g = heavy::g;
+  if (!g.w || !g.h)
+    return;
+  g.sw = std::clamp<uint32_t>(uint32_t((uint64_t(g.w) * g.percent + 50) / 100), 1, g.w);
+  g.sh = std::clamp<uint32_t>(uint32_t((uint64_t(g.h) * g.percent + 50) / 100), 1, g.h);
+  g.fx = float(g.sw) / float(g.w);
+  g.fy = float(g.sh) / float(g.h);
+}
+
+// The learned targets still exist (looked up by their addresses, never read through the pointers while the surface
+// epoch says one may have gone).
+static void HeavyValidLocked() {
+  heavy::State &g = heavy::g;
+  if (!g.colour || SurfaceEpochLocked() == g.epoch)
+    return;
+  if (FindHostSurfaceLocked(g.colour_va) == g.colour && FindHostSurfaceLocked(g.depth_va) == g.depth)
+    g.epoch = SurfaceEpochLocked();
+  else
+    HeavyDropLocked();
+}
+
+// The frame does not go the way the phase assumes: full size for the rest of the run (one frame may be wrong).
+static void HeavyBlockLocked(const char *why) {
+  heavy::State &g = heavy::g;
+  g.phase = false;
+  ++g.aborts;
+  if (g.blocked_until != UINT64_MAX)
+    RGPU_WARN("[heavyscale] stopped: {}; the main scene at full size for the rest of the run", why);
+  g.blocked_until = UINT64_MAX;
+}
+
+// Whether an operation on 't' goes to the scaled part this frame (and the phase's end).
+static bool HeavyScaledLocked(const Targets &t) {
+  heavy::State &g = heavy::g;
+  if (!g.phase)
+    return false;
+  HeavyValidLocked();
+  if (!g.phase)
+    return false;
+  bool has_c = false, other_c = false;
+  for (uint32_t i = 0; i < t.color_count; ++i) {
+    if (!t.colors[i])
+      continue;
+    if (t.colors[i] == g.colour)
+      has_c = true;
+    else
+      other_c = true;
+  }
+  const bool has_d = t.depth && t.depth == g.depth, other_d = t.depth && t.depth != g.depth;
+  if (!has_c && !has_d) {
+    if (g.closing)
+      g.phase = false;  // the scene is done: full size from here on
+    return false;
+  }
+  if (other_c || other_d) {
+    if (g.closing) {
+      g.phase = false;
+      return false;
+    }
+    HeavyBlockLocked("a draw binds the main scene's target with another target");
+    return false;
+  }
+  return true;
+}
+
+// What the targets of 't' hold after a write: 'colours' the colour targets written (bits), 'depth' the depth target;
+// 'whole' a clear of all of it. The size recorded is this frame's scaled part, or 0 (full size) for a full-size write
+// and for a whole clear (one value everywhere is right at any size: a resolve of it, a stretched one or not, is the
+// same, and a full-size draw may test against it). A scaled write that is not whole over content of another size
+// (the scale changed since, or the scene was full size, and the frame did not start with a whole clear) leaves the
+// target mixed: counted ([heavyscale] "writes over content of another size").
+static void HeavyWroteLocked(const Targets &t, bool scaled, u32 colours, bool depth, bool whole = false) {
+  heavy::State &g = heavy::g;
+  const bool part = scaled && !whole;
+  const uint32_t cw = part ? g.sw : 0, ch = part ? g.sh : 0;
+  const auto note = [&](uint32_t &w, uint32_t &h, bool &uniform, bool &in_phase) {
+    if (part && !uniform && (w != cw || h != ch))
+      ++g.mixed;
+    w = cw;
+    h = ch;
+    uniform = whole;
+    in_phase = scaled;
+  };
+  for (uint32_t i = 0; i < t.color_count; ++i)
+    if (t.colors[i] && t.colors[i] == g.colour && (colours & (1u << i)))
+      note(g.colour_cw, g.colour_ch, g.colour_uniform, g.colour_scaled);
+  if (depth && t.depth && t.depth == g.depth)
+    note(g.depth_cw, g.depth_ch, g.depth_uniform, g.depth_scaled);
+}
+
+// A rect in host pixels of the scene's targets, in the scaled part (edges rounded alike everywhere).
+static plume::RenderRect HeavyRectLocked(const plume::RenderRect &r) {
+  const heavy::State &g = heavy::g;
+  const auto x = [&g](int32_t v) {
+    return int32_t((int64_t(std::max(v, 0)) * g.sw + g.w / 2) / g.w);
+  };
+  const auto y = [&g](int32_t v) {
+    return int32_t((int64_t(std::max(v, 0)) * g.sh + g.h / 2) / g.h);
+  };
+  return plume::RenderRect(x(r.left), y(r.top), x(r.right), y(r.bottom));
+}
+
+// A resolve of 's' that is to be stretched (its content was drawn scaled). Once both the scene's scaled depth and its
+// scaled colour have been resolved this frame the scene is closed (the match frame's end: depth then colour, after the
+// mid-scene colour copy; the entrances' strips: depth, then colour): the next draw, or bind of other targets, ends the
+// phase. The mid-scene copy alone (colour) does not.
+// 'cw' x 'ch': the size the source's content was drawn at (its own, not this frame's).
+static bool HeavyStretchLocked(const HostSurface *s, uint32_t &cw, uint32_t &ch) {
+  heavy::State &g = heavy::g;
+  cw = ch = 0;
+  if (g.init <= 0 || !s || !g.colour)
+    return false;
+  HeavyValidLocked();
+  if (s == g.colour && g.colour_scaled) {
+    g.colour_resolved = true;
+    cw = g.colour_cw;
+    ch = g.colour_ch;
+  } else if (s == g.depth && g.depth_scaled) {
+    g.depth_resolved = true;
+    cw = g.depth_cw;
+    ch = g.depth_ch;
+  } else {
+    return false;
+  }
+  if (g.phase && g.colour_resolved && g.depth_resolved)
+    g.closing = true;
+  return cw && ch;  // a whole clear's content (0 x 0): a plain copy is the same
+}
+
+static void HeavyFailedLocked(const char *what) {
+  ++heavy::g.failures;
+  HeavyBlockLocked(what);
+}
+
+struct HeavyStretchScope {
+  // 'cw' x 'ch': the scaled part the source's content is in (HeavyStretchLocked), of the scene's g.w x g.h.
+  HeavyStretchScope(bool on, const HostSurface *source, uint32_t cw, uint32_t ch) {
+    const heavy::State &g = heavy::g;
+    on = on && cw && ch && g.w && g.h;
+    heavy::g_stretch.on = on;
+    heavy::g_stretch.source = source;
+    heavy::g_no_handover = on;
+    if (on) {
+      heavy::g_stretch.fx = float(cw) / float(g.w);
+      heavy::g_stretch.fy = float(ch) / float(g.h);
+      heavy::g_stretch.max_x = float(cw) - 0.5f;
+      heavy::g_stretch.max_y = float(ch) - 0.5f;
+    }
+  }
+  ~HeavyStretchScope() {
+    heavy::g_stretch.on = false;
+    heavy::g_stretch.source = nullptr;
+    heavy::g_no_handover = false;
+  }
+};
+
+// wwe2k14 (2026-11-14, heavyscale reopen): one line naming a draw (its targets, viewport, scissor, shaders, place in
+// the frame and the phase's state), for the stop and the first reopens.
+static void HeavyNameDrawLocked(const char *what, const Targets &t, const plume::RenderViewport &viewport,
+                                const plume::RenderRect &scissor, uint64_t vs_hash, uint64_t ps_hash) {
+  const heavy::State &g = heavy::g;
+  std::string colours;
+  for (uint32_t i = 0; i < t.color_count; ++i) {
+    const HostSurface *c = t.colors[i];
+    if (c)
+      colours += fmt::format("{}{:08X} {}x{} fmt {}{}", colours.empty() ? "" : ", ", c->guest_va, c->width, c->height,
+                             u32(c->format), c == g.colour ? " (scene)" : "");
+  }
+  RGPU_WARN("[heavyscale] {}: frame {} draw {} | colour [{}] depth {:08X}{} | viewport {:.0f},{:.0f} {:.0f}x{:.0f} "
+            "scissor ({},{})-({},{}) | VS {:016X} PS {:016X} | scene depth holds {}x{} of {}x{}, colour {}x{}{}; "
+            "resolved this frame: depth {} colour {}, closing {}",
+            what, g.frame, g.frame_draws, colours, t.depth ? t.depth->guest_va : 0u,
+            t.depth == g.depth ? " (scene)" : "", viewport.x, viewport.y, viewport.width, viewport.height,
+            scissor.left, scissor.top, scissor.right, scissor.bottom, vs_hash, ps_hash, g.depth_cw, g.depth_ch, g.w,
+            g.h, g.colour_cw, g.colour_ch, g.colour_uniform ? " (whole clear)" : "", g.depth_resolved,
+            g.colour_resolved, g.closing);
+}
+
+// wwe2k14 (2026-11-14, heavyscale reopen): a draw at full size against the scene's depth while that depth holds the
+// scaled scene. console78 (logs_sa2_120, 18:18:17: an entrance's first scaled frame, a new scene pair just learned)
+// stopped the feature here: the game resolves the scene's depth and colour and then goes on drawing into the same
+// pair (the "closing" guess - both resolved means the scene is done - is wrong in those frames). Such a draw is the
+// scene going on: its depth test must be in the scaled part, so the phase is opened again (scaled; the resolves made
+// in between were stretched, so whatever samples them reads full-size textures as before) when it binds the scene's
+// targets only, the depth holds this frame's scaled part and the colour, if bound, holds the scaled part or a whole
+// clear. Anything else (another colour target with the scene's depth, a frame not scaled) still stops the feature.
+static bool HeavyReopenLocked(const Targets &t) {
+  heavy::State &g = heavy::g;
+  if (!g.active || g.percent >= 100 || !g.colour || g.frame < g.blocked_until)
+    return false;
+  if (g.depth_cw != g.sw || g.depth_ch != g.sh || !g.depth_scaled)
+    return false;
+  for (uint32_t i = 0; i < t.color_count; ++i) {
+    if (!t.colors[i])
+      continue;
+    if (t.colors[i] != g.colour)
+      return false;
+    if (!g.colour_uniform && (g.colour_cw != g.sw || g.colour_ch != g.sh))
+      return false;
+  }
+  g.phase = true;
+  g.closing = g.colour_resolved = g.depth_resolved = false;
+  ++g.reopens;
+  return true;
+}
+
+// A draw into 't' with this viewport and scissor (computed and cached at full size): counted, and scaled when it is the
+// scene's.
+static void HeavyDrawLocked(const Targets &t, plume::RenderViewport &viewport, plume::RenderRect &scissor,
+                            uint64_t vs_hash, uint64_t ps_hash) {
+  heavy::State &g = heavy::g;
+  ++g.frame_draws;
+  if (t.color_count == 1 && t.colors[0] && t.depth) {
+    HostSurface *c = t.colors[0], *d = t.depth;
+    heavy::PairCount *p = nullptr;
+    if (g.last_pair < g.pair_count && g.pairs[g.last_pair].colour == c && g.pairs[g.last_pair].depth == d) {
+      p = &g.pairs[g.last_pair];
+    } else {
+      for (uint32_t i = 0; i < g.pair_count && !p; ++i) {
+        if (g.pairs[i].colour == c && g.pairs[i].depth == d) {
+          p = &g.pairs[i];
+          g.last_pair = i;
+        }
+      }
+      if (!p && g.pair_count < std::size(g.pairs)) {
+        g.pairs[g.pair_count] = heavy::PairCount{c, d, c->guest_va, d->guest_va, 0};
+        g.last_pair = g.pair_count;
+        p = &g.pairs[g.pair_count++];
+      }
+    }
+    if (p)
+      ++p->draws;
+  }
+  // The scene's end resolves were made: the first draw after them is the post-processing's (the clears in between,
+  // the strips' clear-after, stay in the scaled part).
+  if (g.closing)
+    g.phase = false;
+  bool scaled = HeavyScaledLocked(t);
+  // A full-size draw against the scene's depth while it holds the scaled scene: the scene went on after the phase
+  // ended (opened again, HeavyReopenLocked), or a pass tests it at full size (wrong this frame; never again).
+  // 2026-11-14: content drawn at the full size (a "scaled" part of w x h) is not scaled.
+  if (!scaled && t.depth && t.depth == g.depth && g.depth_cw && (g.depth_cw != g.w || g.depth_ch != g.h) &&
+      g.blocked_until != UINT64_MAX) {
+    if (HeavyReopenLocked(t)) {
+      scaled = true;
+      static uint32_t logged = 0;
+      if (logged++ < 8)
+        HeavyNameDrawLocked("the scene went on after its resolves: scaled again", t, viewport, scissor, vs_hash,
+                            ps_hash);
+    } else {
+      HeavyNameDrawLocked("stopping at", t, viewport, scissor, vs_hash, ps_hash);
+      HeavyBlockLocked("a full-size draw used the main scene's depth while it held the scaled scene");
+    }
+  }
+  HeavyWroteLocked(t, scaled, ~0u, true);
+  if (!scaled)
+    return;
+  g.drew_scaled = true;
+  viewport.x *= g.fx;
+  viewport.y *= g.fy;
+  viewport.width *= g.fx;
+  viewport.height *= g.fy;
+  scissor = HeavyRectLocked(scissor);
+}
+
+// At the end of a frame (render thread, AdvanceStreamCacheFrameLocked): learn the scene, decide the next frame.
+static void HeavyFrameLocked() {
+  if (!HeavyOn())
+    return;
+  heavy::State &g = heavy::g;
+  ++g.frame;
+  ++g.frames;
+  if (g.drew_scaled) {
+    ++g.frames_scaled;
+    ::wwe2k14::stageprof::SpikeCount(::wwe2k14::stageprof::kSpScaled);  // wwe2k14 (2026-11-14): wwe2k14_spike_ms
+  }
+  const heavy::PairCount *best = nullptr;
+  for (uint32_t i = 0; i < g.pair_count; ++i)
+    if (!best || g.pairs[i].draws > best->draws)
+      best = &g.pairs[i];
+  if (best && best->draws >= 100 && uint64_t(best->draws) * 10 >= uint64_t(g.frame_draws) * 3 &&
+      (best->colour != g.colour || best->depth != g.depth)) {
+    HostSurface *c = FindHostSurfaceLocked(best->colour_va), *d = FindHostSurfaceLocked(best->depth_va);
+    if (c && d && c == best->colour && d == best->depth && c->texture && d->texture && !c->depth && d->depth &&
+        c->width >= 640 && c->height >= 360 && d->width == c->width && d->height == c->height &&
+        c->samples == plume::RenderSampleCount::COUNT_1 && d->samples == plume::RenderSampleCount::COUNT_1 &&
+        c->scale.code == 0 && d->scale.code == 0 && HeavyFormatOk(c->format)) {
+      HeavyDropLocked();
+      g.colour = c;
+      g.depth = d;
+      g.colour_va = best->colour_va;
+      g.depth_va = best->depth_va;
+      g.epoch = SurfaceEpochLocked();
+      g.w = c->width;
+      g.h = c->height;
+      g.sw = std::max<uint32_t>(1, uint32_t((uint64_t(g.w) * g.percent + 50) / 100));
+      g.sh = std::max<uint32_t>(1, uint32_t((uint64_t(g.h) * g.percent + 50) / 100));
+      g.fx = float(g.sw) / float(g.w);
+      g.fy = float(g.sh) / float(g.h);
+      static uint32_t logged = 0;
+      if (logged++ < 16)  // 2026-11-14 reconcile: the heavy-frame size (draws_percent), not the current one
+        RGPU_INFO("[heavyscale] main scene: colour {:08X} {}x{} format {}, depth {:08X} ({} of {} draws); {}x{} in "
+                  "heavy frames", g.colour_va, g.w, g.h, u32(c->format), g.depth_va, best->draws, g.frame_draws,
+                  uint32_t((uint64_t(g.w) * g.draws_percent + 50) / 100),
+                  uint32_t((uint64_t(g.h) * g.draws_percent + 50) / 100));
+    }
+  }
+  HeavyValidLocked();
+  if (g.colour && (g.colour->width != g.w || g.colour->height != g.h || g.depth->width != g.w ||
+                   g.depth->height != g.h))
+    HeavyDropLocked();  // rebuilt at another size: learned again
+  if (g.hold)
+    --g.hold;
+  // wwe2k14 (2026-11-14, s-camera-cut-spikes cause 3): on at once whenever the count crosses on_draws (a heavy shot
+  // returning within the off hold drew at 100% until it ran out); the 30-frame hold now only delays turning off.
+  if (!g.active && g.frame_draws > g.on_draws) {
+    g.active = true;
+    g.hold = heavy::kHoldFrames;
+  } else if (!g.hold && g.active && g.frame_draws < g.off_draws) {
+    g.active = false;
+    g.hold = heavy::kHoldFrames;
+  }
+  // wwe2k14 (2026-11-14): the size of the frames to come. Before, g.percent stayed 100 (never set from the setting):
+  // console78/79 logged "drew the main scene at 100% (1280x720)" - the phase ran at full size, giving up the end
+  // resolves' hand-overs (stretched resolves at a factor of 1) for nothing. The GPU-time controller
+  // (wwe2k14_scene_scale_auto) is not built: only the draw-count trigger sets the size; no phase at 100.
+  const uint32_t want = g.active ? g.draws_percent : 100;
+  if (want != g.percent) {
+    g.percent = want;
+    HeavySizeLocked();
+  }
+  g.phase = g.active && g.percent < 100 && g.colour && g.frame >= g.blocked_until;
+  g.colour_resolved = g.depth_resolved = g.closing = false;
+  ::wwe2k14::stageprof::g_spike_hold.store(g.active ? g.hold : 0, std::memory_order_relaxed);  // wwe2k14_spike_ms
+  g.drew_scaled = false;
+  g.frame_draws = 0;
+  g.pair_count = 0;
+  g.last_pair = 0;
+  const auto now = std::chrono::steady_clock::now();
+  if (g.last_report == std::chrono::steady_clock::time_point{})
+    g.last_report = now;
+  const double since = std::chrono::duration<double>(now - g.last_report).count();
+  if (since >= 10.0) {
+    RGPU_INFO("[heavyscale] {:.1f} s: {} of {} frames drew the main scene at {}% ({}x{}); stretched resolves: {} "
+              "colour, {} depth; {} stop events ({} of them a resolve that could not stretch); {} reopens, {} writes "
+              "over content of another size{}",
+              since, g.frames_scaled, g.frames, g.draws_percent, uint32_t((uint64_t(g.w) * g.draws_percent + 50) / 100),
+              uint32_t((uint64_t(g.h) * g.draws_percent + 50) / 100), g.stretched[0], g.stretched[1], g.aborts,
+              g.failures, g.reopens, g.mixed, g.blocked_until == UINT64_MAX ? "; stopped for the run" : "");
+    g.frames = g.frames_scaled = g.stretched[0] = g.stretched[1] = g.aborts = g.failures = g.reopens = g.mixed = 0;
+    g.last_report = now;
+  }
+}
 
 // wwe2k14 (2026-11-11, wwe2k14_gpu_resolve_split): the GPU profile's resolve time by copy: what kind (a resolve the
 // hand-over did not take, or a handed-over one made after all when its target was bound again), which way (drawn or
@@ -2106,8 +2853,10 @@ constexpr std::array<u32, 256> kGroupByteRegisters = [] {
 }();
 
 // One stage's float constants (see above); 'ubo' its buffer's address.
+// wwe2k14 (2026-11-15, wwe2k14_draw_merge): 'push_out', when given, gets the groups pushed (bit 63 - group).
 void PushFloatConstants(plume::RenderCommandList *cmd, const FloatConstants &constants, const u32 used[8],
-                        ConstantUpload &last, const ShaderCacheEntry *entry, uint64_t ubo) {
+                        ConstantUpload &last, const ShaderCacheEntry *entry, uint64_t ubo,
+                        uint64_t *push_out = nullptr) {
   const GroupSummary &summary = SummaryOf(used);
   const ShaderCacheEntry *literals = entry && entry->literalCount ? entry : nullptr;
   // The shader's literal registers, when the buffer holds them (literal_regs is exactly one shader's): a shader that
@@ -2149,6 +2898,8 @@ void PushFloatConstants(plume::RenderCommandList *cmd, const FloatConstants &con
     if (diff)
       push |= uint64_t(1) << bit;
   }
+  if (push_out)
+    *push_out = push;
   // The updates, a run of consecutive groups at a time.
   uint64_t pushed_bytes = 0;
   bool overwrote_literal = false;
@@ -2252,6 +3003,84 @@ inline bool SharedLineDiffers(const u8 *a, const u8 *b, u32 n) {
   return sa2::renut::Line64Differs(a, b, neon);
 }
 
+// wwe2k14 (2026-11-15, wwe2k14_run_fast): the keys PushSharedConstants and DrawStateLocked's run lines read at every
+// draw, latched once into plain bools. A function's static const is a guard load (an acquire) at every call: the line
+// compare above made two a compared line, the hottest part of PushSharedConstants in console80's profile (38 of its
+// 48 render-thread samples on heavy frames at the compare loop). Read and latched only under State().mutex.
+struct RunKeys {
+  bool ready = false;
+  bool run_fast = false, inline_on = false, neon = false;
+  uint32_t verify_first = 0, verify_every = 0;
+  // wwe2k14 (2026-11-15, wwe2k14_run_early): the early run path and its verify (DrawStateLocked).
+  bool run_early = false;
+  uint32_t early_first = 0, early_every = 0;
+  // wwe2k14 (2026-11-15, wwe2k14_run_emit): the run emitter (requires run_early) and its verify (DrawStateLocked).
+  bool run_emit = false;
+  uint32_t emit_first = 0, emit_every = 0;
+  // wwe2k14 (2026-11-15, wwe2k14_draw_merge): the merge (counted on deko3d with the pushed constants; taken only with
+  // run_emit), its verify by runs, its run cap and its A/B frames per phase.
+  bool draw_merge = false;
+  uint32_t merge_first = 0, merge_every = 0, merge_max = 0, merge_ab = 0;
+};
+RunKeys g_run_keys;
+[[gnu::noinline]] void LatchRunKeys() {
+  RunKeys k;
+  k.run_fast = REXCVAR_GET(wwe2k14_run_fast);
+  k.inline_on = REXCVAR_GET(sa2_renut_inline_line_compare);
+  k.neon = REXCVAR_GET(sa2_renut_neon_compare);
+  k.verify_first = uint32_t(std::max(REXCVAR_GET(wwe2k14_run_fast_verify), 0));
+  k.verify_every = uint32_t(std::max(REXCVAR_GET(wwe2k14_run_fast_verify_every), 0));
+  k.run_early = k.run_fast && REXCVAR_GET(wwe2k14_run_early);
+  k.early_first = uint32_t(std::max(REXCVAR_GET(wwe2k14_run_early_verify), 0));
+  k.early_every = uint32_t(std::max(REXCVAR_GET(wwe2k14_run_early_verify_every), 0));
+  k.run_emit = k.run_early && REXCVAR_GET(wwe2k14_run_emit);
+  k.emit_first = uint32_t(std::max(REXCVAR_GET(wwe2k14_run_emit_verify), 0));
+  k.emit_every = uint32_t(std::max(REXCVAR_GET(wwe2k14_run_emit_verify_every), 0));
+  k.draw_merge = REXCVAR_GET(wwe2k14_draw_merge);
+  k.merge_first = uint32_t(std::max(REXCVAR_GET(wwe2k14_draw_merge_verify), 0));
+  k.merge_every = uint32_t(std::max(REXCVAR_GET(wwe2k14_draw_merge_verify_every), 0));
+  k.merge_max = uint32_t(std::max(REXCVAR_GET(wwe2k14_draw_merge_max), 0));
+  k.merge_ab = uint32_t(std::max(REXCVAR_GET(wwe2k14_draw_merge_ab), 0));
+  k.ready = true;
+  g_run_keys = k;
+}
+inline const RunKeys &RunKeysLocked() {
+  if (!g_run_keys.ready) [[unlikely]]
+    LatchRunKeys();
+  return g_run_keys;
+}
+
+// wwe2k14 (2026-11-15, wwe2k14_run_fast): what the last push's draw left in the shared constants' lines 8, 15 and
+// 17-21 depends on beyond the device chunks, targets and viewport the run test checks (DrawStateLocked): 'clean' when
+// it wrote there only what a draw without fetches, memexport, points or tessellation writes (zeros, and the values
+// the render state, targets and viewport give), whether it kept a pixel shader (the alpha test words), its memexport
+// buffer (the address word) and the A/B half.
+struct RunPush {
+  bool clean = false;
+  bool ps = false;
+  const void *memexport = nullptr;
+  int ab_off = 0;
+};
+RunPush g_run_push;
+bool g_run_disabled = false;  // a verify found a difference: the run lines are off for the rest of the run
+uint64_t g_run_draws = 0;     // run draws so far (the verify's first N and every Kth count them)
+// Lines 8 (booleans, screen offset and scale, alpha test, fetch data address), 15 (memexport address, screen space,
+// fetch data size, memexport windows 0-2) and 17-21 (bound fetches 2-15, point state, viewport size, resolution scale,
+// FLT_MAX, pixel origin, padding). Line 16 (memexport window 3, tessellation with the first vertex, bound fetches 0-1)
+// changes at nearly every draw and is always compared.
+constexpr u32 kRunLines = (1u << 8) | (1u << 15) | (0x1Fu << 17);
+// The counts for the 10 s line (ChainReuseReport): written by the render thread alone (load + store, no atomic
+// read-modify-write at each draw), read as running totals by the report.
+enum RunFastCount : u32 { kRunHit, kRunMiss, kRunMissPush, kRunMissKind, kRunMissChunks, kRunMissTargetsNew,
+                          kRunMissViewport, kRunVerified, kRunDifferences, kRunCounts };
+std::atomic<uint64_t> g_run_counts[kRunCounts];
+inline void RunCount(u32 i) {
+  g_run_counts[i].store(g_run_counts[i].load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+}
+// wwe2k14 (2026-11-15, wwe2k14_run_early): the chain draw whose push was the last one and that push's count (they were
+// statics of DrawStateLocked's push block; the early test at the top of the draw reads them too).
+uint64_t g_texture_push_seq = 0, g_texture_push_count = 0;
+
 // sa2-nx (2026-10-20, sa2_renut_chain_reuse): the pushes counted; 'equal_lines' (bit i = 64-byte line i) are lines the
 // buffer holds already: the texture words of a chain draw that are the previous draw's when it pushed last, and the
 // vertex fetch slots a draw without fetches leaves zero when the last push's were zero too.
@@ -2275,6 +3104,34 @@ void PushSharedConstants(plume::RenderCommandList *cmd, const SharedConstants &s
     std::memcpy(held, now, kSize);
     g_bound.pushed_shared_valid = true;
     pushed_bytes = kSize;
+  } else if (const RunKeys &rk = RunKeysLocked(); rk.run_fast) {
+    // wwe2k14 (2026-11-15, wwe2k14_run_fast): first which lines differ (bit i: line i), in one pass with the compare
+    // keys latched, then each run of consecutive differing lines pushed. Exact: the set is the loop's below (a line
+    // outside 'equal_lines' whose bytes differ from the held ones; the compares read 'held' before any of it is
+    // written, as the loop's do, since a run's copy touches only its own lines), and the runs are the same maximal
+    // runs of consecutive lines in the same order: the same updates, and 'held' ends the same.
+    constexpr u32 kLines = (kSize + kLine - 1) / kLine;
+    static_assert(kLines <= 31);
+    u32 differ = 0;
+    for (u32 i = 0; i < kLines; ++i) {
+      if ((equal_lines >> i) & 1u)
+        continue;
+      const u32 at = i * kLine;
+      const u32 n = std::min(kLine, kSize - at);
+      const bool d = (n == kLine && rk.inline_on) ? sa2::renut::Line64Differs(held + at, now + at, rk.neon)
+                                                  : std::memcmp(held + at, now + at, n) != 0;
+      differ |= u32(d) << i;
+    }
+    while (differ) {
+      const u32 first = u32(std::countr_zero(differ));
+      const u32 count = u32(std::countr_one(differ >> first));
+      const u32 at = first * kLine;
+      const u32 end = std::min((first + count) * kLine, kSize);
+      plume::Deko3DPushUniform(cmd, ubo, kSize, at, now + at, end - at);
+      std::memcpy(held + at, now + at, end - at);
+      pushed_bytes += end - at;
+      differ &= ~(((1u << count) - 1u) << first);
+    }
   } else {
     for (u32 at = 0; at < kSize;) {
       const u32 n = std::min(kLine, kSize - at);
@@ -2346,10 +3203,29 @@ std::unordered_map<u32, u32> g_wwe_header_by_base;
 struct ReuseKeys {
   bool ready = false;
   bool bytes = false, stats = false, header_memo = false, fetch_skip = false;
+  // wwe2k14 (2026-11-15, render-thread CPU): DrawStateLocked's other per-draw keys, which were function statics (a
+  // guard load, an acquire, at each draw for each: console80's heavy-frame profile has 10 render-thread samples on
+  // the two diagnostic dumps' guards alone). Same values, read once.
+  bool bind_log = false, const_dump = false, chain_reuse = false, chain_verify = false, partial_clear = false;
+  bool fetch_data_unread = false, fetch_slots_skip = false, draw_run = false, draw_log = false;
+  uint64_t stream_dump_vs = 0;  // banjo_renut_diag_stream_dump_vs, parsed (0: off)
 };
 ReuseKeys g_reuse_keys;
 [[gnu::noinline]] void LatchReuseKeys() {
   ReuseKeys k;
+  k.bind_log = REXCVAR_GET(wwe2k14_bind_log) > 0;
+  k.const_dump = !std::string(REXCVAR_GET(wwe2k14_const_dump_ps)).empty();
+  k.chain_reuse = REXCVAR_GET(sa2_renut_chain_reuse);
+  k.chain_verify = k.chain_reuse && REXCVAR_GET(sa2_renut_chain_reuse_verify);
+  k.partial_clear = REXCVAR_GET(sa2_renut_shared_partial_clear);
+  k.fetch_data_unread = REXCVAR_GET(sa2_renut_fetch_data_unread);
+  k.fetch_slots_skip = REXCVAR_GET(sa2_renut_fetch_slots_skip);
+  k.draw_run = k.chain_reuse && REXCVAR_GET(wwe2k14_draw_run);
+  k.draw_log = !REXCVAR_GET(sa2_renut_lean_diagnostics) || REXCVAR_GET(banjo_renut_diag_draw_log_s) > 0;
+  {
+    const std::string v = REXCVAR_GET(banjo_renut_diag_stream_dump_vs);
+    k.stream_dump_vs = v.empty() ? 0ull : uint64_t(std::strtoull(v.c_str(), nullptr, 16));
+  }
   k.bytes = REXCVAR_GET(wwe2k14_reuse_bytes);
   k.stats = REXCVAR_GET(wwe2k14_reuse_stats);
   k.header_memo = REXCVAR_GET(wwe2k14_header_by_base_memo);
@@ -2368,6 +3244,13 @@ inline const ReuseKeys &ReuseKeysLocked() {
 // render thread, read and cleared by the 10 s report on the game thread (ChainReuseReport).
 enum ReusePath : u32 { kReuseTargets, kReuseTextures, kReuseViewport, kReuseKey, kReusePipeline, kReusePaths };
 std::atomic<uint64_t> g_reuse_counts[kReusePaths][3];
+// wwe2k14 (2026-11-14, wwe2k14_draw_run): chain draws whose key test ran with the run test on: [0] reused with no chunk
+// changed, [1] reused only by the byte compare (the draw run's hits), [2] not reused. Printed on the 10 s line whenever
+// wwe2k14_draw_run is on, independent of wwe2k14_reuse_stats. [3..8]: the misses by their first failing test (seq break,
+// key bytes differ, shaders, declaration/primitive/instancing/alpha test, targets/surface epoch, A/B half).
+enum DrawRunMiss : u32 { kRunMissSeq, kRunMissState, kRunMissShader, kRunMissLayout, kRunMissTargets, kRunMissAb,
+                         kRunMisses };
+std::atomic<uint64_t> g_draw_run_counts[3 + kRunMisses];
 void CountReuse(u32 path, bool hit, bool by_bytes = false) {
   g_reuse_counts[path][hit ? 0 : 1].fetch_add(1, std::memory_order_relaxed);
   if (by_bytes)
@@ -2527,6 +3410,9 @@ struct Geometry {
   // Tessellated draws: one instance per patch, the streams per instance.
   u32 instance_count = 1;
   bool per_instance = false;
+  // wwe2k14 (2026-11-15, wwe2k14_draw_merge): made without an allocation of this draw (the index cache's copy, or a
+  // plain non-indexed range): the same inputs in the same flush interval and frame give the same Geometry again.
+  bool reusable = false;
 };
 
 // Reads 'count' guest indices into g_indices.
@@ -2671,6 +3557,7 @@ bool CachedIndexDraw(const IndexKey &key, const DrawCall &call, Geometry &g) {
   g.index_view = plume::RenderIndexBufferView(
       c.copy.Ref(), c.bytes,
       c.wide ? plume::RenderFormat::R32_UINT : plume::RenderFormat::R16_UINT);
+  g.reusable = true;  // wwe2k14 (2026-11-15, wwe2k14_draw_merge)
   return true;
 }
 
@@ -2792,6 +3679,7 @@ bool PrepareGeometry(const GuestDevice &device, const DrawCall &call, Geometry &
       max_index = call.count - 1;
     } else {
       g.vertex_count = call.count;
+      g.reusable = true;  // wwe2k14 (2026-11-15, wwe2k14_draw_merge): derived from the call alone
     }
   }
 
@@ -3179,6 +4067,7 @@ bool BindStreams(const GuestDevice &device, const DrawCall &call, const ShaderRe
         fill.host = static_cast<u8 *>(alloc.cpu);
         fill.key = key;
         fill.cacheable = cached && !cached->dynamic;
+        fill.dynamic = cached && cached->dynamic;
         g_stream_fills.push_back(std::move(fill));
         AddQueuedStream(key, alloc);
       }
@@ -4383,10 +5272,22 @@ void FinishRecordingLocked(VideoState &) {
 void FlushVertexFillsLocked() {
   ++g_flush_serial;  // banjo-nx: banjo_renut_exact_streams' intervals
   banjo::renut_gpu::CountKick();
+  ::wwe2k14::stageprof::SpikeCount(::wwe2k14::stageprof::kSpStreamConv, g_stream_fills.size());  // wwe2k14 (2026-11-14): wwe2k14_spike_ms
+  // wwe2k14 (2026-11-15, i-skin-direct, wwe2k14_skin_direct): a stream of the CPU skinning's output is copied from the
+  // skinner's own conversion of it when that is current (wwe2k14_skin_direct.h; 1 only counts them). The cards are its
+  // proof that no other writer followed the skinner: passed only while the generated code marks them.
+  static const bool skin_direct = ::wwe2k14::skin_direct::Mode() != 0;
+  u8 *const skin_cards = skin_direct && banjo::renut_gpu::StoreCardsOn() ? StoreCards() : nullptr;
   for (const PendingStreamFill &f : g_stream_fills) {
-    ConvertVertices(f.stream, f.guest, f.stride, f.count, f.endian, f.host);
+    if (!skin_direct || !::wwe2k14::skin_direct::Fill(f.stream, f.guest, f.stride, f.count, f.endian, f.host,
+                                                      PhysicalOf(f.guest), skin_cards))
+      ConvertVertices(f.stream, f.guest, f.stride, f.count, f.endian, f.host);
+    banjo::renut_gpu::CountStreamConverted(uint64_t(f.count) * f.stride);  // wwe2k14 (i-stream-cache)
     if (f.cacheable)
       TrackConvertedStream(f);
+    else
+      banjo::renut_gpu::CountStreamConversion(f.dynamic ? banjo::renut_gpu::kConvDynamic
+                                                        : banjo::renut_gpu::kConvUncached, 0);
   }
   g_stream_fills.clear();
   ++g_queued_generation;  // banjo-nx (2026-10-19): the table emptied
@@ -4468,14 +5369,340 @@ void DrawLog(const DrawCall &call, const Geometry &geometry, const ShaderRecord 
             export_count);
 }
 
+// wwe2k14 (2026-11-15, wwe2k14_run_early): the early run path's counts for the 10 s line (render thread writes, load +
+// store; the report reads running totals). kEarlyHit: the early test passed; kEarlyTaken: the draw skipped the front
+// half (a hit that is neither verified nor dropped); kEarlyDropped: a hit whose texture memo or push no longer held at
+// the shared constants (targets and pixel-shader decision still taken, the rest derived); kEarlyVerified: a hit run
+// through the full path and compared; kEarlyDifferences: compares that differed (each turns the path off). The misses
+// by their first failing test: seq (not the next draw of the chain after a stored one), shape (shaders, declaration,
+// primitive, exports, settings), state (device chunks, epochs, tiles, predication, A/B, memos, texture headers, target
+// descriptors), push (the previous draw's push not the last, or not clean).
+enum EarlyCountIndex : u32 { kEarlyHit, kEarlyTaken, kEarlyDropped, kEarlyVerified, kEarlyDifferences, kEarlyMissSeq,
+                             kEarlyMissShape, kEarlyMissState, kEarlyMissPush, kEarlyCounts };
+std::atomic<uint64_t> g_early_counts[kEarlyCounts];
+inline void EarlyCount(u32 i) {
+  g_early_counts[i].store(g_early_counts[i].load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+}
+// A verify found a difference: the early path is off for the rest of the run (the render thread writes it; relaxed:
+// the report only prints it).
+std::atomic<bool> g_early_disabled{false};
+uint64_t g_early_hits = 0;      // early hits so far (the verify's first N and every Kth count them)
+
+// wwe2k14 (2026-11-15, TASK 2 of i-run-emit): the early test's "state" misses by what differed (a miss counts in every
+// bin that differed; the target descriptor words are read only when nothing else differed). With wwe2k14_run_emit the
+// fetch and texture-word chunks never miss (the texture memo decides), and the target, 0x29C0 and predication bins count
+// words that differ, not chunks.
+enum EarlyStateWhy : u32 { kWhyFetch, kWhyTexWords, kWhyTargets, kWhyRender, kWhy29C0, kWhyPredication, kWhyTargetsMemo,
+                           kWhyViewportMemo, kWhyTexturesMemo, kWhyKeyMemo, kWhyAb, kWhyMemExport, kWhyDesc, kWhyCount };
+std::atomic<uint64_t> g_early_why[kWhyCount];
+
+// wwe2k14 (2026-11-15, wwe2k14_run_emit; i-run-emit.md): the run emitter's counts for the 10 s line (render thread
+// writes, load + store). kEmitDelta*: early hits that only the widened test let through (a chunk of the texture fetch
+// constants / texture words, of the index buffer and streams, a target, 0x29C0 or predication chunk changed with its
+// words the same); kEmitFilled: an early draw whose texture memo missed, filled again instead of dropped; kEmitBound:
+// emitted (the bind block skipped), by class (const only / textures filled / stream chunks changed); kEmitPipe: the
+// pipeline block skipped; kEmitRef*: early draws that bound in full, by the first failing hold test.
+enum EmitCountIndex : u32 {
+  kEmitDeltaHit, kEmitDeltaTex, kEmitDeltaStreams, kEmitDeltaTargets, kEmitDeltaViewport, kEmitFilled, kEmitBound,
+  kEmitClassConst, kEmitClassTextures, kEmitClassStreams, kEmitPipe, kEmitRefPipeMemo, kEmitRefSeq, kEmitRefList,
+  kEmitRefOps, kEmitRefPipeline, kEmitRefFramebuffer, kEmitRefSurfaces, kEmitRefUniforms,
+  kEmitVerified, kEmitDifferences, kEmitCounts
+};
+std::atomic<uint64_t> g_emit_counts[kEmitCounts];
+inline void EmitCount(u32 i) {
+  g_emit_counts[i].store(g_emit_counts[i].load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+}
+std::atomic<bool> g_emit_disabled{false};  // a verify found a difference: the emitter is off for the run
+uint64_t g_emit_draws = 0;                 // emitted and widened draws so far (the verify's first N / every Kth)
+bool g_emit_dependent = false;  // this draw's early path relies on the emitter (a widened hit or a texture fill)
+// The early test's delta bits (EarlyTestLocked's 'delta').
+constexpr u32 kDeltaTex = 1, kDeltaStreams = 2, kDeltaTargets = 4, kDeltaViewport = 8;
+// What the last chain draw that completed left bound, for the next early draw's hold test (DrawStateLocked). 'seq' is
+// set to 0 at the top of every draw and to the draw's chain seq at its end, so a draw that returned early (or any
+// non-chain draw) breaks the run.
+struct EmitState {
+  uint64_t seq = 0, generation = 0, sync = 0;
+  uint64_t surface_epoch = 0, framebuffer_epoch = 0;  // right after its BindTargets (BindTargets' framebuffer memo)
+  const plume::RenderFramebuffer *framebuffer = nullptr;
+  const plume::RenderPipeline *pipeline = nullptr;
+  uint64_t pushed_address = 0;
+};
+EmitState g_emit;
+
+// A verified emitter draw (or widened hit) whose full path differs: logged, and the emitter off for the rest of the run
+// (the draw keeps the full path's state; run_early stays on).
+void EmitDifference(const char *field, const std::string &detail, uint64_t seq, const ShaderRecord *vs,
+                    const ShaderRecord *ps) {
+  EmitCount(kEmitDifferences);
+  g_emit_disabled.store(true, std::memory_order_relaxed);
+  static uint32_t logged = 0;
+  if (logged++ < 16)
+    RGPU_WARN("[runemit] DIFFERENCE: {} ({}) at emitter draw {} (chain seq {}, VS {:016X} PS {:016X}); the run emitter "
+              "is off for the run (wwe2k14_run_emit_verify)",
+              field, detail, g_emit_draws, seq, vs ? vs->hash : 0ull, ps ? ps->hash : 0ull);
+}
+
+// ---------------------------------------------------------------------------
+// wwe2k14 (2026-11-15, wwe2k14_draw_merge; i-draw-merge.md): constants-only draws
+// ---------------------------------------------------------------------------
+// A "constants-only" draw is a chain draw whose previous chain draw completed just before it (no clear, resolve or
+// read-back in between: SyncBound's count), with no device chunk outside the float constants changed (ChainHint covers
+// every byte but the float constants), the same draw call, vertex and pixel shader records and declaration. A run is a
+// maximal sequence of draws each constants-only to the one before (length 1: a draw no constants-only draw follows).
+// Tier b (shipped): such a draw takes the previous draw's Geometry (when that was made with no allocation of its own and
+// the index buffer object's words are the same, in the same flush interval and frame: PrepareGeometry would answer the
+// same) and, when the run emitter held its binds, leaves the vertex streams the previous draw bound (BindStreams would
+// bind the same views: same fetch words, strides, stream sources, vertex buffer objects' words, geometry, flush interval
+// and frame, nothing bound since). Its float constants are pushed as for any draw (the per-draw data, unchanged code) and
+// it is its own host draw: draw order and every pixel are the separate draws'.
+enum MergeCountIndex : u32 {
+  kMergeCandidates, kMergeMerged, kMergeGeoReused, kMergeVerified, kMergeDifferences,
+  kMergeRefOff, kMergeRefAb, kMergeRefCap, kMergeRefVerify, kMergeRefNoBind, kMergeRefGeometry, kMergeRefStreams,
+  kMergeRefExports, kMergeCallDiffers,
+  kMergeRuns, kMergeLen1, kMergeLen2, kMergeLen3, kMergeLen4, kMergeLen8, kMergeLen16, kMergeRunDraws,
+  kMergeVs0, kMergeVs1, kMergeVs2, kMergeVs4, kMergePs0, kMergePs1,
+  kMergeFrames, kMergeAbOnFrames, kMergeAbOffFrames, kMergeAbOnDraws, kMergeAbOffDraws, kMergeAbOnNs, kMergeAbOffNs,
+  kMergeCounts
+};
+std::atomic<uint64_t> g_merge_counts[kMergeCounts];
+inline void MergeCount(u32 i, uint64_t n = 1) {
+  g_merge_counts[i].store(g_merge_counts[i].load(std::memory_order_relaxed) + n, std::memory_order_relaxed);
+}
+std::atomic<bool> g_merge_disabled{false};  // a verify found a difference: the merge is off for the run
+
+// The guest memory words the skipped steps read beyond the device chunks: the index buffer object's (PrepareGeometry:
+// Common, Address) and each used stream's source word and vertex buffer object's fetch words (GetStreamSource).
+struct MergeGuestWords {
+  u32 index[2] = {};
+  u32 streams[kMaxVertexStreams][3] = {};
+};
+void MergeReadGuestWords(const GuestDevice &device, const DrawCall &call, u32 stream_mask, MergeGuestWords &w) {
+  w = MergeGuestWords{};
+  if (call.indexed && !call.up_indices) {
+    if (const auto *ib = GuestPtr<const d3d::IndexBuffer>(device.U32(d3d::kDeviceOffsetIndexBuffer))) {
+      w.index[0] = u32(ib->resource.Common);
+      w.index[1] = u32(ib->Address);
+    }
+  }
+  for (u32 m = stream_mask; m; m &= m - 1) {
+    const u32 stream = u32(std::countr_zero(m));
+    if (stream >= kMaxVertexStreams)
+      break;
+    const u32 va = device.U32(d3d::kDeviceOffsetStreamSources + stream * 4);
+    w.streams[stream][0] = va;
+    if (const auto *vb = va ? GuestPtr<const d3d::VertexBuffer>(va) : nullptr) {
+      w.streams[stream][1] = u32(vb->Format.dword[0]);
+      w.streams[stream][2] = u32(vb->Format.dword[1]);
+    }
+  }
+}
+bool SameGuestWords(const MergeGuestWords &a, const MergeGuestWords &b) {
+  return std::memcmp(&a, &b, sizeof(a)) == 0;  // plain u32 arrays: no padding
+}
+bool SameCall(const DrawCall &a, const DrawCall &b) {
+  return a.primitive == b.primitive && a.indexed == b.indexed && a.start_vertex == b.start_vertex &&
+         a.count == b.count && a.base_vertex == b.base_vertex && a.start_index == b.start_index &&
+         a.tessellation == b.tessellation && a.up_vertices == b.up_vertices && a.up_stride == b.up_stride &&
+         a.up_vertex_count == b.up_vertex_count && a.up_indices == b.up_indices &&
+         a.up_indices_32 == b.up_indices_32;
+}
+// Field by field (what the draw, BindStreams and the shared constants read of it).
+bool SameGeometry(const Geometry &a, const Geometry &b) {
+  return a.indexed == b.indexed && a.index_count == b.index_count &&
+         SameReference(a.index_view.buffer, b.index_view.buffer) && a.index_view.size == b.index_view.size &&
+         a.index_view.format == b.index_view.format && a.vertex_count == b.vertex_count &&
+         a.first_vertex == b.first_vertex && a.vertex_range == b.vertex_range &&
+         a.instance_count == b.instance_count && a.per_instance == b.per_instance;
+}
+// What the last chain draw that completed left for the next one. 'seq' is set to 0 at the top of every draw and to the
+// draw's chain seq at its end (as g_emit), so any draw that returned early, or a non-chain draw, ends the run.
+struct MergeState {
+  uint64_t seq = 0, sync = 0, generation = 0, flush = 0, stream_frame = 0, vb_binds = 0;
+  DrawCall call;
+  const ShaderRecord *vs = nullptr, *ps = nullptr;  // as found (before banjo_gpu_depth_only)
+  const VertexDeclarationRecord *declaration = nullptr;
+  Geometry geometry;
+  bool geometry_reusable = false;  // geometry.reusable, no UP data, no tessellation
+  bool streams_bound = false;      // its BindStreams ran (or was left as a merge) with no GPU-converted stream
+  u32 stream_mask = 0;
+  MergeGuestWords words;
+};
+MergeState g_merge;
+uint32_t g_merge_run_len = 0;    // draws of the current run so far (natural, without the cap)
+bool g_merge_run_verify = false;  // the current run is a verify run
+uint64_t g_merge_runs = 0;        // runs that reached a second draw (the verify schedule counts them)
+uint64_t g_merge_frame = UINT64_MAX;
+
+void MergeCloseRun() {
+  const uint32_t n = g_merge_run_len;
+  g_merge_run_len = 0;
+  if (!n)
+    return;
+  MergeCount(n == 1 ? kMergeLen1 : n == 2 ? kMergeLen2 : n == 3 ? kMergeLen3 : n < 8 ? kMergeLen4
+             : n < 16 ? kMergeLen8 : kMergeLen16);
+  if (n >= 2) {
+    MergeCount(kMergeRuns);
+    MergeCount(kMergeRunDraws, n);
+  }
+}
+
+void MergeDifference(const char *field, const std::string &detail, uint64_t seq, const ShaderRecord *vs,
+                     const ShaderRecord *ps) {
+  MergeCount(kMergeDifferences);
+  g_merge_disabled.store(true, std::memory_order_relaxed);
+  static uint32_t logged = 0;
+  if (logged++ < 16)
+    RGPU_WARN("[merge] DIFFERENCE: {} ({}) in verify run {} (chain seq {}, VS {:016X} PS {:016X}); the draw merge is "
+              "off for the run (wwe2k14_draw_merge_verify)",
+              field, detail, g_merge_runs, seq, vs ? vs->hash : 0ull, ps ? ps->hash : 0ull);
+}
+
+// The A/B timer: the render thread's time in one draw, into its phase's total (only with wwe2k14_draw_merge_ab).
+struct MergeAbTimer {
+  bool on = false, off_phase = false;
+  std::chrono::steady_clock::time_point t0;
+  ~MergeAbTimer() {
+    if (!on)
+      return;
+    const uint64_t ns = uint64_t(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
+    MergeCount(off_phase ? kMergeAbOffNs : kMergeAbOnNs, ns);
+    MergeCount(off_phase ? kMergeAbOffDraws : kMergeAbOnDraws);
+  }
+};
+
 // wwe2k14 (2026-11-11, wwe2k14_reuse_stats): on the 10 s report's thread (backend/queued.cpp SnapshotDeltaReport,
 // after its lock); g_reuse_keys is the render thread's (State().mutex), so the key is read here on its own.
 std::string ChainReuseReport() {
   static const bool on = REXCVAR_GET(wwe2k14_reuse_stats);
+  static const bool run_on = REXCVAR_GET(sa2_renut_chain_reuse) && REXCVAR_GET(wwe2k14_draw_run);
+  std::string run_line;
+  if (run_on) {
+    const uint64_t plain = g_draw_run_counts[0].exchange(0, std::memory_order_relaxed);
+    const uint64_t by_bytes = g_draw_run_counts[1].exchange(0, std::memory_order_relaxed);
+    const uint64_t misses = g_draw_run_counts[2].exchange(0, std::memory_order_relaxed);
+    // hits: reused only by the byte compare; unchanged: reused with no marked chunk changed; misses: key made.
+    run_line = fmt::format("; draw_run hits={} misses={} unchanged={}", by_bytes, misses, plain);
+    // The misses by their first failing test (the miss_ fields sum to misses).
+    uint64_t m[kRunMisses];
+    for (u32 i = 0; i < kRunMisses; ++i)
+      m[i] = g_draw_run_counts[3 + i].exchange(0, std::memory_order_relaxed);
+    run_line += fmt::format(" (miss_seq={} miss_state={} miss_shader={} miss_layout={} miss_targets={} miss_ab={})",
+                            m[kRunMissSeq], m[kRunMissState], m[kRunMissShader], m[kRunMissLayout],
+                            m[kRunMissTargets], m[kRunMissAb]);
+  }
+#if defined(PLUME_DEKO3D)
+  // wwe2k14 (2026-11-15, wwe2k14_run_fast): the chain draws whose push skipped the run lines (hits), the others
+  // (misses, by their first failing test: the previous draw's push not the last one or not this list's; a fetch,
+  // memexport, point list, tessellation, pixel shader presence, memexport buffer or A/B change; device chunks
+  // 10112-10599 changed; targets not reused; viewport not reused), and the verify's checks and differences. The
+  // render thread keeps running totals; the differences since the last line are printed.
+  static const bool fast_on = REXCVAR_GET(wwe2k14_run_fast);
+  if (fast_on) {
+    static uint64_t last[kRunCounts] = {};
+    uint64_t d[kRunCounts];
+    for (u32 i = 0; i < kRunCounts; ++i) {
+      const uint64_t now = g_run_counts[i].load(std::memory_order_relaxed);
+      d[i] = now - last[i];
+      last[i] = now;
+    }
+    run_line += fmt::format("; run_fast hits={} misses={} (miss_push={} miss_kind={} miss_state={} miss_targets={} "
+                            "miss_viewport={}) verified={} differences={}",
+                            d[kRunHit], d[kRunMiss], d[kRunMissPush], d[kRunMissKind], d[kRunMissChunks],
+                            d[kRunMissTargetsNew], d[kRunMissViewport], d[kRunVerified], d[kRunDifferences]);
+  }
+  // wwe2k14 (2026-11-15, wwe2k14_run_early): the early run path's counts since the last line (i-run-early.md).
+  static const bool early_on = fast_on && REXCVAR_GET(wwe2k14_run_early);
+  if (early_on) {
+    static uint64_t last[kEarlyCounts] = {};
+    uint64_t d[kEarlyCounts];
+    for (u32 i = 0; i < kEarlyCounts; ++i) {
+      const uint64_t now = g_early_counts[i].load(std::memory_order_relaxed);
+      d[i] = now - last[i];
+      last[i] = now;
+    }
+    run_line += fmt::format("; run_early hits={} skipped={} dropped={} verified={} differences={} (misses: seq={} "
+                            "shape={} state={} push={}){}",
+                            d[kEarlyHit], d[kEarlyTaken], d[kEarlyDropped], d[kEarlyVerified], d[kEarlyDifferences],
+                            d[kEarlyMissSeq], d[kEarlyMissShape], d[kEarlyMissState], d[kEarlyMissPush],
+                            g_early_disabled.load(std::memory_order_relaxed) ? " OFF after a difference" : "");
+    // wwe2k14 (2026-11-15, TASK 2 of i-run-emit): the "state" misses by what differed (several bins a miss).
+    static uint64_t last_why[kWhyCount] = {};
+    uint64_t w[kWhyCount];
+    for (u32 i = 0; i < kWhyCount; ++i) {
+      const uint64_t now = g_early_why[i].load(std::memory_order_relaxed);
+      w[i] = now - last_why[i];
+      last_why[i] = now;
+    }
+    run_line += fmt::format(" (state by cause: fetch={} texwords={} targets={} render={} 29c0={} predication={} "
+                            "memo_targets={} memo_viewport={} memo_textures={} memo_key={} ab={} memexport={} desc={})",
+                            w[kWhyFetch], w[kWhyTexWords], w[kWhyTargets], w[kWhyRender], w[kWhy29C0],
+                            w[kWhyPredication], w[kWhyTargetsMemo], w[kWhyViewportMemo], w[kWhyTexturesMemo],
+                            w[kWhyKeyMemo], w[kWhyAb], w[kWhyMemExport], w[kWhyDesc]);
+  }
+  // wwe2k14 (2026-11-15, wwe2k14_run_emit): the run emitter's counts since the last line (i-run-emit.md).
+  static const bool emit_on = early_on && REXCVAR_GET(wwe2k14_run_emit);
+  if (emit_on) {
+    static uint64_t last[kEmitCounts] = {};
+    uint64_t d[kEmitCounts];
+    for (u32 i = 0; i < kEmitCounts; ++i) {
+      const uint64_t now = g_emit_counts[i].load(std::memory_order_relaxed);
+      d[i] = now - last[i];
+      last[i] = now;
+    }
+    run_line += fmt::format("; run_emit emitted={} (const={} textures={} streams={}) pipeline={} widened={} (tex={} "
+                            "streams={} targets={} viewport={}) filled={} refused: pipememo={} seq={} list={} ops={} "
+                            "pipeline={} framebuffer={} surfaces={} uniforms={}; verified={} "
+                            "differences={}{}",
+                            d[kEmitBound], d[kEmitClassConst], d[kEmitClassTextures], d[kEmitClassStreams],
+                            d[kEmitPipe], d[kEmitDeltaHit], d[kEmitDeltaTex], d[kEmitDeltaStreams],
+                            d[kEmitDeltaTargets], d[kEmitDeltaViewport], d[kEmitFilled], d[kEmitRefPipeMemo],
+                            d[kEmitRefSeq], d[kEmitRefList], d[kEmitRefOps], d[kEmitRefPipeline],
+                            d[kEmitRefFramebuffer], d[kEmitRefSurfaces], d[kEmitRefUniforms],
+                            d[kEmitVerified], d[kEmitDifferences],
+                            g_emit_disabled.load(std::memory_order_relaxed) ? " OFF after a difference" : "");
+  }
+  // wwe2k14 (2026-11-15, wwe2k14_draw_merge; i-draw-merge.md): runs of constants-only draws and the merge's counts
+  // since the last line.
+  static const bool merge_on = REXCVAR_GET(wwe2k14_draw_merge);
+  if (merge_on) {
+    static uint64_t last[kMergeCounts] = {};
+    uint64_t d[kMergeCounts];
+    for (u32 i = 0; i < kMergeCounts; ++i) {
+      const uint64_t now = g_merge_counts[i].load(std::memory_order_relaxed);
+      d[i] = now - last[i];
+      last[i] = now;
+    }
+    const double frames = double(std::max<uint64_t>(d[kMergeFrames], 1));
+    run_line += fmt::format(
+        "; draw_merge frames={} candidates={} ({:.1f}/frame) merged: tier_a=0 tier_b={} ({:.1f}/frame) geometry={} "
+        "runs={} (draws in runs {}, {:.2f}/run) len: 1={} 2={} 3={} 4-7={} 8-15={} 16+={} | const diff vs groups: "
+        "0={} 1={} 2-3={} 4+={} ps: 0={} 1+={} | call_differs={} | refused: off={} ab={} cap={} verify={} nobind={} "
+        "geometry={} streams={} exports={}; verified={} differences={}{}",
+        d[kMergeFrames], d[kMergeCandidates], double(d[kMergeCandidates]) / frames, d[kMergeMerged],
+        double(d[kMergeMerged]) / frames, d[kMergeGeoReused], d[kMergeRuns], d[kMergeRunDraws],
+        d[kMergeRuns] ? double(d[kMergeRunDraws]) / double(d[kMergeRuns]) : 0.0, d[kMergeLen1], d[kMergeLen2],
+        d[kMergeLen3], d[kMergeLen4], d[kMergeLen8], d[kMergeLen16], d[kMergeVs0], d[kMergeVs1], d[kMergeVs2],
+        d[kMergeVs4], d[kMergePs0], d[kMergePs1], d[kMergeCallDiffers], d[kMergeRefOff], d[kMergeRefAb],
+        d[kMergeRefCap], d[kMergeRefVerify], d[kMergeRefNoBind], d[kMergeRefGeometry], d[kMergeRefStreams],
+        d[kMergeRefExports], d[kMergeVerified], d[kMergeDifferences],
+        g_merge_disabled.load(std::memory_order_relaxed) ? " OFF after a difference" : "");
+    if (d[kMergeAbOnFrames] || d[kMergeAbOffFrames]) {
+      const auto us_per = [](uint64_t ns, uint64_t n) { return n ? double(ns) / 1000.0 / double(n) : 0.0; };
+      run_line += fmt::format(" | ab on: frames={} draws={} us/draw={:.2f} ms/frame={:.2f}; off: frames={} draws={} "
+                              "us/draw={:.2f} ms/frame={:.2f}",
+                              d[kMergeAbOnFrames], d[kMergeAbOnDraws], us_per(d[kMergeAbOnNs], d[kMergeAbOnDraws]),
+                              d[kMergeAbOnFrames] ? double(d[kMergeAbOnNs]) / 1e6 / double(d[kMergeAbOnFrames]) : 0.0,
+                              d[kMergeAbOffFrames], d[kMergeAbOffDraws], us_per(d[kMergeAbOffNs], d[kMergeAbOffDraws]),
+                              d[kMergeAbOffFrames] ? double(d[kMergeAbOffNs]) / 1e6 / double(d[kMergeAbOffFrames])
+                                                   : 0.0);
+    }
+  }
+#endif
   if (!on)
-    return {};
+    return run_line;
   static constexpr const char *kNames[kReusePaths] = {"targets", "textures", "viewport", "key", "pipeline"};
-  std::string line = "; chain reuse (wwe2k14_reuse_stats) hits/misses (by bytes):";
+  std::string line = run_line + "; chain reuse (wwe2k14_reuse_stats) hits/misses (by bytes):";
   for (u32 p = 0; p < kReusePaths; ++p) {
     const uint64_t hits = g_reuse_counts[p][0].exchange(0, std::memory_order_relaxed);
     const uint64_t misses = g_reuse_counts[p][1].exchange(0, std::memory_order_relaxed);
@@ -4525,9 +5752,791 @@ bool SameTargets(const Targets &a, const Targets &b) {
   return true;
 }
 
+// sa2-nx (2026-10-20, sa2_renut_chain_reuse): DrawStateLocked's memo of the previous chain draw's texture and sampler
+// words (described there). wwe2k14 (2026-11-15): at file scope (was a static of DrawStateLocked), as wwe2k14_run_early's
+// test at the top of the draw reads it; the same object, the same use.
+struct TexturesReuse {
+  uint64_t seq = 0, frame = 0, epoch = 0, depth_epoch = 0;
+  u32 mask = 0;
+  const HostSurface *depth = nullptr;
+  u32 header[32][6] = {};
+  BindEffects fx[32];
+  u32 indices[3][32] = {};
+  u32 samplers[32] = {};
+  u8 words[d3d::kTextureFetchSlots * 4] = {};  // wwe2k14 (2026-11-11, wwe2k14_reuse_bytes): the texture words
+};
+TexturesReuse g_textures_reuse;
+// sa2-nx (2026-10-20, sa2_renut_chain_reuse): DrawStateLocked's memo of the previous chain draw's pipeline key
+// (described there). wwe2k14 (2026-11-15): at file scope (was a static of DrawStateLocked) for wwe2k14_run_early's test.
+struct KeyReuse {
+  // These are exactly the device bytes covered by the existing key's chunk
+  // test. Setters may mark a chunk even when they write its old value.
+  u8 state_bytes[10599 - 10112 + 1] = {};
+  uint64_t seq = 0;
+  const ShaderCacheEntry *vs_entry = nullptr, *ps_entry = nullptr;
+  uint64_t layout_hash = 0, surface_epoch = 0;
+  u32 primitive = 0, alpha_test_func = 0, color_count = 0;
+  bool per_instance = false;
+  int ab_off = 0;
+  HostSurface *colors[d3d::kMaxRenderTargets] = {};
+  HostSurface *depth = nullptr;
+  PipelineKey key{};
+};
+KeyReuse g_key_reuse;
+
+// wwe2k14 (2026-11-15, wwe2k14_run_early; i-run-early.md): what the last chain draw that completed through the pushed
+// path derived in the front half of DrawStateLocked, for the next chain draw's early test. 'seq' is that draw's chain
+// seq, written only when the draw returned true having pushed as a 'clean' run draw (no fetches, exports, points or
+// tessellation); 0: nothing to take. The other memos (targets, textures, viewport, key) hold the rest.
+struct EarlyState {
+  uint64_t seq = 0;
+  const ShaderRecord *vs = nullptr, *ps_found = nullptr;  // as looked up from the device's shader words
+  const ShaderCacheEntry *vs_entry = nullptr, *ps_entry = nullptr;  // ps_entry: ps_found's
+  const VertexDeclarationRecord *declaration = nullptr;
+  const u32 *shader_strides = nullptr;
+  uint64_t layout_hash = 0;
+  u32 primitive = 0;
+  u32 texture_mask = 0;
+  ShaderRecord *ps_drawn = nullptr;  // after DrawsWithoutPixelShader (null: drawn without its pixel shader)
+  bool depth_dropped = false;        // wwe2k14_depth_unused took the depth target off
+  Targets targets;                   // as drawn (after wwe2k14_depth_unused)
+};
+EarlyState g_early;
+// What the early path would have used, for a verified hit (filled only then; compared along the full path).
+struct EarlyExpect {
+  Targets targets;
+  const ShaderRecord *ps = nullptr;
+  u32 texture_mask = 0;
+  ViewportState viewport;
+  SharedConstants sc;  // the pushed buffer's bytes (the early draw's shared constants but for tessellation[3])
+};
+EarlyExpect g_early_expect;
+
+// The early test's device chunks, as one mask over ChainHint::changed: the texture fetch constants (1152-1775) and
+// texture words (12920-13023) the texture memo reads; the bool constants and render state packets (10112-10599:
+// booleans, alpha test, depth control, colour mask, viewport packets, the key's state); the target words (12816-12835);
+// the word at 0x29C0 and the predication (ComputeViewport's).
+struct EarlyChunkMask {
+  uint64_t w[2] = {};
+};
+constexpr EarlyChunkMask MakeEarlyChunkMask() {
+  EarlyChunkMask m;
+  constexpr u32 kRanges[][2] = {{1152, 1775},
+                                {10112, 10599},
+                                {12816, 12835},
+                                {12920, 13023},
+                                {0x29C0, 0x29C3},
+                                {d3d::kDeviceOffsetPredication, d3d::kDeviceOffsetPredication + 3}};
+  for (const auto &r : kRanges)
+    for (u32 c = ChainChunkOf(r[0]); c <= ChainChunkOf(r[1]); ++c)
+      m.w[c / 64] |= uint64_t(1) << (c % 64);
+  return m;
+}
+constexpr EarlyChunkMask kEarlyChunkMask = MakeEarlyChunkMask();
+// wwe2k14 (2026-11-15, wwe2k14_run_emit): the chunks the widened early test still requires unchanged: the bool
+// constants and render state packets (10112-10599). The others of kEarlyChunkMask are tested by what reads them: the
+// texture fetch constants and texture words by the texture memo (which runs at every draw; a miss fills the textures
+// again), the target words (12816-12835, sharing their chunk with the index buffer and streams 0-6) word by word as the
+// targets memo's byte test does, the words at 0x29C0 and the predication (sharing their chunks with the shader words)
+// as the viewport memo's byte test does. No skipped step reads anything else in those chunks: the targets block reads
+// the five target words, ComputeViewport only those two words, the booleans and alpha test 10112-10599, the depth-only
+// test the packets in 10112-10599, DescribeBoundFetches' mask depends on the shader entry and declaration alone.
+constexpr EarlyChunkMask MakeEmitChunkMask() {
+  EarlyChunkMask m;
+  for (u32 c = ChainChunkOf(10112); c <= ChainChunkOf(10599); ++c)
+    m.w[c / 64] |= uint64_t(1) << (c % 64);
+  return m;
+}
+constexpr EarlyChunkMask kEmitChunkMask = MakeEmitChunkMask();
+
+// ViewportState field by field (bit-exact; no padding compared).
+bool SameViewportState(const ViewportState &a, const ViewportState &b) {
+  return std::memcmp(&a.viewport, &b.viewport, sizeof(a.viewport)) == 0 &&
+         std::memcmp(&a.scissor, &b.scissor, sizeof(a.scissor)) == 0 &&
+         std::memcmp(a.guest_size, b.guest_size, sizeof(a.guest_size)) == 0 && a.screen_space == b.screen_space &&
+         std::memcmp(a.screen_scale, b.screen_scale, sizeof(a.screen_scale)) == 0 &&
+         std::memcmp(a.screen_offset, b.screen_offset, sizeof(a.screen_offset)) == 0 &&
+         std::memcmp(a.pixel_origin, b.pixel_origin, sizeof(a.pixel_origin)) == 0;
+}
+
+// A verified early hit whose full path differs from what the early path would have used: logged, and the early path
+// off for the rest of the run (the draw itself keeps the full path's state).
+void EarlyDifference(const char *field, const std::string &detail, uint64_t seq, const ShaderRecord *vs,
+                     const ShaderRecord *ps) {
+  // wwe2k14 (2026-11-15, wwe2k14_run_emit): a hit only the emitter let through (or whose textures it filled) turns the
+  // emitter off, not the early path.
+  if (g_emit_dependent) {
+    EmitDifference(field, detail, seq, vs, ps);
+    return;
+  }
+  EarlyCount(kEarlyDifferences);
+  g_early_disabled.store(true, std::memory_order_relaxed);
+  static uint32_t logged = 0;
+  if (logged++ < 16)
+    RGPU_WARN("[runearly] DIFFERENCE: {} ({}) at early hit {} (chain seq {}, VS {:016X} PS {:016X}); the early path "
+              "is off for the run (wwe2k14_run_early_verify)",
+              field, detail, g_early_hits, seq, vs ? vs->hash : 0ull, ps ? ps->hash : 0ull);
+}
+
+// An early draw whose push lines did not hold after all (cannot happen: see the early test): its shared constants made
+// whole from the pushed buffer, which is the previous draw's (no push since), with this draw's first vertex.
+void EarlyWholeSharedConstants(SharedConstants &sc, u32 first_vertex) {
+  std::memcpy(&sc, &g_bound.pushed_shared, sizeof(sc));
+  sc.tessellation[3] = first_vertex;
+}
+
+#if defined(PLUME_DEKO3D)
+// wwe2k14 (2026-11-15, wwe2k14_run_early): the early test, at the top of DrawStateLocked (after the shader and
+// declaration lookups, the export waits and SyncBound): kEarlyHit, or the first failing test's miss count. A hit is a
+// chain draw that the run test (wwe2k14_run_fast) and every memo of the front half would answer as the previous draw:
+// - seq: the previous chain draw completed as a clean pushed draw (g_early.seq) and this is the next one;
+// - shape: the same vertex and pixel shader records and cache entries, declaration (pointer and layout hash) and
+//   shader strides, primitive (not points), no tessellation, no exports; the settings the early path relies on;
+// - push: the previous draw's push was the last one (no push since in this list, the buffer valid), clean, with zero
+//   fetch slots, and kept a pixel shader exactly when that draw did;
+// - state: no device chunk of kEarlyChunkMask changed; the targets, textures, viewport and key memos are that draw's;
+//   the surface epoch, tiles, replay predication, A/B half and memexport buffer as then; the targets' descriptor words
+//   in guest memory as then. (The texture memo's own test, with the texture headers and epochs, runs where it always
+//   does: a miss there drops the early path from the shared constants on, kEarlyDropped.)
+// wwe2k14 (2026-11-15, wwe2k14_run_emit): 'emit' widens the state test (kEmitChunkMask; the target, 0x29C0 and
+// predication words compared, which needs wwe2k14_reuse_bytes as the memos' own byte tests do; the texture memo's seq
+// not required, as a texture memo miss fills the textures again); 'delta' gets the kDelta* bits of the chunks a hit had
+// changed beyond the old test. Every "state" miss counts its causes (g_early_why).
+u32 EarlyTestLocked(VideoState &s, const u8 *device_state, const ChainHint &chain, const ReuseKeys &keys, bool emit,
+                    const ShaderRecord *vs, const ShaderRecord *ps, const VertexDeclarationRecord *declaration,
+                    const u32 *shader_strides, const DrawCall &call, u32 export_count, int ab_off, u32 &delta) {
+  delta = 0;
+  if (!g_early.seq || chain.seq != g_early.seq + 1)
+    return kEarlyMissSeq;
+  if (!keys.chain_reuse || keys.chain_verify || !keys.fetch_skip || !keys.fetch_slots_skip || keys.stream_dump_vs ||
+      g_run_disabled || !IsDeko3D() || !banjo::renut_gpu::PushConstantsOn() || !g_pushed_buffers.address ||
+      call.primitive == kPointList || call.tessellation || export_count != 0 || vs != g_early.vs ||
+      ps != g_early.ps_found || vs->entry != g_early.vs_entry || (ps ? ps->entry : nullptr) != g_early.ps_entry ||
+      declaration != g_early.declaration || shader_strides != g_early.shader_strides ||
+      declaration->layout_hash != g_early.layout_hash || call.primitive != g_early.primitive)
+    return kEarlyMissShape;
+  if (g_texture_push_seq != g_early.seq || g_texture_push_count != g_shared_pushes || !g_bound.pushed_shared_valid ||
+      !g_held_fetch_slots_zero || !g_run_push.clean || g_run_push.ps != (g_early.ps_drawn != nullptr))
+    return kEarlyMissPush;
+  // wwe2k14 (2026-11-15, TASK 2 of i-run-emit): every state test made, its failures as bits (kWhy*), so the 10 s line
+  // tells what blocks the hit rate. The tests and their outcome are the ones above this change (a hit passes them all).
+  u32 why = 0;
+  const uint64_t c0 = chain.changed[0], c1 = chain.changed[1];
+  if (emit) {
+    if ((c0 & kEmitChunkMask.w[0]) | (c1 & kEmitChunkMask.w[1]))
+      why |= 1u << kWhyRender;
+    if ((c0 & kEarlyChunkMask.w[0]) | (c1 & kEarlyChunkMask.w[1])) {  // a chunk only the widened test allows
+      if (ChainChanged(chain, 1152, 1775) || ChainChanged(chain, 12928, 13023))
+        delta |= kDeltaTex;
+      if (ChainChanged(chain, 12800, 12919))  // the index buffer, stream sources and strides (and texture words 0-1)
+        delta |= kDeltaStreams;
+      if (ChainChanged(chain, 12816, 12835)) {
+        delta |= kDeltaTargets;
+        const GuestDevice device(device_state);
+        bool same = keys.bytes;  // the five words GatherTargets reads (12816-12835, depth word last)
+        for (u32 i = 0; same && i <= d3d::kMaxRenderTargets; ++i)
+          same = device.U32(d3d::kDeviceOffsetRenderTargets + i * 4) == g_targets_reuse.va[i];
+        if (!same)
+          why |= 1u << kWhyTargets;
+      }
+      if (ChainChanged(chain, 0x29C0, 0x29C3)) {
+        delta |= kDeltaViewport;
+        u32 word = 0;
+        std::memcpy(&word, device_state + 0x29C0, 4);
+        if (!keys.bytes || word != g_viewport_reuse.word_29c0)
+          why |= 1u << kWhy29C0;
+      }
+      if (ChainChanged(chain, d3d::kDeviceOffsetPredication, d3d::kDeviceOffsetPredication + 3)) {
+        delta |= kDeltaViewport;
+        u32 word = 0;
+        std::memcpy(&word, device_state + d3d::kDeviceOffsetPredication, 4);
+        if (!keys.bytes || word != g_viewport_reuse.device_predication)
+          why |= 1u << kWhyPredication;
+      }
+    }
+  } else if ((c0 & kEarlyChunkMask.w[0]) | (c1 & kEarlyChunkMask.w[1])) {
+    if (ChainChanged(chain, 1152, 1775))
+      why |= 1u << kWhyFetch;
+    if (ChainChanged(chain, 12920, 13023))
+      why |= 1u << kWhyTexWords;
+    if (ChainChanged(chain, 12816, 12835))
+      why |= 1u << kWhyTargets;
+    if (ChainChanged(chain, 10112, 10599))
+      why |= 1u << kWhyRender;
+    if (ChainChanged(chain, 0x29C0, 0x29C3))
+      why |= 1u << kWhy29C0;
+    if (ChainChanged(chain, d3d::kDeviceOffsetPredication, d3d::kDeviceOffsetPredication + 3))
+      why |= 1u << kWhyPredication;
+  }
+  // The memexport buffer MemExportBufferLocked returns with no side effect (there and big enough).
+  const plume::RenderBuffer *memexport = s.memexport_buffer[s.frame].get();
+  if (g_targets_reuse.seq != g_early.seq || g_targets_reuse.epoch != SurfaceEpochLocked())
+    why |= 1u << kWhyTargetsMemo;
+  if (g_viewport_reuse.seq != g_early.seq || g_viewport_reuse.tiles != g_tiles.size() ||
+      g_viewport_reuse.predication != g_replay_predication)
+    why |= 1u << kWhyViewportMemo;
+  if (!emit && g_textures_reuse.seq != g_early.seq)
+    why |= 1u << kWhyTexturesMemo;
+  if (g_key_reuse.seq != g_early.seq)
+    why |= 1u << kWhyKeyMemo;
+  if (g_run_push.ab_off != ab_off || g_key_reuse.ab_off != ab_off)
+    why |= 1u << kWhyAb;
+  if (!memexport || s.memexport_capacity[s.frame] < 256 || static_cast<const void *>(memexport) != g_run_push.memexport)
+    why |= 1u << kWhyMemExport;
+  if (!why) {
+    for (u32 i = 0; i <= d3d::kMaxRenderTargets; ++i) {
+      u32 words[3];
+      SurfaceDescWords(g_targets_reuse.va[i], words);
+      if (std::memcmp(words, g_targets_reuse.desc[i], sizeof(words)) != 0) {
+        why |= 1u << kWhyDesc;
+        break;
+      }
+    }
+  }
+  if (why) {
+    for (u32 b = why; b; b &= b - 1) {
+      std::atomic<uint64_t> &n = g_early_why[std::countr_zero(b)];
+      n.store(n.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+    }
+    delta = 0;
+    return kEarlyMissState;
+  }
+  return kEarlyHit;
+}
+#endif
+
+// ---------------------------------------------------------------------------
+// wwe2k14 (2026-11-20, wwe2k14_frame_capture): one whole frame, every draw, written to the card for offline study
+// (the 30 Years of WrestleMania managers drawn dark: which draw is theirs, and what the GPU got against what the game
+// set). Armed by L+R+Minus (sdk switch_input_driver.cpp, RexFrameCaptureRequest) or wwe2k14_frame_capture_s; the next
+// whole frame is captured. During it the run shortcuts (run_fast / run_early / run_emit / draw_merge) are off, so every
+// draw takes the full path; they come back after it. Per draw (capture_<n>.bin, tagged records; capture_<n>.txt, one
+// line a draw with the checks' findings):
+//  - the call, the shaders, the targets, the pipeline key, the shared constants as made and as the GPU's pushed copy;
+//  - the device snapshot, the effective float constants (a replay's from its running device), and the model of what
+//    the GPU's constant buffers hold (pushed or ring upload), compared register by register for the registers the
+//    shaders read (CONSTDIFF);
+//  - the declaration's elements, the host layout, the vertex shader's inputs, and which inputs no element feeds (they
+//    read zeros: ZEROIN); per used stream, its fetch words and the first 8 vertices raw and as converted;
+//  - per sampled fetch slot: the device fetch constant, the header and its format words, the descriptor index the GPU
+//    reads, and what the texture cache holds there (description, upload state, hash at upload vs the guest bytes now:
+//    STALE; the null texture for a fetch with a base: TEXNULL; a type-0 fetch: TYPE0; header / device data apart:
+//    HDRDIFF);
+//  - the guest bytes of every texture extent and vertex stream used (deduplicated, up to wwe2k14_frame_capture_mem_mb).
+extern "C" uint32_t RexFrameCaptureRequests(void);  // sdk/src/input/input_system.cpp
+
+namespace {
+
+struct FrameCapture {
+  bool active = false;
+  uint64_t frame = 0;        // the frame being captured
+  uint64_t armed_for = 0;    // the frame to capture (0: none)
+  uint32_t taken = 0;        // captures so far
+  uint32_t requests_seen = 0;
+  uint32_t ordinal = 0;      // draws captured in this frame
+  uint64_t mem_bytes = 0, mem_cap = 0;
+  uint32_t flagged = 0;      // draws with a finding
+  FILE *bin = nullptr, *txt = nullptr;
+  std::string bin_path;
+#if defined(PLUME_DEKO3D)
+  RunKeys saved_keys;
+#endif
+  std::unordered_set<uint64_t> mem_done;  // (address << 32 | size) dumped
+  std::unordered_map<uint32_t, CaptureTextureInfo> tex_cache;  // by descriptor slot
+  std::chrono::steady_clock::time_point start;
+  bool started = false;
+};
+FrameCapture g_capture;
+
+void CapPut(const void *p, size_t n) {
+  if (g_capture.bin)
+    std::fwrite(p, 1, n, g_capture.bin);
+}
+template <typename T>
+void CapPutV(const T &v) {
+  CapPut(&v, sizeof(v));
+}
+void CapRecord(const char tag[4], uint32_t length) {
+  CapPut(tag, 4);
+  CapPutV(length);
+}
+
+// A guest physical range, once per capture (and within the cap).
+void CapMemory(uint32_t physical, uint32_t size) {
+  if (!physical || !size || !g_capture.bin)
+    return;
+  physical &= 0x1FFFFFFFu;  // the 512 MB physical space (GuestPhysicalPtr's range)
+  size = std::min<uint32_t>({size, 8u << 20, 0x20000000u - physical});
+  const uint64_t key = (uint64_t(physical) << 32) | size;
+  if (!g_capture.mem_done.insert(key).second)
+    return;
+  if (g_capture.mem_bytes + size > g_capture.mem_cap)
+    return;
+  const u8 *src = GuestPhysicalPtr<const u8>(physical);
+  if (!src)
+    return;
+  g_capture.mem_bytes += size;
+  CapRecord("MEMR", 8 + size);
+  CapPutV(physical);
+  CapPutV(size);
+  CapPut(src, size);
+}
+
+void FrameCaptureOpen(uint64_t frame) {
+  auto &c = g_capture;
+  const std::string base = fmt::format("capture_{}", c.taken);
+  c.bin_path = banjo::renut_gpu::NextToExecutable(base + ".bin").string();
+  const std::string txt_path = banjo::renut_gpu::NextToExecutable(base + ".txt").string();
+  c.bin = std::fopen(c.bin_path.c_str(), "wb");
+  c.txt = std::fopen(txt_path.c_str(), "w");
+  if (c.bin)
+    std::setvbuf(c.bin, nullptr, _IOFBF, 1u << 20);
+  c.active = true;
+  c.frame = frame;
+  c.ordinal = 0;
+  c.flagged = 0;
+  c.mem_bytes = 0;
+  c.mem_cap = uint64_t(std::max(REXCVAR_GET(wwe2k14_frame_capture_mem_mb), 1)) << 20;
+  c.mem_done.clear();
+  c.tex_cache.clear();
+  // Every draw through the full path while capturing.
+#if defined(PLUME_DEKO3D)
+  c.saved_keys = RunKeysLocked();
+  g_run_keys.run_fast = g_run_keys.run_early = g_run_keys.run_emit = g_run_keys.draw_merge = false;
+#endif
+  const char magic[8] = {'W', 'C', 'A', 'P', 1, 0, 0, 0};
+  CapPut(magic, 8);
+  CapRecord("FRAM", 40);
+  CapPutV(frame);
+  CapPutV(uint32_t(sizeof(PipelineKey)));
+  CapPutV(uint32_t(sizeof(SharedConstants)));
+  CapPutV(uint32_t(d3d::kDeviceSnapshotSize));
+  CapPutV(uint32_t(sizeof(CaptureTextureInfo)));
+  CapPutV(uint32_t(IsDeko3D() ? 1 : 0));
+  CapPutV(uint32_t(banjo::renut_gpu::PushConstantsOn() ? 1 : 0));
+  CapPutV(uint32_t(ResolutionScale().code));
+  CapPutV(uint32_t(0));
+  if (c.txt)
+    std::fprintf(c.txt, "frame capture %u, frame %llu (deko3d %d, pushed constants %d)\n", c.taken,
+                 (unsigned long long)frame, IsDeko3D() ? 1 : 0, banjo::renut_gpu::PushConstantsOn() ? 1 : 0);
+  RGPU_WARN("[capture] frame {}: capture {} started ({})", frame, c.taken, c.bin_path);
+}
+
+void FrameCaptureClose() {
+  auto &c = g_capture;
+  if (c.bin) {
+    CapRecord("END ", 0);
+    std::fclose(c.bin);
+  }
+  if (c.txt) {
+    std::fprintf(c.txt, "end: %u draws, %u with a finding, %llu MB of guest memory\n", c.ordinal, c.flagged,
+                 (unsigned long long)(c.mem_bytes >> 20));
+    std::fclose(c.txt);
+  }
+  c.bin = c.txt = nullptr;
+#if defined(PLUME_DEKO3D)
+  g_run_keys = c.saved_keys;
+#endif
+  c.active = false;
+  c.tex_cache.clear();
+  c.mem_done.clear();
+  RGPU_WARN("[capture] frame {}: capture {} done: {} draws ({} with a finding), {} MB of guest memory, {}", c.frame,
+            c.taken, c.ordinal, c.flagged, c.mem_bytes >> 20, c.bin_path);
+  ++c.taken;
+}
+
+// At the top of every draw: arms on a request, opens at the next frame, closes after it.
+void FrameCaptureTick() {
+  auto &c = g_capture;
+  const uint64_t frame = TextureFrameLocked();
+  if (c.active) {
+    if (frame == c.frame)
+      return;
+    FrameCaptureClose();
+  }
+  static const int32_t max_taken = REXCVAR_GET(wwe2k14_frame_capture_max);
+  if (c.taken >= uint32_t(std::max(max_taken, 0)))
+    return;
+  if (!c.started) {
+    c.started = true;
+    c.start = std::chrono::steady_clock::now();
+    c.requests_seen = RexFrameCaptureRequests();
+  }
+  if (!c.armed_for) {
+    static const int32_t at_s = REXCVAR_GET(wwe2k14_frame_capture_s);
+    static bool timed_done = false;
+    const uint32_t requests = RexFrameCaptureRequests();
+    bool want = requests != c.requests_seen;
+    c.requests_seen = requests;
+    if (!timed_done && at_s > 0 && std::chrono::steady_clock::now() - c.start >= std::chrono::seconds(at_s)) {
+      timed_done = true;
+      want = true;
+    }
+    if (want) {
+      c.armed_for = frame + 1;
+      RGPU_WARN("[capture] armed: frame {} is captured", c.armed_for);
+    }
+    return;
+  }
+  if (frame >= c.armed_for) {
+    c.armed_for = 0;
+    FrameCaptureOpen(frame);
+  }
+}
+
+const CaptureTextureInfo &CapTexture(uint32_t index) {
+  const uint32_t slot = index & ((1u << kResolutionScaleShift) - 1u);
+  auto it = g_capture.tex_cache.find(slot);
+  if (it != g_capture.tex_cache.end())
+    return it->second;
+  CaptureTextureInfo info;
+  CaptureTextureBySlotLocked(index, info);
+  if (info.found && !(info.flags & 2u)) {
+    for (u32 i = 0; i < 2; ++i)
+      if (info.sample_pages[i] && info.sample_sizes[i])
+        CapMemory(info.sample_pages[i] << 12, info.sample_sizes[i]);
+  }
+  return g_capture.tex_cache.emplace(slot, info).first->second;
+}
+
+struct CapDrawHeader {
+  uint32_t ordinal, flags;
+  uint64_t frame;
+  uint64_t vs_hash, ps_hash;
+  uint32_t vs_va, ps_va, decl_va, vs_entry, ps_entry;
+  uint32_t primitive, indexed, count, start_vertex, start_index;
+  int32_t base_vertex;
+  uint32_t up_vertices, tessellation;
+  uint32_t g_indexed, index_count, vertex_count, first_vertex, vertex_range, instance_count;
+  uint32_t vs_tex_mask, ps_tex_mask, pushed, replay;
+  uint32_t vs_used[8], ps_used[8];
+  uint32_t color_count, color_va[4], color_width[4], color_height[4], color_format[4], color_word[4];
+  uint32_t depth_va, depth_format, depth_word, targets_width, targets_height, targets_scale;
+};
+
+// After the draw's binds (DrawStateLocked, beside DrawLog): everything above for this draw.
+void FrameCaptureDraw(const GuestDevice &device, const u8 *device_state, const DrawCall &call, const Geometry &geometry,
+                      const ShaderRecord *vs, const ShaderRecord *ps, const VertexDeclarationRecord *declaration,
+                      const u32 *shader_strides, const Targets &targets, const PipelineKey &key,
+                      const SharedConstants &sc, const FloatConstants &vs_constants, const FloatConstants &ps_constants,
+                      const u32 *vs_used, const u32 *ps_used, bool pushed, const ReplayConstants *replay) {
+  auto &c = g_capture;
+  std::string findings;
+  CapDrawHeader h{};
+  h.ordinal = c.ordinal++;
+  h.frame = c.frame;
+  h.vs_hash = vs ? vs->hash : 0;
+  h.ps_hash = ps ? ps->hash : 0;
+  h.vs_va = device.U32(d3d::kDeviceOffsetVertexShader);
+  h.ps_va = device.U32(d3d::kDeviceOffsetPixelShader);
+  h.decl_va = device.U32(d3d::kDeviceOffsetVertexDeclaration);
+  h.vs_entry = vs && vs->entry ? 1 : 0;
+  h.ps_entry = ps && ps->entry ? 1 : 0;
+  h.primitive = call.primitive;
+  h.indexed = call.indexed;
+  h.count = call.count;
+  h.start_vertex = call.start_vertex;
+  h.start_index = call.start_index;
+  h.base_vertex = call.base_vertex;
+  h.up_vertices = call.up_vertices ? 1 : 0;
+  h.tessellation = call.tessellation ? 1 : 0;
+  h.g_indexed = geometry.indexed;
+  h.index_count = geometry.index_count;
+  h.vertex_count = geometry.vertex_count;
+  h.first_vertex = geometry.first_vertex;
+  h.vertex_range = geometry.vertex_range;
+  h.instance_count = geometry.instance_count;
+  h.vs_tex_mask = vs && vs->entry ? vs->entry->textureFetchMask : 0;
+  h.ps_tex_mask = ps && ps->entry ? ps->entry->textureFetchMask : 0;
+  h.pushed = pushed;
+  h.replay = replay ? 1 : 0;
+  std::memcpy(h.vs_used, vs_used, sizeof(h.vs_used));
+  std::memcpy(h.ps_used, ps_used, sizeof(h.ps_used));
+  h.color_count = targets.color_count;
+  for (u32 i = 0; i < targets.color_count && i < 4; ++i) {
+    const HostSurface *t = targets.colors[i];
+    if (!t)
+      continue;
+    h.color_va[i] = t->guest_va;
+    h.color_width[i] = t->width;
+    h.color_height[i] = t->height;
+    h.color_format[i] = u32(t->format);
+    h.color_word[i] = t->format_word;
+  }
+  if (targets.depth) {
+    h.depth_va = targets.depth->guest_va;
+    h.depth_format = u32(targets.depth->format);
+    h.depth_word = targets.depth->format_word;
+  }
+  h.targets_width = targets.width;
+  h.targets_height = targets.height;
+  h.targets_scale = targets.scale.code;
+
+  // The constants: effective guest bytes, and what the GPU's buffer model holds.
+  alignas(16) u8 vs_regs[256 * 16], ps_regs[256 * 16];
+  for (u32 r = 0; r < 256; ++r) {
+    std::memcpy(vs_regs + r * 16, vs_constants.Register(r), 16);
+    std::memcpy(ps_regs + r * 16, ps_constants.Register(r), 16);
+  }
+  const ConstantUpload &mvs = pushed ? g_bound.pushed_vs : g_bound.vs_constants;
+  const ConstantUpload &mps = pushed ? g_bound.pushed_ps : g_bound.ps_constants;
+  const auto const_diffs = [&](const ConstantUpload &m, const u8 *regs, const u32 *used, const ShaderRecord *sh,
+                               const char *side) {
+    const ShaderCacheEntry *lit = sh && sh->entry && sh->entry->literalCount ? sh->entry : nullptr;
+    u32 diffs = 0, first = UINT32_MAX;
+    for (u32 r = 0; r < 256; ++r) {
+      if (!((used[r / 32] >> (r % 32)) & 1))
+        continue;
+      if (pushed && m.literals == lit && lit && ((m.literal_regs[r / 32] >> (r % 32)) & 1))
+        continue;  // holds the shader's literal
+      bool is_literal = false;
+      if (lit)
+        for (u32 i = 0; i < lit->literalCount && !is_literal; ++i)
+          is_literal = g_shaderLiterals[lit->literalOffset + i].reg == r;
+      if (is_literal)
+        continue;
+      const bool held = (m.valid[r / 32] >> (r % 32)) & 1;
+      if (!held || std::memcmp(m.bytes + r * 16, regs + r * 16, 16) != 0) {
+        ++diffs;
+        if (first == UINT32_MAX)
+          first = r;
+      }
+    }
+    if (diffs)
+      findings += fmt::format(" CONSTDIFF-{} {} (first c{})", side, diffs, first);
+  };
+  const_diffs(mvs, vs_regs, vs_used, vs, "vs");
+  if (ps)
+    const_diffs(mps, ps_regs, ps_used, ps, "ps");
+
+  // Vertex inputs: those of the shader's no declaration element feeds read the zero stream.
+  std::string zero_inputs;
+  if (vs && vs->entry && declaration) {
+    for (u32 i = 0; i < vs->entry->vertexInputCount; ++i) {
+      const ShaderVertexInput &in = g_shaderVertexInputs[vs->entry->vertexInputOffset + i];
+      bool fed = false;
+      for (const GuestVertexElement &e : declaration->elements)
+        fed |= e.Usage == in.usage && e.UsageIndex == in.usageIndex;
+      if (!fed)
+        zero_inputs += fmt::format("{}{}/{}", zero_inputs.empty() ? "" : ",", in.usage, in.usageIndex);
+    }
+  }
+  if (!zero_inputs.empty())
+    findings += " ZEROIN " + zero_inputs;
+
+  // The draw record.
+  const uint32_t key_size = sizeof(PipelineKey), sc_size = sizeof(SharedConstants);
+  const uint32_t model_size = 256 * 16 + 32 + 32 + 4;
+  CapRecord("DRAW", sizeof(h) + key_size + 2 * sc_size + d3d::kDeviceSnapshotSize + 2 * 256 * 16 + 2 * model_size);
+  CapPutV(h);
+  CapPut(&key, key_size);
+  CapPut(&sc, sc_size);
+  CapPut(&g_bound.pushed_shared, sc_size);
+  CapPut(device_state, d3d::kDeviceSnapshotSize);
+  CapPut(vs_regs, sizeof(vs_regs));
+  CapPut(ps_regs, sizeof(ps_regs));
+  for (const ConstantUpload *m : {&mvs, &mps}) {
+    CapPut(m->bytes, 256 * 16);
+    CapPut(m->valid, 32);
+    CapPut(m->literal_regs, 32);
+    const uint32_t lit_is_own = m->literals ? 1 : 0;
+    CapPutV(lit_is_own);
+  }
+
+  // Declaration, host layout and shader inputs.
+  {
+    std::vector<u8> d;
+    const auto put32 = [&](uint32_t v) { d.insert(d.end(), (u8 *)&v, (u8 *)&v + 4); };
+    put32(declaration ? uint32_t(declaration->elements.size()) : 0);
+    if (declaration)
+      for (const GuestVertexElement &e : declaration->elements)
+        d.insert(d.end(), (const u8 *)&e, (const u8 *)&e + sizeof(e));
+    u32 host_elements = 0;
+    if (declaration)
+      for (u32 s = 0; s < kMaxVertexStreams; ++s)
+        host_elements += u32(declaration->layout.streams[s].elements.size());
+    put32(host_elements);
+    if (declaration)
+      for (u32 s = 0; s < kMaxVertexStreams; ++s)
+        for (const HostVertexElement &e : declaration->layout.streams[s].elements) {
+          put32(s);
+          put32(declaration->layout.streams[s].host_stride);
+          put32(e.guest_offset);
+          put32(e.host_offset);
+          put32(e.host_size);
+          put32(u32(e.host_format));
+          put32(u32(e.conversion) | (e.swap_halves ? 0x100u : 0u));
+          put32(e.type.format | (e.type.is_signed ? 0x100u : 0u) | (e.type.is_integer ? 0x200u : 0u) |
+                (u32(e.type.swizzle[0]) << 12) | (u32(e.type.swizzle[1]) << 16) | (u32(e.type.swizzle[2]) << 20) |
+                (u32(e.type.swizzle[3]) << 24));
+          put32(e.components);
+          put32(u32(e.usage) | (u32(e.usage_index) << 8));
+          put32(e.location);
+        }
+    const u32 inputs = vs && vs->entry ? vs->entry->vertexInputCount : 0;
+    put32(inputs);
+    for (u32 i = 0; i < inputs; ++i) {
+      const ShaderVertexInput &in = g_shaderVertexInputs[vs->entry->vertexInputOffset + i];
+      d.insert(d.end(), (const u8 *)&in, (const u8 *)&in + sizeof(in));
+    }
+    CapRecord("DECL", uint32_t(d.size()));
+    CapPut(d.data(), d.size());
+  }
+
+  // Streams: fetch words, the first vertices raw and as converted, and the whole stream into the memory dump.
+  if (vs && declaration) {
+    for (u32 s = 0; s < kMaxVertexStreams; ++s) {
+      const HostVertexStream &hs = declaration->layout.streams[s];
+      if (!hs.used)
+        continue;
+      const StreamSource src = GetStreamSource(device, call, *vs, shader_strides, s);
+      const u32 fetch_index = d3d::kFirstVertexFetchIndex + d3d::StreamFetchIndex(s);
+      const u32 w0 = device.VertexFetchWord(fetch_index, 0), w1 = device.VertexFetchWord(fetch_index, 1);
+      const u32 first = geometry.first_vertex;
+      const u32 n = 8;
+      std::vector<u8> raw(size_t(n) * std::max<u32>(src.stride, 1), 0), host(size_t(n) * std::max<u32>(hs.host_stride, 1), 0);
+      u32 have = 0;
+      if (src.data && src.stride) {
+        have = src.vertex_count > first ? std::min<u32>(n, src.vertex_count - first) : 0;
+        if (have) {
+          std::memcpy(raw.data(), src.data + size_t(first) * src.stride, size_t(have) * src.stride);
+          ConvertVertices(hs, src.data + size_t(first) * src.stride, src.stride, have, src.endian, host.data());
+        }
+      }
+      CapRecord("STRM", 4 * 10 + uint32_t(raw.size() + host.size()));
+      CapPutV(s);
+      CapPutV(fetch_index);
+      CapPutV(w0);
+      CapPutV(w1);
+      CapPutV(src.stride);
+      CapPutV(src.endian);
+      CapPutV(src.vertex_count);
+      CapPutV(src.cpu_address);
+      CapPutV(have);
+      CapPutV(hs.host_stride);
+      CapPut(raw.data(), raw.size());
+      CapPut(host.data(), host.size());
+      if (!call.up_vertices || s != 0)
+        CapMemory(w0 & ~3u, w1 & 0x3FFFFFCu);
+    }
+  }
+
+  // Texture slots.
+  const u32 mask = h.vs_tex_mask | h.ps_tex_mask;
+  {
+    std::vector<u8> d;
+    const auto put32 = [&](uint32_t v) { d.insert(d.end(), (u8 *)&v, (u8 *)&v + 4); };
+    put32(uint32_t(std::popcount(mask)));
+    for (u32 r = 0; r < d3d::kTextureFetchSlots; ++r) {
+      if (!(mask & (1u << r)))
+        continue;
+      const TextureFetch fetch = DeviceTextureFetch(device.dev(), r);
+      const u32 va = device.U32(d3d::kDeviceOffsetTextures + r * 4);
+      const auto *header = va ? GuestPtr<const d3d::BaseTexture>(va) : nullptr;
+      u32 hdr[6] = {};
+      if (header)
+        for (u32 i = 0; i < 6; ++i)
+          hdr[i] = header->Format.dword[i];
+      put32(r);
+      for (u32 i = 0; i < 6; ++i)
+        put32(fetch.dword[i]);
+      put32(va);
+      for (u32 i = 0; i < 6; ++i)
+        put32(hdr[i]);
+      // The descriptor index the GPU reads: the pushed copy on deko3d (what the GPU holds), else this draw's.
+      const SharedConstants &gpu_sc = pushed ? g_bound.pushed_shared : sc;
+      const u32 nulls[3] = {kNullTextureSlot, kNullTexture3DSlot, kNullTextureCubeSlot};
+      u32 dim = 0;
+      for (u32 k = 0; k < 3; ++k)
+        if ((gpu_sc.texture_indices[k][r] & ((1u << kResolutionScaleShift) - 1u)) != nulls[k])
+          dim = k + 1;
+      for (u32 k = 0; k < 3; ++k)
+        put32(gpu_sc.texture_indices[k][r]);
+      put32(gpu_sc.sampler_indices[r]);
+      put32(sc.texture_indices[0][r]);
+      put32(sc.texture_indices[1][r]);
+      put32(sc.texture_indices[2][r]);
+      put32(dim);
+      CaptureTextureInfo info{};
+      if (dim)
+        info = CapTexture(gpu_sc.texture_indices[dim - 1][r]);
+      // Bound through a slot no texture owns (a hand-over view, say): the texture the header names, or the resolve
+      // destination of its page (found 5 / 6; flags 128 / 256 say a depth / colour hand-over).
+      if (dim && !info.found && fetch.BasePage() && !(va && CaptureTextureByVaLocked(va, info) && info.found))
+        CaptureTextureByPageLocked(fetch.BasePage(), info);
+      if (info.found >= 5)
+        findings += fmt::format(" VIEW{} t{}", (info.flags & 256u) ? "-colour" : (info.flags & 128u) ? "-depth" : "", r);
+      d.insert(d.end(), (const u8 *)&info, (const u8 *)&info + sizeof(info));
+      // The findings.
+      const bool base = fetch.BasePage() != 0;
+      if (!fetch.IsTexture() && base)
+        findings += fmt::format(" TYPE0 t{}", r);
+      if (!dim && base)
+        findings += fmt::format(" TEXNULL t{}{}", r, va ? "" : " (no header)");
+      if (header && base) {
+        const TextureFetch hf = TextureFetch::FromHeader(header->Format);
+        if (hf.BasePage() != fetch.BasePage() || hf.Format() != fetch.Format() || hf.dword[2] != fetch.dword[2])
+          findings += fmt::format(" HDRDIFF t{}", r);
+      }
+      if (info.found && !(info.flags & 2u) && info.fresh_hash != info.content_hash)
+        findings += fmt::format(" STALE{} t{}", (info.flags & 24u) ? "DYN" : "", r);  // dynamic / lock-driven apart
+      if (info.found && info.desc[1] && base && (info.desc[1] & 0xFFFFF000u) != (fetch.dword[1] & 0xFFFFF000u))
+        findings += fmt::format(" OTHERDATA t{}", r);
+    }
+    CapRecord("TEXS", uint32_t(d.size()));
+    CapPut(d.data(), d.size());
+  }
+
+  if (!findings.empty())
+    ++c.flagged;
+  if (c.txt) {
+    const HostSurface *c0 = targets.color_count ? targets.colors[0] : nullptr;
+    std::fprintf(c.txt,
+                 "%u: vs %016llX ps %016llX prim %u %s %u inst %u target %08X %ux%u fmt %d depth %08X key dc %08X "
+                 "blend %08X mask %X alpha %u trim %X tex %X%s\n",
+                 h.ordinal, (unsigned long long)h.vs_hash, (unsigned long long)h.ps_hash, h.primitive,
+                 geometry.indexed ? "idx" : "vtx", geometry.indexed ? geometry.index_count : geometry.vertex_count,
+                 geometry.instance_count, c0 ? c0->guest_va : 0, c0 ? c0->width : 0, c0 ? c0->height : 0,
+                 c0 ? int(c0->format) : -1, h.depth_va, key.depth_control, key.blend_control[0], key.color_mask,
+                 key.alpha_func, key.output_trim, mask, findings.c_str());
+  }
+}
+
+} // namespace
+
 bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayConstants *replay) {
+  FrameCaptureTick();  // wwe2k14 (2026-11-20, wwe2k14_frame_capture)
   drawprof::Mark(drawprof::kShaders);
   ++g_trace_draws;
+  // wwe2k14 (2026-11-15, wwe2k14_run_emit): the previous completed chain draw's seq, for the bind hold; 0 until this
+  // draw completes, so a draw that returns before its end (or any non-chain draw) breaks the run.
+  [[maybe_unused]] const uint64_t emit_prev_seq = g_emit.seq;
+  g_emit.seq = 0;
+  // wwe2k14 (2026-11-15, wwe2k14_draw_merge; i-draw-merge.md): the previous completed chain draw's seq (as for the
+  // emitter: 0 until this draw completes), the frame count and the A/B phase with its timer.
+  [[maybe_unused]] const uint64_t merge_prev_seq = g_merge.seq;
+  g_merge.seq = 0;
+  [[maybe_unused]] bool merge_ab_off = false;
+#if defined(PLUME_DEKO3D)
+  MergeAbTimer merge_timer;
+  const RunKeys &mrk = RunKeysLocked();
+  if (mrk.draw_merge) {
+    const uint64_t merge_frame = TextureFrameLocked();
+    if (mrk.merge_ab)
+      merge_ab_off = ((merge_frame / mrk.merge_ab) & 1) != 0;
+    if (merge_frame != g_merge_frame) {
+      g_merge_frame = merge_frame;
+      MergeCount(kMergeFrames);
+      if (mrk.merge_ab)
+        MergeCount(merge_ab_off ? kMergeAbOffFrames : kMergeAbOnFrames);
+    }
+    if (mrk.merge_ab) {
+      merge_timer.on = true;
+      merge_timer.off_phase = merge_ab_off;
+      merge_timer.t0 = std::chrono::steady_clock::now();
+    }
+  }
+#endif
   auto &s = State();
   const GuestDevice device(device_state);
   if (!device.valid())
@@ -4539,7 +6548,9 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
   auto *ps = FindShaderLocked(device.U32(d3d::kDeviceOffsetPixelShader), RecordKind::PixelShader);
   // wwe2k14 (2026-11-06): with wwe2k14_bind_log, each distinct pixel and vertex shader pair once, with their guest
   // addresses, so a shader hash (deko3d GLSL, tint diagnostics) finds its [bind] lines (which name the address).
-  if (static const int bind_log = REXCVAR_GET(wwe2k14_bind_log); bind_log > 0 && ps && vs) {
+  // wwe2k14 (2026-11-15): the per-draw keys latched once (ReuseKeys), read here for the whole draw.
+  const ReuseKeys &reuse_keys = ReuseKeysLocked();
+  if (reuse_keys.bind_log && ps && vs) {
     static std::unordered_set<uint64_t> seen;
     if (seen.size() < 4096 && seen.insert(ps->hash ^ (vs->hash * 0x9E3779B97F4A7C15ull)).second)
       RGPU_WARN("[shaders] frame {} ps {:016X} at {:08X} vs {:016X} at {:08X}", TextureFrameLocked(), ps->hash,
@@ -4570,14 +6581,24 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
   }
   // banjo-nx (2026-10-19, render-thread proposal 16): the records this draw reads next, fetched while the code between
   // runs (the shader entries' first lines, the declaration): first touches were most of the draw's sampled loads.
-  if (vs && vs->entry) {
-    __builtin_prefetch(vs->entry);
-    __builtin_prefetch(reinterpret_cast<const char *>(vs->entry) + 64);
+  // Adapt port 247 to WWE's direct draw path: unchanged shader entries were already
+  // read by the preceding draw. This only skips cache hints; resource lookup is unchanged.
+  static const void* last_prefetched_vs = nullptr;
+  static const void* last_prefetched_ps = nullptr;
+  if (vs && vs->entry != last_prefetched_vs) {
+    if (vs->entry) {
+      __builtin_prefetch(vs->entry);
+      __builtin_prefetch(reinterpret_cast<const char*>(vs->entry) + 64);
+    }
   }
-  if (ps && ps->entry) {
-    __builtin_prefetch(ps->entry);
-    __builtin_prefetch(reinterpret_cast<const char *>(ps->entry) + 64);
+  if (ps && ps->entry != last_prefetched_ps) {
+    if (ps->entry) {
+      __builtin_prefetch(ps->entry);
+      __builtin_prefetch(reinterpret_cast<const char*>(ps->entry) + 64);
+    }
   }
+  last_prefetched_vs = vs ? vs->entry : nullptr;
+  last_prefetched_ps = ps ? ps->entry : nullptr;
   if (declaration)
     __builtin_prefetch(declaration);
   if (!vs || !declaration) {
@@ -4598,7 +6619,7 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
   const FloatConstants vs_constants = DrawFloatConstants(device_state, replay, false);
   const FloatConstants ps_constants = DrawFloatConstants(device_state, replay, true);
   // wwe2k14 (2026-11-06, fighters): wwe2k14_const_dump_ps's draws, every distinct constant set once.
-  if (ps) {
+  if (ps && reuse_keys.const_dump) {  // wwe2k14 (2026-11-15): the list's guard only when a list is set
     static const std::vector<uint64_t> want = [] {
       std::vector<uint64_t> v;
       const std::string list = REXCVAR_GET(wwe2k14_const_dump_ps);
@@ -4640,10 +6661,7 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
   // wwe2k14 (2026-11-06, white text): banjo_renut_diag_stream_dump_vs's draws log their VS c0-c5 and PS c0-c3 as the
   // host has them (byte-swapped floats): the constants the font shaders branch on, to compare across platforms.
   {
-    static const uint64_t want = [] {
-      const std::string v = REXCVAR_GET(banjo_renut_diag_stream_dump_vs);
-      return v.empty() ? 0ull : uint64_t(std::strtoull(v.c_str(), nullptr, 16));
-    }();
+    const uint64_t want = reuse_keys.stream_dump_vs;  // wwe2k14 (2026-11-15): latched (was a static's guard a draw)
     static uint32_t const_logged = 0;
     if (want && vs->hash == want && const_logged < 64) {
       ++const_logged;
@@ -4672,6 +6690,7 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
   GatherMemExportStreams(vs->entry, vs_constants, exports, export_count);
   if (ps)
     GatherMemExportStreams(ps->entry, ps_constants, exports, export_count);
+  [[maybe_unused]] const u32 gathered_exports = export_count;  // wwe2k14_run_early (PrepareMemExportLocked may zero it)
   // Waiting for an older slot's results leaves the current slot's, which the
   // draw may need as well: another pass checks (none are left after it).
   while (AnyPendingExports()) {
@@ -4700,14 +6719,120 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
   if (!host_vs || (ps && !host_ps))
     return false;  // missing from the shader cache (captured for the next build)
 
+  // wwe2k14 (2026-11-15, wwe2k14_run_early; i-run-early.md): the run hit decided here, before the front half. A hit
+  // (EarlyTestLocked) is a chain draw that every memo below and the run test would answer as the previous chain draw,
+  // with inputs the test checks; it then takes that draw's targets (after wwe2k14_depth_unused), its pixel-shader
+  // decision (banjo_gpu_depth_only), its viewport, its booleans and alpha test and every shared-constant line but line
+  // 16 (they are what the pushed buffer holds), and its fetch mask (0) instead of deriving them. Still done per draw:
+  // the texture memo's test (guest headers, epochs) with its transitions, the hand-over and fur checks, the geometry,
+  // exported streams, float constants, the push of line 16, the key and pipeline memos and every bind. A hit due a
+  // verify (wwe2k14_run_early_verify / _every) takes the full path and is compared with what the early path would have
+  // used at each step (targets, pixel shader, texture mask, viewport and scissor, shared constants, run test).
+  const ChainHint &chain = g_chain_hint;
+  [[maybe_unused]] ShaderRecord *const ps_found = ps;  // before banjo_gpu_depth_only (g_early's)
+  bool early = false, early_verify = false;
+  [[maybe_unused]] bool early_storable = false;  // this draw pushed as a clean run draw (set in the push block)
+  [[maybe_unused]] int early_ab_off = 0;
+  // wwe2k14 (2026-11-15, wwe2k14_run_emit; i-run-emit.md): the emitter on for this draw, the widened test's delta
+  // bits, and whether this draw's textures were filled on the early path (set at the texture memo).
+  bool emit_now = false;
+  [[maybe_unused]] u32 emit_delta = 0;
+  [[maybe_unused]] bool early_filled = false, verify_filled = false;
+  g_emit_dependent = false;
+#if defined(PLUME_DEKO3D)
+  const RunKeys &erk = RunKeysLocked();
+  emit_now = erk.run_emit && !g_emit_disabled.load(std::memory_order_relaxed);
+  if (erk.run_early && chain.seq && !g_early_disabled.load(std::memory_order_relaxed)) {
+    early_ab_off = banjo::renut_gpu::g_ab_off.load(std::memory_order_relaxed);
+    const u32 why = EarlyTestLocked(s, device_state, chain, reuse_keys, emit_now, vs, ps, declaration, shader_strides,
+                                    call, export_count, early_ab_off, emit_delta);
+    EarlyCount(why);
+    if (why == kEarlyHit) {
+      const uint64_t n = ++g_early_hits;
+      early_verify = (erk.early_first && n <= erk.early_first) ||
+                     (erk.early_every && n > erk.early_first && (n - erk.early_first) % erk.early_every == 0);
+      if (emit_delta) {
+        // wwe2k14 (2026-11-15, wwe2k14_run_emit): a hit only the widened test let through: counted, and verified on
+        // the emitter's schedule (a difference turns the emitter off, not the early path).
+        g_emit_dependent = true;
+        EmitCount(kEmitDeltaHit);
+        if (emit_delta & kDeltaTex)
+          EmitCount(kEmitDeltaTex);
+        if (emit_delta & kDeltaStreams)
+          EmitCount(kEmitDeltaStreams);
+        if (emit_delta & kDeltaTargets)
+          EmitCount(kEmitDeltaTargets);
+        if (emit_delta & kDeltaViewport)
+          EmitCount(kEmitDeltaViewport);
+        const uint64_t m = ++g_emit_draws;
+        early_verify = (erk.emit_first && m <= erk.emit_first) ||
+                       (erk.emit_every && m > erk.emit_first && (m - erk.emit_first) % erk.emit_every == 0);
+        if (early_verify)
+          EmitCount(kEmitVerified);
+      }
+      early = !early_verify;
+      if (early_verify) {
+        EarlyCount(kEarlyVerified);
+        g_early_expect.targets = g_early.targets;
+        g_early_expect.ps = g_early.ps_drawn;
+        g_early_expect.texture_mask = g_early.texture_mask;
+        g_early_expect.viewport = g_viewport_reuse.viewport;
+        std::memcpy(&g_early_expect.sc, &g_bound.pushed_shared, sizeof(g_early_expect.sc));
+      }
+    }
+  }
+#endif
+
+  // wwe2k14 (2026-11-15, wwe2k14_draw_merge; i-draw-merge.md): whether this draw is constants-only to the previous
+  // chain draw (the run counts), and whether it may take that draw's geometry and streams (merge_take) or is a verify
+  // run's draw (merge_check: everything made in full, then compared with what would have been taken).
+  [[maybe_unused]] bool merge_cand = false, merge_take = false, merge_check = false;
+#if defined(PLUME_DEKO3D)
+  if (mrk.draw_merge) {
+    merge_cand = chain.seq && merge_prev_seq && chain.seq == merge_prev_seq + 1 && g_sync_serial == g_merge.sync + 1 &&
+                 !chain.changed[0] && !chain.changed[1] && vs == g_merge.vs && ps_found == g_merge.ps &&
+                 declaration == g_merge.declaration;
+    if (merge_cand && !SameCall(call, g_merge.call)) {
+      MergeCount(kMergeCallDiffers);  // the same state, another index or vertex range
+      merge_cand = false;
+    }
+    if (!merge_cand) {
+      MergeCloseRun();
+      g_merge_run_len = chain.seq ? 1u : 0u;  // this draw may head the next run
+      g_merge_run_verify = false;
+    } else {
+      if (++g_merge_run_len == 2) {
+        const uint64_t n = ++g_merge_runs;
+        g_merge_run_verify = (mrk.merge_first && n <= mrk.merge_first) ||
+                             (mrk.merge_every && n > mrk.merge_first && (n - mrk.merge_first) % mrk.merge_every == 0);
+        if (g_merge_run_verify)
+          MergeCount(kMergeVerified);
+      }
+      MergeCount(kMergeCandidates);
+      // The cap: a run's draws in segments of merge_max from its first; a segment's first draw makes everything again.
+      const bool cap_head = mrk.merge_max && (g_merge_run_len - 1) % mrk.merge_max == 0;
+      if (g_merge_disabled.load(std::memory_order_relaxed)) {
+        MergeCount(kMergeRefOff);
+      } else if (merge_ab_off) {
+        MergeCount(kMergeRefAb);
+      } else if (cap_head) {
+        MergeCount(kMergeRefCap);
+      } else if (g_merge_run_verify) {
+        merge_check = true;
+        MergeCount(kMergeRefVerify);
+      } else {
+        merge_take = true;
+      }
+    }
+  }
+#endif
+
   // sa2-nx (2026-10-20, sa2_renut_chain_reuse): the previous chain draw's targets when the device's target words (bytes
   // 12816-12835) did not change, no target was built, retired or rebound since (the surface epoch), and the targets'
   // descriptor words (which GetHostSurfaceLocked reads in guest memory) are the same.
-  static const bool targets_reuse_on = REXCVAR_GET(sa2_renut_chain_reuse);
-  static const bool targets_verify = targets_reuse_on && REXCVAR_GET(sa2_renut_chain_reuse_verify);
-  const ChainHint &chain = g_chain_hint;
-  // wwe2k14 (2026-11-11): wwe2k14_reuse_bytes and wwe2k14_reuse_stats (ReuseKeys).
-  const ReuseKeys &reuse_keys = ReuseKeysLocked();
+  const bool targets_reuse_on = reuse_keys.chain_reuse;  // wwe2k14 (2026-11-15): latched (ReuseKeys)
+  const bool targets_verify = reuse_keys.chain_verify;
+  // wwe2k14 (2026-11-11): wwe2k14_reuse_bytes and wwe2k14_reuse_stats (ReuseKeys, read at the top).
   // wwe2k14 (2026-11-11, wwe2k14_reuse_bytes): when the targets' chunk (12800-12863, with the index buffer and streams
   // 0-6) changed, the five words GatherTargets reads compared with the previous draw's (g_targets_reuse.va: render
   // targets 0-3 and the depth word, 12816-12835, the words that draw read or that matched them).
@@ -4720,6 +6845,20 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
   static_assert(d3d::kDeviceOffsetDepthStencil == d3d::kDeviceOffsetRenderTargets + d3d::kMaxRenderTargets * 4);
   Targets targets;
   bool targets_reused = false;
+  [[maybe_unused]] bool depth_dropped = false;  // wwe2k14_depth_unused took the depth target off (wwe2k14_run_early)
+  if (early) {
+    // wwe2k14 (2026-11-15, wwe2k14_run_early): the targets memo's hit (the early test made its tests: the seq, the
+    // target words' chunk, the surface epoch, the descriptor words), as the previous draw drew them (wwe2k14_depth_unused
+    // reads DepthControl, in the unchanged chunks, and those targets).
+    targets = g_early.targets;
+    targets_reused = true;
+    depth_dropped = g_early.depth_dropped;
+    g_targets_reuse.seq = chain.seq;  // its epoch and words are this draw's already
+    if (reuse_keys.stats)
+      CountReuse(kReuseTargets, true, false);
+    if (depth_dropped)
+      ++g_copy_fix_counts[0];
+  } else {  // wwe2k14 (2026-11-15): the full path (not reindented)
   if (targets_reuse_on && chain.seq && chain.seq == g_targets_reuse.seq + 1 &&
       (!ChainChanged(chain, 12816, 12835) || (reuse_keys.bytes && target_words_same())) &&
       g_targets_reuse.epoch == SurfaceEpochLocked()) {
@@ -4763,11 +6902,20 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
   }
   // wwe2k14 (2026-11-11, wwe2k14_depth_unused): no depth test (RB_DEPTHCONTROL bit 1) and no stencil (bit 0): the draw
   // neither reads nor writes its depth target, and binding it makes a handed-over depth resolve after all.
-  if (targets.depth && targets.color_count && DepthUnusedOn() &&
+  // A disabled depth attachment still limits the host raster area to its size.
+  // The manager material baker leaves the 1280x720 scene depth bound while
+  // drawing a 2048x1024 atlas. Detach it for that size mismatch even when the
+  // optional unused-depth optimization is off. Clears retain their attachments.
+  const bool depth_too_small = targets.depth && targets.color_count &&
+      (targets.depth->scale.Size(targets.depth->width) < targets.scale.Size(targets.width) ||
+       targets.depth->scale.Size(targets.depth->height) < targets.scale.Size(targets.height));
+  if (targets.depth && targets.color_count && (DepthUnusedOn() || depth_too_small) &&
       !(u32(device.dev().m_ControlPacket.DepthControl) & 3u)) {
     targets.depth = nullptr;
+    depth_dropped = true;
     ++g_copy_fix_counts[0];
   }
+  }  // wwe2k14 (2026-11-15): end of the full path's targets (wwe2k14_run_early)
   // wwe2k14 (2026-11-11, wwe2k14_depth_clear_take): the stencil of an image taken at a clear that kept the stencil.
   if (targets.depth && targets.depth->stencil_stale &&
       (u32(device.dev().m_ControlPacket.DepthControl) & 1u)) {
@@ -4839,10 +6987,29 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
   }
 
   // banjo-nx (banjo_gpu_depth_only): before anything of the pixel shader is set up.
-  if (ps && DrawsWithoutPixelShader(device, targets, *ps)) {
+  if (early) {
+    // wwe2k14 (2026-11-15, wwe2k14_run_early): the previous draw's answer. DrawsWithoutPixelShader reads the depth
+    // target (the same targets), the pixel shader's entry (the same), the colour mask and colour control (packets in the
+    // unchanged chunks) and banjo_gpu_depth_only with its A/B half (the A/B half is the early test's).
+    if (ps && !g_early.ps_drawn) {
+      ps = nullptr;
+      host_ps = nullptr;
+      banjo::renut_gpu::CountDepthOnly();
+    }
+  } else if (ps && DrawsWithoutPixelShader(device, targets, *ps)) {
     ps = nullptr;
     host_ps = nullptr;
     banjo::renut_gpu::CountDepthOnly();
+  }
+  if (early_verify) {  // wwe2k14 (2026-11-15, wwe2k14_run_early_verify)
+    if (!targets_reused)
+      EarlyDifference("targets", "the targets memo missed", chain.seq, vs, ps);
+    else if (!SameTargets(targets, g_early_expect.targets))
+      EarlyDifference("targets", fmt::format("{} colour targets, depth {}", targets.color_count,
+                                             targets.depth ? "bound" : "none"),
+                      chain.seq, vs, ps);
+    else if (ps != g_early_expect.ps)
+      EarlyDifference("pixel shader", ps ? "kept" : "dropped (depth only)", chain.seq, vs, ps);
   }
 
   // Everything that records copies or barriers comes before the framebuffer.
@@ -4851,12 +7018,9 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
   // first loop, or the chain's copy of a previous draw's), so only what follows them is zeroed (848 of 1,360 bytes).
   drawprof::Mark(drawprof::kTextures);
   static_assert(offsetof(SharedConstants, booleans) == sizeof(sc.texture_indices) + sizeof(sc.sampler_indices));
-  static const bool partial_clear = REXCVAR_GET(sa2_renut_shared_partial_clear);
-  if (partial_clear)
-    std::memset(&sc.booleans, 0, sizeof(sc) - offsetof(SharedConstants, booleans));
-  else
-    std::memset(&sc, 0, sizeof(sc));
-  sc.flt_max = std::numeric_limits<float>::max();  // banjo-nx: 0x7F7FFFFF, the clamps' bound (shader_common.h)
+  const bool partial_clear = reuse_keys.partial_clear;  // wwe2k14 (2026-11-15): latched (ReuseKeys)
+  // wwe2k14 (2026-11-15, wwe2k14_run_early): the zeroing moved below the texture memo's test (which only reads), so an
+  // early draw whose memo hits can skip it; the order of everything that writes 'sc' is unchanged.
   const u32 texture_mask =
       (vs->entry ? vs->entry->textureFetchMask : 0) | (ps && ps->entry ? ps->entry->textureFetchMask : 0);
   g_handover_targets = &targets;  // banjo-nx (2026-10-19, banjo_deko3d_depth_handover)
@@ -4864,17 +7028,8 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
   // memo would answer every bound slot as it did then: the device's fetch constants and texture words unchanged
   // (bytes 1152-1775, 12920-13023), the same slots, frame, texture and depth epochs and depth target, and each bound
   // texture's header words the same. The memo hit's work is done again for each slot (its transitions and counters).
-  struct TexturesReuse {
-    uint64_t seq = 0, frame = 0, epoch = 0, depth_epoch = 0;
-    u32 mask = 0;
-    const HostSurface *depth = nullptr;
-    u32 header[32][6] = {};
-    BindEffects fx[32];
-    u32 indices[3][32] = {};
-    u32 samplers[32] = {};
-    u8 words[d3d::kTextureFetchSlots * 4] = {};  // wwe2k14 (2026-11-11, wwe2k14_reuse_bytes): the texture words
-  };
-  static TexturesReuse treuse;
+  // (TexturesReuse: at file scope since 2026-11-15, g_textures_reuse.)
+  TexturesReuse &treuse = g_textures_reuse;
   // wwe2k14 (2026-11-11, wwe2k14_reuse_bytes): when the texture words' chunks (12864-13055, with the stream strides and
   // sources 7-15) changed, the 26 words (12920-13023) compared with the previous draw's as they are in the device.
   static_assert(d3d::kDeviceOffsetTextures == 12920 && d3d::kDeviceOffsetTextures + sizeof(treuse.words) == 13024);
@@ -4897,6 +7052,67 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
   const bool textures_by_bytes = textures_reused && reuse_keys.bytes && ChainChanged(chain, 12920, 13023);
   if (reuse_keys.stats && targets_reuse_on && chain.seq)  // wwe2k14 (2026-11-11, wwe2k14_reuse_stats)
     CountReuse(kReuseTextures, textures_reused, textures_by_bytes);
+  // wwe2k14 (2026-11-15, wwe2k14_run_early_verify): a texture memo miss is no difference (the early path would drop
+  // to the full path here, kEarlyDropped); the rest of this draw's compares are then left out.
+  // wwe2k14 (2026-11-15, wwe2k14_run_emit): with the emitter the early path fills the textures as this full path does,
+  // so the verify goes on (the shared constants compared from line 8 on; lines 0-7 are FillTextures' on both paths) and
+  // the draw counts as the emitter's.
+  if (early_verify && !textures_reused) {
+    if (emit_now) {
+      verify_filled = true;
+      g_emit_dependent = true;
+    } else {
+      early_verify = false;
+    }
+  }
+  if (early_verify && texture_mask != g_early_expect.texture_mask)
+    EarlyDifference("texture mask", fmt::format("{:08X} vs {:08X}", texture_mask, g_early_expect.texture_mask),
+                    chain.seq, vs, ps);
+#if defined(PLUME_DEKO3D)
+  // wwe2k14 (2026-11-15, wwe2k14_run_early): the early path goes on only while the texture memo hits (its words are
+  // then the previous draw's, which the pushed buffer holds) and that draw's push is still the last one (nothing in
+  // between pushes: PushSharedConstants is called from this function alone, and g_bound is reset only by SyncBound at
+  // the top of a draw, clear or resolve). Otherwise everything from here on is derived (the targets and pixel-shader
+  // decision taken above are the memos' answers either way).
+  // wwe2k14 (2026-11-15, wwe2k14_run_emit): with the emitter a texture memo miss no longer drops the early path: the
+  // textures are filled below (FillTextures writes all of lines 0-7, the push then compares them: they are not held);
+  // nothing the early path took depends on them (the targets and pixel-shader decision come before the textures in the
+  // full path too; the viewport, booleans, alpha test and run lines read none of their inputs).
+  if (early && !((textures_reused || emit_now) && g_texture_push_seq + 1 == chain.seq &&
+                 g_texture_push_count == g_shared_pushes && g_bound.pushed_shared_valid)) {
+    early = false;
+    EarlyCount(kEarlyDropped);
+  }
+  if (early && !textures_reused) {
+    early_filled = true;
+    g_emit_dependent = true;
+    EmitCount(kEmitFilled);
+  }
+  if (early)
+    EarlyCount(kEarlyTaken);
+#endif
+  if (early) {
+    // wwe2k14 (2026-11-15, wwe2k14_run_early): only the lines this draw's push compares or later code reads: line 16
+    // (tessellation[3] is set below) and line 8 (the booleans and alpha test the key memo and MakeKey read), from the
+    // pushed buffer, which holds the previous draw's shared constants, equal to this draw's but for line 16's first
+    // vertex (the early test; wwe2k14_run_early_verify compares them whole). Every other line is one the push skips
+    // (texture lines held, fetch slots zero in both, the run lines). With the draw log, all of them (it prints them).
+    constexpr size_t kLine = 64;
+    const u8 *held = reinterpret_cast<const u8 *>(&g_bound.pushed_shared);
+    u8 *out = reinterpret_cast<u8 *>(&sc);
+    if (reuse_keys.draw_log) {
+      std::memcpy(out, held, sizeof(sc));
+    } else {
+      std::memcpy(out + 8 * kLine, held + 8 * kLine, kLine);
+      std::memcpy(out + 16 * kLine, held + 16 * kLine, kLine);
+    }
+  } else {
+    if (partial_clear)
+      std::memset(&sc.booleans, 0, sizeof(sc) - offsetof(SharedConstants, booleans));
+    else
+      std::memset(&sc, 0, sizeof(sc));
+    sc.flt_max = std::numeric_limits<float>::max();  // banjo-nx: 0x7F7FFFFF, the clamps' bound (shader_common.h)
+  }
   if (textures_reused) {
     if (textures_by_bytes) {
       // wwe2k14 (2026-11-11, wwe2k14_reuse_bytes): this draw ran FillTextures before (the chunk test missed), whose
@@ -4911,7 +7127,7 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
           NoteHeaderByBase(fetch.BasePage(), device.U32(d3d::kDeviceOffsetTextures + r * 4));
       }
     }
-    for (u32 r = 0; r < 32; ++r) {
+    for (u32 r = 0; !early && r < 32; ++r) {  // wwe2k14 (2026-11-15, wwe2k14_run_early): held lines (see above)
       sc.texture_indices[0][r] = treuse.indices[0][r];
       sc.texture_indices[1][r] = treuse.indices[1][r];
       sc.texture_indices[2][r] = treuse.indices[2][r];
@@ -4981,6 +7197,20 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
 
   drawprof::Mark(drawprof::kViewport);
   const d3d::Device &dev = device.dev();
+  ViewportState viewport;
+  bool viewport_reused = false;
+  if (early) {
+    // wwe2k14 (2026-11-15, wwe2k14_run_early): the viewport memo's hit (the early test made its tests: the seq, the
+    // packets' chunks, 0x29C0 and the predication's chunks, the tiles and the replay's predication; the targets are the
+    // ones the memo stored). The booleans and the alpha test (bool constants, ColorControl, AlphaRef: unchanged chunks;
+    // the same pixel shader decision and first target) and the viewport's shared constants are the held line 8 and the
+    // run lines; no point list.
+    viewport = g_viewport_reuse.viewport;
+    viewport_reused = true;
+    g_viewport_reuse.seq = chain.seq;  // every other field is this draw's already
+    if (reuse_keys.stats)
+      CountReuse(kReuseViewport, true, false);
+  } else {  // wwe2k14 (2026-11-15): the full path (not reindented)
   const u8 *bools = reinterpret_cast<const u8 *>(&dev.m_Constants.VertexShaderB[0]);
   // banjo-nx (2026-10-19, render-thread proposal 22): SwapEndian(2, ...) (8in32) inline: eight byte swaps, vectorised.
   for (u32 i = 0; i < 8; ++i) {
@@ -5004,7 +7234,7 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
   // sa2-nx (2026-10-20, sa2_renut_chain_reuse): the previous chain draw's viewport when nothing ComputeViewport reads
   // changed: the window, values and control packets (bytes 10432-10599), the word at 0x29C0, the predication, the
   // targets' sizes and scale, the tiles and the replay's predication.
-  ViewportState viewport;
+  // (viewport: declared above since 2026-11-15, wwe2k14_run_early.)
   // wwe2k14 (2026-11-11, wwe2k14_reuse_bytes): when the chunk of the word at 0x29C0 or of the predication (13056-13087,
   // with the pixel and vertex shader words) changed, the word itself compared with the previous draw's (stored below
   // at every draw, as the rest of g_viewport_reuse). ComputeViewport reads only those two words in those chunks.
@@ -5016,7 +7246,7 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
   const bool viewport_29c0_changed = ChainChanged(chain, 0x29C0, 0x29C3);
   const bool viewport_predication_changed =
       ChainChanged(chain, d3d::kDeviceOffsetPredication, d3d::kDeviceOffsetPredication + 3);
-  const bool viewport_reused =
+  viewport_reused =
       targets_reuse_on && chain.seq && chain.seq == g_viewport_reuse.seq + 1 && !ChainChanged(chain, 10432, 10599) &&
       (!viewport_29c0_changed || (reuse_keys.bytes && word_29c0 == g_viewport_reuse.word_29c0)) &&
       (!viewport_predication_changed ||
@@ -5078,12 +7308,44 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
     sc.point_state[2] = float(point_min_max & 0xFFFF) / minmax_scale;
     sc.point_state[3] = float(point_min_max >> 16) / minmax_scale;
   }
+  }  // wwe2k14 (2026-11-15): end of the full path's booleans, alpha test and viewport (wwe2k14_run_early)
+  if (early_verify && !(viewport_reused && SameViewportState(viewport, g_early_expect.viewport)))
+    EarlyDifference("viewport", viewport_reused ? "viewport or scissor differs" : "the viewport memo missed", chain.seq,
+                    vs, ps);
 
   Geometry geometry;
   drawprof::Mark(drawprof::kGeometry);
-  if (call.tessellation ? !PrepareTessellation(device, call, geometry, sc.tessellation)
-                        : !PrepareGeometry(device, call, geometry)) {
+  // wwe2k14 (2026-11-15, wwe2k14_draw_merge; i-draw-merge.md): a constants-only draw takes the previous draw's Geometry
+  // when PrepareGeometry would answer the same: the same call (no tessellation, no UP data), the index buffer chunk
+  // unchanged (no chunk changed), the index buffer object's words in guest memory the same, and the previous Geometry
+  // made with no allocation of its own (the index cache's copy, proven in this flush interval by that draw so not
+  // checked again, or a plain non-indexed range) in the same flush interval and stream cache frame (the cache's copies
+  // are dropped or evicted only at a check, due once an interval, or at a frame's end). A verify run's draw prepares it
+  // and compares.
+  [[maybe_unused]] MergeGuestWords merge_words;
+  [[maybe_unused]] bool merge_words_read = false;
+  bool merge_geometry = false;
+  if ((merge_take || merge_check) && g_merge.geometry_reusable && g_flush_serial == g_merge.flush &&
+      g_stream_cache_frame == g_merge.stream_frame) {
+    MergeReadGuestWords(device, call, g_merge.stream_mask, merge_words);
+    merge_words_read = true;
+    merge_geometry = SameGuestWords(merge_words, g_merge.words);
+  }
+  if ((merge_take || merge_check) && !merge_geometry)
+    MergeCount(kMergeRefGeometry);
+  if (merge_geometry && merge_take) {
+    geometry = g_merge.geometry;
+    MergeCount(kMergeGeoReused);
+  } else if (call.tessellation ? !PrepareTessellation(device, call, geometry, sc.tessellation)
+                               : !PrepareGeometry(device, call, geometry)) {
     return false;
+  } else if (merge_geometry && merge_check && !SameGeometry(geometry, g_merge.geometry)) {
+    MergeDifference("geometry",
+                    fmt::format("index count {} vs {}, first vertex {} vs {}, range {} vs {}, reusable {}",
+                                geometry.index_count, g_merge.geometry.index_count, geometry.first_vertex,
+                                g_merge.geometry.first_vertex, geometry.vertex_range, g_merge.geometry.vertex_range,
+                                geometry.reusable),
+                    chain.seq, vs, ps);
   }
   // The host draws the vertex range in use from vertex 0 (indices rebased to
   // it in PrepareGeometry); the guest's r0.x is the vertex index itself.
@@ -5095,13 +7357,15 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
     return false;
   }
 
-  const u32 fetch_mask = (vs->entry ? vs->entry->vertexFetchMemoryMask : 0) |
-                         DescribeBoundFetches(device, call, *vs, *declaration, shader_strides, sc);
+  // wwe2k14 (2026-11-15, wwe2k14_run_early): an early draw's fetch mask is the previous draw's, 0: the memory fetch
+  // mask is its vertex shader entry's (the same), and DescribeBoundFetches' mask depends only on that entry's inputs and
+  // the declaration's elements (the same record; GetStreamSource only fills the entries of a mask bit's input), and with
+  // mask 0 it writes nothing into 'sc'.
+  const u32 fetch_mask = early ? 0u
+                               : (vs->entry ? vs->entry->vertexFetchMemoryMask : 0) |
+                                     DescribeBoundFetches(device, call, *vs, *declaration, shader_strides, sc);
   {
-    static const uint64_t want = [] {
-      const std::string v = REXCVAR_GET(banjo_renut_diag_stream_dump_vs);
-      return v.empty() ? 0ull : uint64_t(std::strtoull(v.c_str(), nullptr, 16));
-    }();
+    const uint64_t want = reuse_keys.stream_dump_vs;  // wwe2k14 (2026-11-15): latched (ReuseKeys)
     g_dump_fetch = want && vs->hash == want;
   }
   drawprof::Mark(drawprof::kFetchConst);
@@ -5133,7 +7397,7 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
   // the vertex shader's memory fetches and its bound fetches) never reads the fetch data's address or size: they stay
   // 0 instead of this draw's new allocation, so the shared constants' line with them does not change at every draw,
   // and no binding is made.
-  static const bool fetch_data_unread = REXCVAR_GET(sa2_renut_fetch_data_unread);
+  const bool fetch_data_unread = reuse_keys.fetch_data_unread;  // wwe2k14 (2026-11-15): latched (ReuseKeys)
   if (IsDeko3D() && fetch_mask == 0 && fetch_data_unread) {
     sc.vertex_fetch_data = 0;
     sc.vertex_fetch_bytes = 0;
@@ -5163,13 +7427,29 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
 #else
   constexpr bool pushed = false;
 #endif
+  if (early && !pushed) {
+    // wwe2k14 (2026-11-15, wwe2k14_run_early): cannot happen (the early test requires deko3d, pushed constants, the
+    // pushed buffers made and no point list): the uploads read the shared constants whole.
+    EarlyWholeSharedConstants(sc, geometry.first_vertex);
+    EarlyDifference("pushed", "an early draw not pushed", chain.seq, vs, ps);
+    early = false;
+  }
   UploadAllocation vs_alloc, ps_alloc;
   if (pushed) {
 #if defined(PLUME_DEKO3D)
     plume::RenderCommandList *cmd = s.command_list;
-    PushFloatConstants(cmd, vs_constants, vs_used, g_bound.pushed_vs, vs->entry, g_pushed_buffers.address);
+    // wwe2k14 (2026-11-15, wwe2k14_draw_merge): a constants-only draw's pushed groups, for the 10 s line's histogram
+    // (which constants differ from the previous draw: the per-instance data an instanced merge would need).
+    uint64_t merge_vs_push = 0, merge_ps_push = 0;
+    PushFloatConstants(cmd, vs_constants, vs_used, g_bound.pushed_vs, vs->entry, g_pushed_buffers.address,
+                       merge_cand ? &merge_vs_push : nullptr);
     PushFloatConstants(cmd, ps_constants, ps_used, g_bound.pushed_ps, ps ? ps->entry : nullptr,
-                       g_pushed_buffers.address + kPushedFloatStride);
+                       g_pushed_buffers.address + kPushedFloatStride, merge_cand ? &merge_ps_push : nullptr);
+    if (merge_cand) {
+      const int vs_groups = std::popcount(merge_vs_push);
+      MergeCount(vs_groups == 0 ? kMergeVs0 : vs_groups == 1 ? kMergeVs1 : vs_groups < 4 ? kMergeVs2 : kMergeVs4);
+      MergeCount(merge_ps_push ? kMergePs1 : kMergePs0);
+    }
     // The replay's dirty masks were cleared for the pushed models: the ring uploads' tracking of them no longer holds.
     g_bound.vs_constants.replay = 0;
     g_bound.ps_constants.replay = 0;
@@ -5200,20 +7480,147 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
 #if defined(PLUME_DEKO3D)
     // sa2-nx (2026-10-20, sa2_renut_chain_reuse): a chain draw whose texture words are the previous draw's, when that
     // draw pushed last (no push since, the same command list's buffer): its first 512 bytes are held already.
-    static uint64_t texture_push_seq = 0, texture_push_count = 0;
+    // wwe2k14 (2026-11-15): at file scope (g_texture_push_seq / _count; were statics here), for wwe2k14_run_early.
+    uint64_t &texture_push_seq = g_texture_push_seq, &texture_push_count = g_texture_push_count;
     const bool texture_lines_held = textures_reused && !targets_verify && chain.seq &&
                                     texture_push_seq + 1 == chain.seq && texture_push_count == g_shared_pushes &&
                                     g_bound.pushed_shared_valid;
     // sa2-nx (2026-10-20, sa2_renut_fetch_slots_skip): no fetches in this draw and none in the last push: both have
     // the fetch slots zero (sc is zeroed there; only UploadVertexFetchData writes them, for the fetch mask's bits).
-    static const bool fetch_slots_skip = REXCVAR_GET(sa2_renut_fetch_slots_skip);
+    const bool fetch_slots_skip = reuse_keys.fetch_slots_skip;  // wwe2k14 (2026-11-15): latched (ReuseKeys)
     const bool fetch_slots_equal = fetch_slots_skip && fetch_mask == 0 && g_held_fetch_slots_zero &&
                                    g_bound.pushed_shared_valid;
+    // wwe2k14 (2026-11-15, wwe2k14_run_fast): the run lines (kRunLines: 8, 15, 17-21) of a chain draw continuing the
+    // previous one. They hold the previous chain draw's bytes when that draw pushed last (no push since, the buffer
+    // valid: g_bound.pushed_shared is exactly its sc). This draw writes there, given the tests below, the same bytes:
+    // - zeros where both draws wrote nothing after the memset (from byte 512 on): no fetches (fetch mask 0, so
+    //   DescribeBoundFetches wrote no bound_fetch entry and UploadVertexFetchData no slot; the fetch data allocation
+    //   skipped, so its address and size stay 0), no memexport windows (PrepareMemExportLocked writes only those),
+    //   no point list (point_state), no tessellation (tessellation[0-2]); the previous draw's 'clean';
+    // - the booleans (device 10112-10143), the alpha test (ColorControl, AlphaRef: packets 10432-10599; the pixel
+    //   shader kept or not; the first target's samples): device chunks 10112-10599 unchanged, the same pixel shader
+    //   presence, the targets reused (the previous chain draw's, through the same depth_unused test, DepthControl being
+    //   in those chunks);
+    // - screen_space, screen_scale/offset, viewport_size, pixel_origin: the viewport reused (the one the previous draw
+    //   stored, before HeavyDrawLocked); resolution_scale: the same targets; flt_max: a constant;
+    // - memexport_address: the same memexport buffer.
+    // A chain draw's seq is unique, so the targets and viewport memos at chain.seq - 1 are that same draw's. Line 16
+    // (tessellation[3], the first vertex) is always compared. Off with sa2_renut_chain_reuse_verify (which may replace
+    // the reused targets, texture words or viewport by made ones).
+    const RunKeys &rk = RunKeysLocked();
+    const bool run_clean = call.primitive != kPointList && !call.tessellation && export_count == 0 && fetch_mask == 0 &&
+                           fetch_alloc_skipped;
+    const int run_ab_off = banjo::renut_gpu::g_ab_off.load(std::memory_order_relaxed);
+    u32 run_lines = 0;
+    bool run_hit = false;  // wwe2k14 (2026-11-15): the run test's answer, for wwe2k14_run_early_verify
+    if (early) {
+      // wwe2k14 (2026-11-15, wwe2k14_run_early): the early test made every test of the run test below (the push held,
+      // clean draws, the same pixel shader presence, memexport buffer and A/B half, chunks 10112-10599 unchanged, the
+      // targets and viewport memos' hits). The texture lines are held (the memo hit, the push held) and the fetch slots
+      // zero in both: line 16 alone is compared. The run_fast verify is not run on it (its lines are the held ones
+      // by construction; wwe2k14_run_early_verify checks this path).
+      RunCount(kRunHit);
+      run_lines = kRunLines;
+      run_hit = true;
+      // (wwe2k14_run_emit: a draw whose textures were filled has them compared, not held.)
+      if ((!texture_lines_held && !early_filled) || !fetch_slots_equal || !run_clean) {  // cannot happen (early test)
+        EarlyWholeSharedConstants(sc, geometry.first_vertex);
+        EarlyDifference("push lines", fmt::format("texture lines held {}, fetch slots equal {}, clean {}",
+                                                  texture_lines_held, fetch_slots_equal, run_clean),
+                        chain.seq, vs, ps);
+        run_lines = 0;
+      }
+    } else if (rk.run_fast && chain.seq && !g_run_disabled && !targets_verify) {
+      const bool push_held =
+          texture_push_seq + 1 == chain.seq && texture_push_count == g_shared_pushes && g_bound.pushed_shared_valid;
+      u32 miss = kRunCounts;
+      if (!push_held)
+        miss = kRunMissPush;
+      else if (!run_clean || !g_run_push.clean || g_run_push.ps != (ps != nullptr) ||
+               g_run_push.memexport != static_cast<const void *>(memexport) || g_run_push.ab_off != run_ab_off)
+        miss = kRunMissKind;
+      else if (ChainChanged(chain, 10112, 10599))
+        miss = kRunMissChunks;
+      else if (!targets_reused)
+        miss = kRunMissTargetsNew;
+      else if (!viewport_reused)
+        miss = kRunMissViewport;
+      if (miss != kRunCounts) {
+        RunCount(kRunMiss);
+        RunCount(miss);
+      } else {
+        RunCount(kRunHit);
+        run_lines = kRunLines;
+        run_hit = true;
+        const uint64_t n = ++g_run_draws;
+        if ((rk.verify_first && n <= rk.verify_first) ||
+            (rk.verify_every && n > rk.verify_first && (n - rk.verify_first) % rk.verify_every == 0)) {
+          // The verify: the lines the run skips compared with what the buffer holds, before the push.
+          RunCount(kRunVerified);
+          const u8 *held = reinterpret_cast<const u8 *>(&g_bound.pushed_shared);
+          const u8 *now = reinterpret_cast<const u8 *>(&sc);
+          for (u32 line = 0; line < 32; ++line) {
+            if (!((kRunLines >> line) & 1u))
+              continue;
+            const u32 at = line * 64;
+            const u32 n_bytes = std::min<u32>(64, u32(sizeof(SharedConstants)) - at);
+            if (std::memcmp(held + at, now + at, n_bytes) == 0)
+              continue;
+            u32 byte = 0;
+            while (byte < n_bytes && held[at + byte] == now[at + byte])
+              ++byte;
+            RunCount(kRunDifferences);
+            RGPU_WARN("[run_fast] DIFFERENCE: run draw {} (chain seq {}) shared constants line {} byte {} (offset "
+                      "{}): held {:02X}, this draw {:02X} (VS {:016X} PS {:016X}); the run lines are off for the run "
+                      "(wwe2k14_run_fast_verify)",
+                      n, chain.seq, line, byte, at + byte, held[at + byte], now[at + byte], vs->hash,
+                      ps ? ps->hash : 0ull);
+            g_run_disabled = true;
+            run_lines = 0;  // this draw compares them: its push is the full path's
+            break;
+          }
+        }
+      }
+    }
+    if (early_verify) {
+      // wwe2k14 (2026-11-15, wwe2k14_run_early_verify): the full path's shared constants against the early path's (the
+      // pushed buffer's bytes, with this draw's first vertex in tessellation[3]), and the run test's answer.
+      // wwe2k14 (2026-11-15, wwe2k14_run_emit): a verify whose textures were filled (verify_filled) has its texture
+      // lines compared by the push and FillTextures' on both paths: the compare starts at line 8.
+      if (!run_hit || (!texture_lines_held && !verify_filled) || !fetch_slots_equal || !run_clean || fetch_mask != 0 ||
+          gathered_exports != 0) {
+        EarlyDifference("run test",
+                        fmt::format("run hit {}, texture lines held {}, fetch slots equal {}, clean {}, fetch mask "
+                                    "{:08X}, exports {}",
+                                    run_hit, texture_lines_held, fetch_slots_equal, run_clean, fetch_mask,
+                                    gathered_exports),
+                        chain.seq, vs, ps);
+      } else {
+        constexpr u32 kTess3 = u32(offsetof(SharedConstants, tessellation)) + 12;
+        static_assert(kTess3 + 4 <= sizeof(SharedConstants));
+        const u8 *want = reinterpret_cast<const u8 *>(&g_early_expect.sc);
+        const u8 *now = reinterpret_cast<const u8 *>(&sc);
+        u32 at = verify_filled ? u32(sizeof(sc.texture_indices) + sizeof(sc.sampler_indices)) : 0u;
+        while (at < u32(sizeof(SharedConstants)) && (want[at] == now[at] || (at >= kTess3 && at < kTess3 + 4)))
+          ++at;
+        if (at < u32(sizeof(SharedConstants)))
+          EarlyDifference("shared constants",
+                          fmt::format("line {} byte {} (offset {}): early {:02X}, full path {:02X}", at / 64, at % 64,
+                                      at, want[at], now[at]),
+                          chain.seq, vs, ps);
+      }
+    }
     PushSharedConstants(s.command_list, sc,
-                        (texture_lines_held ? kTextureLines : 0u) | (fetch_slots_equal ? kFetchSlotLines : 0u));
+                        (texture_lines_held ? kTextureLines : 0u) | (fetch_slots_equal ? kFetchSlotLines : 0u) |
+                            run_lines);
+    // wwe2k14 (2026-11-15, wwe2k14_run_early): an early draw stores the A/B half its test read (the one its taken
+    // state was derived under), so a change during the draw makes the next draw miss.
+    if (rk.run_fast)
+      g_run_push = {run_clean, ps != nullptr, static_cast<const void *>(memexport), early ? early_ab_off : run_ab_off};
     g_held_fetch_slots_zero = fetch_mask == 0;  // the buffer holds this draw's now
     texture_push_seq = chain.seq;
     texture_push_count = g_shared_pushes;
+    early_storable = run_clean;  // wwe2k14 (2026-11-15, wwe2k14_run_early): a clean pushed draw the next may take
 #endif
     // The 10 s line's draw count is the uploads plus the reuses: a pushed draw counts as an upload (package 35 logged
     // about 2,800 draws where there were 250,000).
@@ -5239,26 +7646,84 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
   // the clip planes, the destination, window, values and control packets), the shaders' cache entries, the
   // declaration's layout, the primitive, the instancing, the alpha test, the targets (their surfaces and the surface
   // epoch, which every target built, retired or rebound bumps) and the in-run A/B half.
-  struct KeyReuse {
-    uint64_t seq = 0;
-    const ShaderCacheEntry *vs_entry = nullptr, *ps_entry = nullptr;
-    uint64_t layout_hash = 0, surface_epoch = 0;
-    u32 primitive = 0, alpha_test_func = 0, color_count = 0;
-    bool per_instance = false;
-    int ab_off = 0;
-    HostSurface *colors[d3d::kMaxRenderTargets] = {};
-    HostSurface *depth = nullptr;
-    PipelineKey key{};
-  };
-  static KeyReuse reuse;
+  // (KeyReuse: at file scope since 2026-11-15, g_key_reuse, for wwe2k14_run_early's test. On an early draw this block
+  // runs as for any draw: its inputs are the taken targets, pixel shader and the held line 8's booleans and alpha test.)
+  KeyReuse &reuse = g_key_reuse;
   drawprof::Mark(drawprof::kPipeline);
-  static const bool reuse_on = REXCVAR_GET(sa2_renut_chain_reuse);
-  static const bool reuse_verify = reuse_on && REXCVAR_GET(sa2_renut_chain_reuse_verify);
+  const bool reuse_on = reuse_keys.chain_reuse;  // wwe2k14 (2026-11-15): latched (ReuseKeys)
+  const bool reuse_verify = reuse_keys.chain_verify;
+  const bool draw_run = reuse_keys.draw_run;
   const ChainHint &hint = chain;
   const ShaderCacheEntry *const ps_entry = ps ? ps->entry : nullptr;
   const int ab_off = banjo::renut_gpu::g_ab_off.load(std::memory_order_relaxed);
   const uint64_t surface_epoch = SurfaceEpochLocked();
-  bool reused = reuse_on && hint.seq && hint.seq == reuse.seq + 1 && !ChainChanged(hint, 10112, 10599) &&
+  // sa2-nx (2026-10-20, sa2_renut_chain_reuse): the previous draw's pipeline for its key again when no lookup was made
+  // since and no prebuilt pipeline came in (PipelineLookupsLocked): GetPipelineLocked would answer the same.
+  // (wwe2k14 2026-11-15: declared here, before the run emitter's test, instead of after the key; same object.)
+  struct PipelineReuse {
+    uint64_t seq = 0, lookups = 0, epoch = 0;
+    plume::RenderPipeline *pipeline = nullptr;
+  };
+  static PipelineReuse preuse;
+  plume::RenderPipeline *pipeline = nullptr;
+  // The prebuild epoch read once, before the test and the lookup (found by banjo-nx's verify run): a prebuild worker
+  // finishing a specialised pipeline between this draw's lookup (which returned the generic one) and a later read
+  // would put its bump into the stored epoch, and the next draw would reuse the generic pipeline.
+  const uint64_t prebuild_epoch = PrebuildEpochLocked();
+  PipelineKey key;
+  // wwe2k14 (2026-11-15, wwe2k14_run_emit; i-run-emit.md): an early draw's key and pipeline taken in one test: exactly
+  // the key memo's test below (its chunk test is the early test's: chunks 10112-10599 unchanged, so the byte compare is
+  // never needed) and the pipeline memo's, without verify; a hit takes the same key and pipeline the full block would
+  // and stores only the seqs (every other stored field equals what it would store, by the test). The counts the full
+  // block keeps for a hit are kept. A draw due an emitter verify runs the full block and compares (emit_check).
+  bool emit_pipe = false;
+  [[maybe_unused]] bool emit_check = false;  // this draw's emitter verify (pipeline here, bind hold below)
+  PipelineKey emit_expect_key;  // what the emitter would have taken (written and read on emit_check draws only)
+  const plume::RenderPipeline *emit_expect_pipeline = nullptr;
+#if defined(PLUME_DEKO3D)
+  if (early && emit_now) {
+    emit_pipe = reuse_on && !reuse_verify && hint.seq && hint.seq == reuse.seq + 1 && reuse.vs_entry == vs->entry &&
+                reuse.ps_entry == ps_entry && reuse.layout_hash == declaration->layout_hash &&
+                reuse.primitive == call.primitive && reuse.per_instance == geometry.per_instance &&
+                reuse.alpha_test_func == sc.alpha_test_func && reuse.color_count == targets.color_count &&
+                reuse.depth == targets.depth && reuse.surface_epoch == surface_epoch && reuse.ab_off == ab_off &&
+                !((hint.changed[0] & kEmitChunkMask.w[0]) | (hint.changed[1] & kEmitChunkMask.w[1])) &&
+                preuse.pipeline && preuse.seq + 1 == hint.seq && preuse.lookups == PipelineLookupsLocked() &&
+                preuse.epoch == prebuild_epoch;
+    for (u32 i = 0; emit_pipe && i < targets.color_count; ++i)
+      emit_pipe = reuse.colors[i] == targets.colors[i];
+    if (!emit_pipe) {
+      EmitCount(kEmitRefPipeMemo);
+    } else {
+      const uint64_t m = ++g_emit_draws;
+      emit_check = (erk.emit_first && m <= erk.emit_first) ||
+                   (erk.emit_every && m > erk.emit_first && (m - erk.emit_first) % erk.emit_every == 0);
+      if (emit_check) {
+        EmitCount(kEmitVerified);
+        emit_expect_key = reuse.key;
+        emit_expect_pipeline = preuse.pipeline;
+      }
+    }
+  }
+#endif
+  const bool emit_pipe_take = emit_pipe && !emit_check;
+  if (emit_pipe_take) {
+    key = reuse.key;
+    pipeline = preuse.pipeline;
+    reuse.seq = hint.seq;
+    preuse.seq = hint.seq;
+    EmitCount(kEmitPipe);
+    if (reuse_keys.stats) {  // as the full block counts a hit
+      CountReuse(kReuseKey, true);
+      CountReuse(kReusePipeline, true);
+    }
+    if (draw_run)
+      g_draw_run_counts[0].fetch_add(1, std::memory_order_relaxed);
+  } else {  // wwe2k14 (2026-11-15): the full key and pipeline block (not reindented)
+  const bool key_chunks_changed = reuse_on && hint.seq && ChainChanged(hint, 10112, 10599);
+  bool reused = reuse_on && hint.seq && hint.seq == reuse.seq + 1 &&
+                (!key_chunks_changed ||
+                 (draw_run && std::memcmp(device_state + 10112, reuse.state_bytes, sizeof(reuse.state_bytes)) == 0)) &&
                 reuse.vs_entry == vs->entry && reuse.ps_entry == ps_entry &&
                 reuse.layout_hash == declaration->layout_hash && reuse.primitive == call.primitive &&
                 reuse.per_instance == geometry.per_instance && reuse.alpha_test_func == sc.alpha_test_func &&
@@ -5268,7 +7733,33 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
     reused = reuse.colors[i] == targets.colors[i];
   if (reuse_keys.stats && reuse_on && hint.seq)  // wwe2k14 (2026-11-11, wwe2k14_reuse_stats)
     CountReuse(kReuseKey, reused);
-  PipelineKey key;
+  if (reuse_on && hint.seq && !reused)  // wwe2k14 (2026-11-14): wwe2k14_spike_ms (cumulative)
+    ::wwe2k14::stageprof::SpikeCount(::wwe2k14::stageprof::kSpChainMiss);
+  if (draw_run && hint.seq) {  // wwe2k14 (2026-11-14): the draw run's hit rate, on the 10 s line
+    g_draw_run_counts[!reused ? 2 : key_chunks_changed ? 1 : 0].fetch_add(1, std::memory_order_relaxed);
+    if (!reused) {
+      // The miss's first failing test, in the order of the test above (a count only: nothing here decides the key).
+      // A chunk named changed here differs in its bytes already: the game thread's capture compares every marked
+      // chunk with its shadow (or, with sa2_renut_marks_copy, DeviceForDraw does), so miss_state is real change.
+      u32 why;
+      if (hint.seq != reuse.seq + 1)
+        why = kRunMissSeq;
+      else if (key_chunks_changed &&
+               std::memcmp(device_state + 10112, reuse.state_bytes, sizeof(reuse.state_bytes)) != 0)
+        why = kRunMissState;
+      else if (reuse.vs_entry != vs->entry || reuse.ps_entry != ps_entry)
+        why = kRunMissShader;
+      else if (reuse.layout_hash != declaration->layout_hash || reuse.primitive != call.primitive ||
+               reuse.per_instance != geometry.per_instance || reuse.alpha_test_func != sc.alpha_test_func)
+        why = kRunMissLayout;
+      else if (reuse.ab_off != ab_off)
+        why = kRunMissAb;
+      else
+        why = kRunMissTargets;  // colour count, depth, a colour surface or the surface epoch
+      g_draw_run_counts[3 + why].fetch_add(1, std::memory_order_relaxed);
+    }
+  }
+  // (PipelineKey key: declared above since 2026-11-15, wwe2k14_run_emit.)
   if (reused) {
     key = reuse.key;
     if (reuse_verify) {
@@ -5300,41 +7791,13 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
     for (u32 i = 0; i < d3d::kMaxRenderTargets; ++i)
       reuse.colors[i] = i < targets.color_count ? targets.colors[i] : nullptr;
     reuse.depth = targets.depth;
-    if (!reused)
+    if (!reused) {
       reuse.key = key;
-  }
-  if (DiagCountsOn()) {  // sa2-nx (2026-10-20, sa2_renut_lean_diagnostics)
-    // banjo-nx (package 28, a census): draws that write no colour, nothing at all, or part of a target's channels.
-    const u32 used_mask = key.color_count ? key.color_mask & ((1u << (4 * key.color_count)) - 1u) : 0u;
-    const bool no_colour = used_mask == 0;
-    const u32 dc = key.depth_control;
-    const bool depth = key.depth_format != plume::RenderFormat::UNKNOWN;
-    const bool depth_writes = depth && (dc & 2) && (dc & 4);
-    const u32 stencil_write_mask = (key.stencil_ref_mask >> 16) & 0xFF;
-    const bool stencil_ops = ((dc >> 11) & 0x1FF) != 0 || ((dc >> 20) & 0x1FF) != 0;
-    const bool stencil_writes = depth && (dc & 1) && stencil_write_mask && stencil_ops;
-    bool partial = false;
-    for (u32 i = 0; i < key.color_count; ++i) {
-      const u32 m = (key.color_mask >> (4 * i)) & 0xF;
-      partial |= m != 0 && m != 0xF;
+      if (draw_run)
+        std::memcpy(reuse.state_bytes, device_state + 10112, sizeof(reuse.state_bytes));
     }
-    const bool exports = (vs->entry && vs->entry->memExportConstants[0]) || (ps && ps->entry && ps->entry->memExportConstants[0]);
-    banjo::renut_gpu::CountDrawKind(no_colour && depth, no_colour && depth && sc.alpha_test_func == 7 &&
-                                    !key.alpha_to_coverage && ps != nullptr,
-                                    no_colour && !depth_writes && !stencil_writes && !exports, partial);
   }
-  // sa2-nx (2026-10-20, sa2_renut_chain_reuse): the previous draw's pipeline for its key again when no lookup was made
-  // since and no prebuilt pipeline came in (PipelineLookupsLocked): GetPipelineLocked would answer the same.
-  struct PipelineReuse {
-    uint64_t seq = 0, lookups = 0, epoch = 0;
-    plume::RenderPipeline *pipeline = nullptr;
-  };
-  static PipelineReuse preuse;
-  plume::RenderPipeline *pipeline = nullptr;
-  // The prebuild epoch read once, before the test and the lookup (found by banjo-nx's verify run): a prebuild worker
-  // finishing a specialised pipeline between this draw's lookup (which returned the generic one) and a later read
-  // would put its bump into the stored epoch, and the next draw would reuse the generic pipeline.
-  const uint64_t prebuild_epoch = PrebuildEpochLocked();
+  // (PipelineReuse, preuse, pipeline and prebuild_epoch: declared above since 2026-11-15, wwe2k14_run_emit.)
   const bool pipeline_reused = reused && preuse.pipeline && preuse.seq + 1 == hint.seq &&
                                preuse.lookups == PipelineLookupsLocked() && preuse.epoch == prebuild_epoch;
   if (reuse_keys.stats && reuse_on && hint.seq)  // wwe2k14 (2026-11-11, wwe2k14_reuse_stats)
@@ -5355,6 +7818,35 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
   }
   if (reuse_on)
     preuse = {hint.seq, PipelineLookupsLocked(), prebuild_epoch, pipeline};
+  }  // wwe2k14 (2026-11-15): end of the full key and pipeline block (wwe2k14_run_emit)
+  if (emit_check) {  // wwe2k14 (2026-11-15, wwe2k14_run_emit_verify): the full block's answer against the emitter's
+    if (std::memcmp(&key, &emit_expect_key, sizeof(key)) != 0)
+      EmitDifference("pipeline key", "the key made or reused differs from the memo's", chain.seq, vs, ps);
+    else if (pipeline != emit_expect_pipeline)
+      EmitDifference("pipeline", "the pipeline looked up or reused differs from the memo's", chain.seq, vs, ps);
+  }
+  // (sa2-nx's draw kind census below: moved after the pipeline block on 2026-11-15, wwe2k14_run_emit, so an emitted
+  // draw counts too; it reads only the key, the shaders and the alpha test.)
+  if (DiagCountsOn()) {  // sa2-nx (2026-10-20, sa2_renut_lean_diagnostics)
+    // banjo-nx (package 28, a census): draws that write no colour, nothing at all, or part of a target's channels.
+    const u32 used_mask = key.color_count ? key.color_mask & ((1u << (4 * key.color_count)) - 1u) : 0u;
+    const bool no_colour = used_mask == 0;
+    const u32 dc = key.depth_control;
+    const bool depth = key.depth_format != plume::RenderFormat::UNKNOWN;
+    const bool depth_writes = depth && (dc & 2) && (dc & 4);
+    const u32 stencil_write_mask = (key.stencil_ref_mask >> 16) & 0xFF;
+    const bool stencil_ops = ((dc >> 11) & 0x1FF) != 0 || ((dc >> 20) & 0x1FF) != 0;
+    const bool stencil_writes = depth && (dc & 1) && stencil_write_mask && stencil_ops;
+    bool partial = false;
+    for (u32 i = 0; i < key.color_count; ++i) {
+      const u32 m = (key.color_mask >> (4 * i)) & 0xF;
+      partial |= m != 0 && m != 0xF;
+    }
+    const bool exports = (vs->entry && vs->entry->memExportConstants[0]) || (ps && ps->entry && ps->entry->memExportConstants[0]);
+    banjo::renut_gpu::CountDrawKind(no_colour && depth, no_colour && depth && sc.alpha_test_func == 7 &&
+                                    !key.alpha_to_coverage && ps != nullptr,
+                                    no_colour && !depth_writes && !stencil_writes && !exports, partial);
+  }
   // wwe2k14_linear_trace: the whole state of each distinct draw that samples a traced texture (a line of menu text).
   if (u32 traced_slot = 0, traced_page = TracedDrawPageLocked(&traced_slot); traced_page) {
     static std::unordered_set<uint64_t> seen;
@@ -5376,11 +7868,113 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
     }
   }
   drawprof::Mark(drawprof::kBind);
-  if (!pipeline || !BindTargets(targets))
+  // wwe2k14 (2026-11-15, wwe2k14_run_emit; i-run-emit.md): the bind hold. An early draw (its targets, viewport and pixel
+  // shader the previous chain draw's) skips BindTargets, the layout and pipeline binds and the uniform binds when each
+  // of them would record nothing and change no tracked state, read from the very state their own filters read: the
+  // same list (plume's uniform tracking is per list), no clear, resolve or read-back since the previous chain draw
+  // completed (SyncBound's count), that draw completed (g_emit.seq), the layout set and this pipeline bound, the
+  // framebuffer bound the one that draw's BindTargets bound with the surface and framebuffer epochs then (so
+  // BindTargets' framebuffer memo answers it with no lookup), no held strip clears, no handed-over target, every target
+  // in its write layout (no barrier), no GPU profile mark due, and the pushed uniform buffers at the same address with
+  // the shared words set, no constant set bound and no push constant due (banjo_renut_push_point_only, no point
+  // sprite). A clear, resolve, copy or memexport finish in between changes one of these (SyncBound, or g_bound's
+  // framebuffer/pipeline set to null) and breaks the run. Kept per draw: HeavyDrawLocked, SetViewport (HeavyDrawLocked
+  // may scale the viewport; SetViewport filters), the blend constant (filtered), the streams and the draw.
+  bool emit_bind = false;
+  struct EmitBindSnap {
+    const plume::RenderFramebuffer *framebuffer = nullptr;
+    const plume::RenderPipeline *pipeline = nullptr;
+    bool layout = false, shared_words_set = false;
+    const plume::RenderDescriptorSet *constant_sets[3] = {};
+    plume::RenderTextureLayout layouts[d3d::kMaxRenderTargets + 1] = {};
+    uint64_t surface_epoch = 0, framebuffer_epoch = 0;
+  };
+  [[maybe_unused]] EmitBindSnap emit_before;
+  [[maybe_unused]] bool emit_bind_check = false;
+  const auto emit_snap = [&](EmitBindSnap &out) {
+    out.framebuffer = g_bound.framebuffer;
+    out.pipeline = g_bound.pipeline;
+    out.layout = g_bound.layout;
+    out.shared_words_set = g_bound.shared_words_set;
+    for (u32 i = 0; i < 3; ++i)
+      out.constant_sets[i] = g_bound.constant_sets[i];
+    for (u32 i = 0; i < targets.color_count; ++i)
+      out.layouts[i] = targets.colors[i] ? targets.colors[i]->layout : plume::RenderTextureLayout::UNKNOWN;
+    if (targets.depth)
+      out.layouts[d3d::kMaxRenderTargets] = targets.depth->layout;
+    out.surface_epoch = SurfaceEpochLocked();
+    out.framebuffer_epoch = FramebufferEpochLocked();
+  };
+#if defined(PLUME_DEKO3D)
+  if (early && emit_now && pipeline) {
+    u32 ref = kEmitCounts;
+    if (!emit_prev_seq || emit_prev_seq + 1 != chain.seq) {
+      ref = kEmitRefSeq;
+    } else if (g_emit.generation != s.list_generation) {
+      ref = kEmitRefList;
+    } else if (g_sync_serial != g_emit.sync + 1) {
+      ref = kEmitRefOps;
+    } else if (!g_bound.layout || g_bound.pipeline != pipeline) {
+      ref = kEmitRefPipeline;
+    } else if (!g_bound.framebuffer || g_bound.framebuffer != g_emit.framebuffer ||
+               SurfaceEpochLocked() != g_emit.surface_epoch || FramebufferEpochLocked() != g_emit.framebuffer_epoch) {
+      ref = kEmitRefFramebuffer;
+    } else {
+      bool surfaces = g_strip_clears.empty() && !gpu_profile::Timed() &&
+                      (!targets.depth ||
+                       (!targets.depth->handed && targets.depth->layout == plume::RenderTextureLayout::DEPTH_WRITE));
+      for (u32 i = 0; surfaces && i < targets.color_count; ++i)
+        surfaces = targets.colors[i] && !targets.colors[i]->handed &&
+                   targets.colors[i]->layout == plume::RenderTextureLayout::COLOR_WRITE;
+      if (!surfaces) {
+        ref = kEmitRefSurfaces;
+      } else if (!UsesVulkanBindings() || !pushed || key.point_sprite || !banjo::renut_gpu::PushPointOnly() ||
+                 !g_bound.shared_words_set || g_bound.constant_sets[0] || g_bound.constant_sets[1] ||
+                 g_bound.constant_sets[2] || !g_pushed_buffers.address ||
+                 g_pushed_buffers.address != g_emit.pushed_address) {
+        ref = kEmitRefUniforms;
+      }
+    }
+    if (ref != kEmitCounts) {
+      EmitCount(ref);
+    } else {
+      if (!emit_pipe) {  // the verify schedule's draw (the pipeline test counted it otherwise)
+        const uint64_t m = ++g_emit_draws;
+        emit_check = (erk.emit_first && m <= erk.emit_first) ||
+                     (erk.emit_every && m > erk.emit_first && (m - erk.emit_first) % erk.emit_every == 0);
+        if (emit_check)
+          EmitCount(kEmitVerified);
+      }
+      emit_bind = !emit_check;
+      emit_bind_check = emit_check;
+      if (emit_bind_check)
+        emit_snap(emit_before);
+      if (emit_bind) {
+        EmitCount(kEmitBound);
+        if (early_filled)
+          EmitCount(kEmitClassTextures);
+        if (emit_delta & kDeltaStreams)
+          EmitCount(kEmitClassStreams);
+        if (!early_filled && !(emit_delta & kDeltaStreams))
+          EmitCount(kEmitClassConst);
+      }
+    }
+  }
+#endif
+  if (!pipeline || (!emit_bind && !BindTargets(targets)))
     return false;
+  // wwe2k14 (2026-11-15, wwe2k14_run_emit): BindTargets' framebuffer memo's epochs, as it left them (the next draw's
+  // bind hold compares them).
+  [[maybe_unused]] const uint64_t emit_surface_epoch = SurfaceEpochLocked();
+  [[maybe_unused]] const uint64_t emit_framebuffer_epoch = FramebufferEpochLocked();
+  if (heavy::g.init > 0)  // wwe2k14 (2026-11-13, wwe2k14_heavy_scene_scale): after the caches kept the full size
+    HeavyDrawLocked(targets, viewport.viewport, viewport.scissor, vs->hash, ps ? ps->hash : 0);
   plume::RenderCommandList *cmd = s.command_list;
+  // (wwe2k14 2026-11-15, wwe2k14_run_emit: SetViewport is called on an emitted draw too: HeavyDrawLocked above may
+  // scale the viewport and scissor, and SetViewport's own filter is the cheap test.)
   SetViewport(cmd, viewport.viewport, viewport.scissor, targets.color_count);
 
+  if (!emit_bind) {  // wwe2k14 (2026-11-15, wwe2k14_run_emit): the layout and pipeline binds (not reindented)
   if (!g_bound.layout) {
     cmd->setGraphicsPipelineLayout(s.draw_layout.get());
     cmd->setGraphicsDescriptorSet(s.texture_set.get(), 0);
@@ -5403,6 +7997,7 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
     if (IsVulkan())
       g_bound.blend_constant_set = false;
   }
+  }  // wwe2k14 (2026-11-15): end of the layout and pipeline binds (wwe2k14_run_emit)
   float blend_constant[4];
   if (DrawBlendConstant(dev, key, blend_constant) &&
       !(g_bound.blend_constant_set &&
@@ -5418,7 +8013,10 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
       }
     }
   }
-  if (UsesVulkanBindings()) {  // banjo-nx: and deko3d
+  if (emit_bind) {
+    // wwe2k14 (2026-11-15, wwe2k14_run_emit): no push constant due, the three uniform buffers bound at these addresses
+    // in this list, no constant set bound, the shared words set (the bind hold): nothing below would record or change.
+  } else if (UsesVulkanBindings()) {  // banjo-nx: and deko3d
     // banjo-nx (banjo_renut_push_point_only): with the constants in uniform buffers only point_sprite_gs reads the
     // push constant, so the other draws do not push it (NVK: a root-table upload a draw less).
     if (key.point_sprite || !banjo::renut_gpu::PushPointOnly()) {
@@ -5457,11 +8055,75 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
     SetRootDescriptor(cmd, fetch_alloc.ref, kDrawRootVertexFetchData);
     SetRootDescriptor(cmd, plume::RenderBufferReference(memexport), kDrawRootMemExport);
   }
+  if (emit_bind_check) {
+    // wwe2k14 (2026-11-15, wwe2k14_run_emit_verify): the full binds ran; the hold claimed they would record nothing,
+    // so the tracked state they write is as before them (framebuffer, pipeline, layout, shared words, constant sets,
+    // the targets' layouts, the epochs BindTargets' memo keys on). SetViewport runs on both paths: not compared.
+    EmitBindSnap after;
+    emit_snap(after);
+    const char *field = nullptr;
+    if (after.framebuffer != emit_before.framebuffer)
+      field = "framebuffer";
+    else if (after.pipeline != emit_before.pipeline || after.layout != emit_before.layout)
+      field = "pipeline or layout";
+    else if (after.shared_words_set != emit_before.shared_words_set ||
+             std::memcmp(after.constant_sets, emit_before.constant_sets, sizeof(after.constant_sets)) != 0)
+      field = "uniform bindings";
+    else if (std::memcmp(after.layouts, emit_before.layouts, sizeof(after.layouts)) != 0)
+      field = "target layouts";
+    else if (after.surface_epoch != emit_before.surface_epoch ||
+             after.framebuffer_epoch != emit_before.framebuffer_epoch)
+      field = "surface or framebuffer epoch";
+    if (field)
+      EmitDifference(field, "the full binds changed what the hold claimed bound", chain.seq, vs, ps);
+  }
 
   drawprof::Mark(drawprof::kStreams);
-  if (!BindStreams(device, call, *vs, shader_strides, declaration->layout,
-                   declaration->layout_hash, geometry, gpu_streams)) {
+  // wwe2k14 (2026-11-15, wwe2k14_draw_merge; i-draw-merge.md): a constants-only draw whose binds the run emitter held
+  // leaves the streams the previous draw bound: BindStreams would bind the same views (each stream's key is made of the
+  // fetch words and strides (unchanged chunks), the vertex buffer object's words in guest memory (compared), the same
+  // shader, declaration and layout, and the same first vertex and range (Geometry compared); in the same flush interval
+  // and frame a cached copy is the one the previous draw proved, an uncached one the previous draw's queued allocation,
+  // filled from the same guest bytes at the same flush), on the same list with no vertex buffer bound since. A verify
+  // run's draw binds in full and must record no vertex buffer bind.
+  bool merge_no_gpu_streams = true;
+  for (u32 i = 0; i < kMaxVertexStreams; ++i)
+    merge_no_gpu_streams = merge_no_gpu_streams && gpu_streams.bytes[i] == 0;
+  bool merge_streams = false, merge_stream_check = false;
+  [[maybe_unused]] uint64_t merge_vb_before = 0;
+  if (merge_take || merge_check) {
+    if (!merge_words_read) {
+      MergeReadGuestWords(device, call, g_merge.stream_mask, merge_words);
+      merge_words_read = true;
+    }
+    u32 ref = kMergeCounts;
+    if (merge_take ? !emit_bind : !(emit_bind || emit_bind_check))
+      ref = kMergeRefNoBind;
+    else if (!merge_no_gpu_streams || !g_merge.streams_bound)
+      ref = kMergeRefExports;
+    else if (call.up_vertices || call.up_indices ||  // UP copies: the same pointer may hold other bytes
+             !SameGuestWords(merge_words, g_merge.words) || !SameGeometry(geometry, g_merge.geometry) ||
+             g_flush_serial != g_merge.flush || g_stream_cache_frame != g_merge.stream_frame ||
+             s.list_generation != g_merge.generation || g_vb_binds != g_merge.vb_binds)
+      ref = kMergeRefStreams;
+    if (ref != kMergeCounts) {
+      MergeCount(ref);
+    } else if (merge_take) {
+      merge_streams = true;
+    } else {
+      merge_stream_check = true;
+      merge_vb_before = g_vb_binds;
+    }
+  }
+  if (merge_streams) {
+    MergeCount(kMergeMerged);
+  } else if (!BindStreams(device, call, *vs, shader_strides, declaration->layout,
+                          declaration->layout_hash, geometry, gpu_streams)) {
     return false;
+  } else if (merge_stream_check && g_vb_binds != merge_vb_before) {
+    MergeDifference("streams",
+                    fmt::format("{} vertex buffer binds where the merge binds none", g_vb_binds - merge_vb_before),
+                    chain.seq, vs, ps);
   }
   if (gpu_profile::Timed()) {
     // banjo-nx (package 28b): the GPU profile's draws a frame, and with banjo_renut_diag_gpu_shaders its label.
@@ -5473,10 +8135,11 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
     gpu_profile::CountDraw(s, label);
   }
   // sa2-nx (2026-10-20, sa2_renut_lean_diagnostics): the draw log's check once, not a call per draw.
-  static const bool draw_log = !REXCVAR_GET(sa2_renut_lean_diagnostics) ||
-                               REXCVAR_GET(banjo_renut_diag_draw_log_s) > 0;
-  if (draw_log)
+  if (reuse_keys.draw_log)  // wwe2k14 (2026-11-15): latched (ReuseKeys)
     DrawLog(call, geometry, vs, ps, targets, key, sc, export_count);
+  if (g_capture.active) [[unlikely]]  // wwe2k14 (2026-11-20, wwe2k14_frame_capture)
+    FrameCaptureDraw(device, device_state, call, geometry, vs, ps, declaration, shader_strides, targets, key, sc,
+                     vs_constants, ps_constants, vs_used, ps_used, pushed, replay);
   // banjo-nx (2026-10-19, banjo_renut_resolve_skip): the targets this draw can write.
   for (u32 i = 0; i < targets.color_count && i < key.color_count; ++i)
     if ((key.color_mask >> (4 * i)) & 0xF)
@@ -5502,6 +8165,71 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
     FinishMemExportLocked(s, exports, export_count, export_offsets);
     g_bound.framebuffer = nullptr;  // the copies end any render pass
   }
+#if defined(PLUME_DEKO3D)
+  // wwe2k14 (2026-11-15, wwe2k14_run_early): the front half this completed draw derived, for the next chain draw's
+  // early test (only here: a draw that returns earlier leaves g_early.seq at an older draw, which no later draw follows).
+  // An early draw's are the stored ones already (its seq alone moves on).
+  if (erk.run_early) {
+    if (!early_storable || !chain.seq || gathered_exports != 0) {
+      g_early.seq = 0;
+    } else if (early) {
+      g_early.seq = chain.seq;
+    } else {
+      g_early.seq = chain.seq;
+      g_early.vs = vs;
+      g_early.ps_found = ps_found;
+      g_early.vs_entry = vs->entry;
+      g_early.ps_entry = ps_found ? ps_found->entry : nullptr;
+      g_early.declaration = declaration;
+      g_early.shader_strides = shader_strides;
+      g_early.layout_hash = declaration->layout_hash;
+      g_early.primitive = call.primitive;
+      g_early.texture_mask = texture_mask;
+      g_early.ps_drawn = ps;
+      g_early.depth_dropped = depth_dropped;
+      g_early.targets = targets;
+    }
+  }
+  // wwe2k14 (2026-11-15, wwe2k14_run_emit): what this completed draw left bound, for the next early draw's bind hold
+  // (read at the end, so whatever this draw did after its binds is in it).
+  if (emit_now && chain.seq) {
+    g_emit.seq = chain.seq;
+    g_emit.generation = s.list_generation;
+    g_emit.sync = g_sync_serial;
+    g_emit.surface_epoch = emit_surface_epoch;
+    g_emit.framebuffer_epoch = emit_framebuffer_epoch;
+    g_emit.framebuffer = g_bound.framebuffer;
+    g_emit.pipeline = g_bound.pipeline;
+    g_emit.pushed_address = g_pushed_buffers.address;
+  }
+  // wwe2k14 (2026-11-15, wwe2k14_draw_merge): what this completed chain draw used, for the next draw's merge tests (at
+  // the end, so whatever this draw did after its geometry and streams is in it: SyncBound's count, binds, flushes).
+  if (mrk.draw_merge && chain.seq) {
+    u32 merge_mask = 0;
+    for (u32 i = 0; i < kMaxVertexStreams; ++i)
+      if (declaration->layout.streams[i].used)
+        merge_mask |= 1u << i;
+    g_merge.seq = chain.seq;
+    g_merge.sync = g_sync_serial;
+    g_merge.generation = s.list_generation;
+    g_merge.flush = g_flush_serial;
+    g_merge.stream_frame = g_stream_cache_frame;
+    g_merge.vb_binds = g_vb_binds;
+    g_merge.call = call;
+    g_merge.vs = vs;
+    g_merge.ps = ps_found;
+    g_merge.declaration = declaration;
+    g_merge.geometry = geometry;
+    g_merge.geometry_reusable = geometry.reusable && !call.tessellation && !call.up_indices && !call.up_vertices;
+    g_merge.streams_bound = merge_no_gpu_streams;
+    // The guest words as this draw's steps read them: a merged draw's are the ones it compared (same call and
+    // declaration, so the same stream mask); otherwise read now.
+    if (!(merge_words_read && merge_mask == g_merge.stream_mask))
+      MergeReadGuestWords(device, call, merge_mask, merge_words);
+    g_merge.words = merge_words;
+    g_merge.stream_mask = merge_mask;
+  }
+#endif
   return true;
 }
 
@@ -5545,6 +8273,7 @@ void ForgetVertexDeclarationLocked(u32 declaration_va) {
 }
 
 void AdvanceStreamCacheFrameLocked() {
+  HeavyFrameLocked();  // wwe2k14 (2026-11-13, wwe2k14_heavy_scene_scale)
   banjo::renut_gpu::ResolveTraceFrameStart();
   // banjo-nx (2026-10-19): banjo_renut_store_cards_verify's diagnostics, every 10 s.
   if (banjo::renut_gpu::StoreCardsVerifyOn()) {
@@ -5635,12 +8364,15 @@ void AdvanceStreamCacheFrameLocked() {
     if (g_stream_cache_frame - entry.second.last_used < idle_frames)
       return false;
     DropCachedCopy(entry.second);
+    ::wwe2k14::stageprof::SpikeCount(::wwe2k14::stageprof::kSpStreamEvict);  // wwe2k14 (2026-11-14): wwe2k14_spike_ms
+    banjo::renut_gpu::CountStreamConversion(banjo::renut_gpu::kConvEvicted, 0);  // wwe2k14 (i-stream-cache)
     return true;
   });
   std::erase_if(g_index_cache, [idle_frames](auto &entry) {
     if (g_stream_cache_frame - entry.second.last_used < idle_frames)
       return false;
     DropCachedIndices(entry.second);
+    ::wwe2k14::stageprof::SpikeCount(::wwe2k14::stageprof::kSpStreamEvict);  // wwe2k14 (2026-11-14): wwe2k14_spike_ms
     return true;
   });
 }
@@ -5707,7 +8439,18 @@ void ClearTargets(const Targets &all, u32 flags, const plume::RenderRect &rect, 
   if (!BindTargets(t))
     return;
   plume::RenderCommandList *cmd = State().command_list;
-  const plume::RenderRect host_rect = ScaleRect(rect, t.scale);
+  plume::RenderRect host_rect = ScaleRect(rect, t.scale);
+  // wwe2k14 (2026-11-13, wwe2k14_heavy_scene_scale): a part clear of the scaled scene is of the scaled part (a strip's
+  // clear-after would wipe the next strip's source otherwise); a whole clear stays whole (it covers the part).
+  if (heavy::g.init > 0) {
+    const bool scaled = HeavyScaledLocked(t);
+    const bool whole = rect.left <= 0 && rect.top <= 0 && rect.right >= int32_t(t.width) &&
+                       rect.bottom >= int32_t(t.height);
+    if (scaled && !whole)
+      host_rect = HeavyRectLocked(host_rect);
+    // 2026-11-14: 'whole' passed (it was left at false: a whole clear in the phase was recorded as the scaled part).
+    HeavyWroteLocked(t, scaled, flags & 0xF, (flags & 0x30) != 0, whole);
+  }
   const plume::RenderColor clear_color(color[0], color[1], color[2], color[3]);
   // banjo-nx (2026-10-19, render-thread proposal 20): scratch vectors kept between clears (render thread only).
   static std::vector<HostSurface *> aliases;
@@ -5806,6 +8549,8 @@ bool ResolveDepth(HostSurface *surface, HostTexture *dest, const ClearRect &src,
     words = true;  // banjo-nx (banjo_renut_depth_words_lazy): no depth-only pipeline
   if (source_slot == kInvalidDescriptor || !dest->depth_framebuffer ||
       !s.depth_resolve_pipeline[variant]) {
+    if (heavy::g_stretch.on && heavy::g_stretch.source == surface)
+      HeavyFailedLocked("a depth resolve of the scaled scene could not be drawn");
     return false;
   }
   plume::RenderCommandList *cmd = s.command_list;
@@ -5832,6 +8577,15 @@ bool ResolveDepth(HostSurface *surface, HostTexture *dest, const ClearRect &src,
   push.scale[0] = push.scale[1] = 1.0f;
   push.translate[0] = float(scale.Coord(src.x1) - scale.Coord(dest_x));
   push.translate[1] = float(scale.Coord(src.y1) - scale.Coord(dest_y));
+  if (heavy::g_stretch.on && heavy::g_stretch.source == surface) {
+    // wwe2k14 (2026-11-13, wwe2k14_heavy_scene_scale): the destination pixel's place in the scaled part (the scene's
+    // targets are 1x: HeavyFrameLocked), read nearest (depth_resolve.hlsli).
+    push.scale[0] = heavy::g_stretch.fx;
+    push.scale[1] = heavy::g_stretch.fy;
+    push.translate[0] = float(src.x1 - dest_x) * heavy::g_stretch.fx;
+    push.translate[1] = float(src.y1 - dest_y) * heavy::g_stretch.fy;
+    ++heavy::g.stretched[1];
+  }
   push.texture_index = source_slot;
   push.sampler_index = kPointClampSamplerSlot;
   // banjo-nx (2026-10-18, banjo_renut_depth_words_stencil): the stencil in the words' low byte (depth_resolve.hlsli),
@@ -5934,7 +8688,9 @@ bool HandOverResolveLocked(HostSurface *s, HostTexture *d, const ClearRect &src,
                            bool words) {
   const bool whole = src.x1 == 0 && src.y1 == 0 && src.x2 == int32_t(s->width) && src.y2 == int32_t(s->height) &&
                      dest_x == 0 && dest_y == 0;
-  const bool can = IsDeko3D() && banjo::renut_gpu::DepthHandOverOn() && !words && whole && s->texture &&
+  // wwe2k14 (2026-11-13, wwe2k14_heavy_scene_scale): not for the scaled scene (drawn stretched instead).
+  const bool can = !heavy::g_no_handover && IsDeko3D() && banjo::renut_gpu::DepthHandOverOn() && !words && whole &&
+                   s->texture &&
                    s->samples == plume::RenderSampleCount::COUNT_1 && d->width == s->width &&
                    d->height == s->height && d->scale == s->scale && d->alloc_width == s->scale.Size(s->width) &&
                    d->alloc_height == s->scale.Size(s->height) && d->dimension == TextureDimension::Tex2D &&
@@ -6084,6 +8840,18 @@ bool DrawResolveCopy(HostSurface *surface, HostTexture *dest, const plume::Rende
   push.translate[1] = float(rect.top - int32_t(host_y));
   push.texture_index = source_slot;
   push.sampler_index = kPointClampSamplerSlot;
+  if (heavy::g_stretch.on && heavy::g_stretch.source == surface) {
+    // wwe2k14 (2026-11-13, wwe2k14_heavy_scene_scale): 'rect' (full-size host pixels: the scene's targets are 1x)
+    // read from the scaled part, bilinear, clamped to it (resolve_copy_ps.hlsl).
+    push.scale[0] = heavy::g_stretch.fx;
+    push.scale[1] = heavy::g_stretch.fy;
+    push.translate[0] = float(rect.left - int32_t(host_x)) * heavy::g_stretch.fx;
+    push.translate[1] = float(rect.top - int32_t(host_y)) * heavy::g_stretch.fy;
+    push.sampler_index = kLinearClampSamplerSlot;
+    push.param0 = heavy::g_stretch.max_x;
+    push.param1 = heavy::g_stretch.max_y;
+    ++heavy::g.stretched[0];
+  }
   cmd->setGraphicsPushConstants(0, &push, 0, sizeof(push));
   cmd->drawInstanced(3, 1, 0, 0);
   banjo::renut_gpu::CountDrawnResolve();
@@ -6394,6 +9162,10 @@ void CopyColourResolveLocked(HostSurface *surface, HostTexture *dest, const plum
       DrawResolveCopy(surface, dest, rect, host_x, host_y)) {
     // banjo-nx (2026-10-18): drawn, not copied (deko3d).
   } else {
+    // wwe2k14 (2026-11-13, wwe2k14_heavy_scene_scale): the copy engine cannot stretch: this one copy is of the scaled
+    // part as it is (one wrong frame), and the scene goes back to full size for a while.
+    if (heavy::g_stretch.on && heavy::g_stretch.source == surface)
+      HeavyFailedLocked("a colour resolve of the scaled scene could not be drawn");
     TransitionSurfaceLocked(surface, plume::RenderTextureLayout::COPY_SOURCE);
     TransitionTextureLocked(dest, plume::RenderTextureLayout::COPY_DEST);
     const plume::RenderBox box(rect.left, rect.top, rect.right, rect.bottom);
@@ -6538,7 +9310,11 @@ bool ColourHandOverResolveLocked(HostSurface *s, HostTexture *d, const ClearRect
                                  u32 slice, u32 z) {
   const bool whole = src.x1 == 0 && src.y1 == 0 && src.x2 == int32_t(s->width) && src.y2 == int32_t(s->height) &&
                      dest_x == 0 && dest_y == 0;
-  const bool can = ColourHandOverOn() && whole && slice == 0 && z == 0 && s->texture && !s->depth &&
+  // wwe2k14 (2026-11-13, wwe2k14_heavy_scene_scale): not for the scaled scene (drawn stretched instead).
+  static const uint64_t min_texels = uint64_t(std::max(REXCVAR_GET(wwe2k14_handover_min_texels), 0));
+  const bool can = !heavy::g_no_handover && ColourHandOverOn() && whole && slice == 0 && z == 0 && s->texture &&
+                   uint64_t(d->width) * d->height >= min_texels &&  // wwe2k14 (2026-11-20): not the 1x1 wetness maps
+                   !s->depth &&
                    s->samples == plume::RenderSampleCount::COUNT_1 && d->texture && d->width == s->width &&
                    d->height == s->height && d->scale == s->scale && d->alloc_width == s->scale.Size(s->width) &&
                    d->alloc_height == s->scale.Size(s->height) && d->host_format == s->format &&
@@ -6735,6 +9511,38 @@ void ResolveStateLocked(const u8 *device_state, u32 flags, const ClearRect *sour
   const u32 source_va = source == 4 ? device.U32(d3d::kDeviceOffsetDepthStencil)
                                     : device.U32(d3d::kDeviceOffsetRenderTargets + source * 4);
   HostSurface *surface = GetHostSurfaceLocked(source_va);
+  // wwe2k14 (2026-11-20, the dark managers): resolves into a destination of one texel (the characters' wetness maps
+  // when they have none), logged a few times.
+  if (dest_texture_va && dest_format && surface) {
+    const TextureFetch df = TextureFetch::FromHeader(*dest_format);
+    static uint32_t tiny_logged = 0;
+    if (df.dword[2] == 0 && tiny_logged < 24) {
+      ++tiny_logged;
+      const ClearRect r = source_rect ? *source_rect : ClearRect{0, 0, -1, -1};
+      RGPU_INFO("[tinyres] {} {:08X} ({}x{} fmt {}) -> {:08X} (fmt {} page {:05X}) rect ({},{})-({},{}) at ({},{}) flags "
+                "{:X} clear colour {} {} {} {} depth {} stencil {}",
+                surface->depth ? "depth" : "colour", source_va, surface->width, surface->height, u32(surface->format),
+                dest_texture_va, u32(df.Format()), df.BasePage(), r.x1, r.y1, r.x2, r.y2, dest_x, dest_y, flags,
+                clear_color ? clear_color[0] : -1.f, clear_color ? clear_color[1] : -1.f,
+                clear_color ? clear_color[2] : -1.f, clear_color ? clear_color[3] : -1.f, clear_depth, clear_stencil);
+    }
+  }
+  // wwe2k14 (2026-11-20, the dark managers): every resolve whose destination's base lies in a window of guest memory.
+  if (static const int64_t watch_lo = REXCVAR_GET(wwe2k14_resolve_watch_lo),
+      watch_hi = REXCVAR_GET(wwe2k14_resolve_watch_hi);
+      watch_hi > watch_lo && dest_format) {
+    const TextureFetch df = TextureFetch::FromHeader(*dest_format);
+    const int64_t base = int64_t(df.BasePage()) << 12;
+    if (base >= watch_lo && base < watch_hi) {
+      const ClearRect r = source_rect ? *source_rect : ClearRect{0, 0, -1, -1};
+      RGPU_INFO("[reswatch] {} {:08X} ({}x{} fmt {}) -> va {:08X} base {:08X} fetch {:08X} {:08X} {:08X} rect ({},{})-({},{}) "
+                "at ({},{}) level {} slice {} flags {:X}",
+                surface ? (surface->depth ? "depth" : "colour") : "none", source_va, surface ? surface->width : 0,
+                surface ? surface->height : 0, surface ? u32(surface->format) : 0, dest_texture_va, u32(base),
+                df.dword[0], df.dword[1], df.dword[2], r.x1, r.y1, r.x2, r.y2, dest_x, dest_y, dest_level, dest_slice,
+                flags);
+    }
+  }
   if (banjo::renut_gpu::ResolveTraceOn() && surface) {
     const ClearRect r = source_rect ? *source_rect : ClearRect{0, 0, -1, -1};
     RGPU_INFO("[trace] resolve {} {:08X} ({}x{} fmt {} samples {}) -> texture {:08X} at ({},{}) level {} slice {}, "
@@ -6746,6 +9554,18 @@ void ResolveStateLocked(const u8 *device_state, u32 flags, const ClearRect *sour
   plume::RenderCommandList *cmd = s.command_list;
   static uint32_t depth_logged = 0;
   bool strip_clear_held = false;  // wwe2k14_strip_handover
+  // wwe2k14 (2026-11-13, wwe2k14_heavy_scene_scale): a target holding the scaled scene is copied stretched to the full
+  // destination (no hand-over, no strip run); the resolve's signature tells the two apart.
+  uint32_t content_width = 0, content_height = 0;
+  const bool stretch = dest_texture_va && HeavyStretchLocked(surface, content_width, content_height);
+  const HeavyStretchScope stretch_scope(stretch, surface, content_width, content_height);
+  const auto signature = [&](const ClearRect &r) {
+    const uint64_t sig = ResolveSignature(surface, r, dest_x, dest_y, dest_level, dest_slice);
+    // A previously resolved target can survive a scale change. Its cached copy
+    // must describe the source content's size, not just "scaled" versus full.
+    return stretch ? ((sig ^ 0x9E3779B97F4A7C15ull ^
+                       (uint64_t(content_width) << 32) ^ content_height) | 1) : sig;
+  };
 
   // The source rect within the target and the destination level.
   auto fit = [&](const HostTexture *dest, ClearRect &src) {
@@ -6777,13 +9597,14 @@ void ResolveStateLocked(const u8 *device_state, u32 flags, const ClearRect *sour
         }
       } else if (fit(dest, src)) {
         // banjo-nx (2026-10-19, banjo_renut_resolve_skip): the same resolve of an unchanged source is in dest already.
-        const uint64_t sig = ResolveSignature(surface, src, dest_x, dest_y, dest_level, dest_slice);
+        const uint64_t sig = signature(src);
         // banjo-nx (2026-10-19, banjo_renut_depth_words_lazy): the words only where something reads them (or while
         // probing a new destination).
         const bool lazy = banjo::renut_gpu::DepthWordsLazyOn();
         const bool words = !lazy || dest->words_wanted || dest->words_probe < kDepthWordsProbe;
         // wwe2k14 (2026-11-10, wwe2k14_strip_handover): a run of strips, handed over whole at its first one.
-        const bool strip = StripOn() && !(flags & 0x300) && src.y1 == 0 && src.y2 == int32_t(surface->height) &&
+        const bool strip = !stretch && StripOn() && !(flags & 0x300) && src.y1 == 0 &&
+                           src.y2 == int32_t(surface->height) &&
                            dest_x == src.x1 && dest_y == 0 && dest->width == surface->width &&
                            dest->height == surface->height && src.x2 - src.x1 < int32_t(surface->width);
         const bool held = dest->handed_from == surface && surface->generation == dest->handed_generation &&
@@ -6833,7 +9654,7 @@ void ResolveStateLocked(const u8 *device_state, u32 flags, const ClearRect *sour
       const uint32_t slice = volume ? 0 : dest_slice;
       const uint32_t z = volume ? dest_slice : 0;
       const bool fits = fit(dest, src);
-      const uint64_t sig = fits ? ResolveSignature(surface, src, dest_x, dest_y, dest_level, dest_slice) : 0;
+      const uint64_t sig = fits ? signature(src) : 0;
       if (dest->depth == 6 && dest->dimension == TextureDimension::Cube) {
         static int cube_logged = 0;
         if (REXCVAR_GET(wwe2k14_bind_log) > 0 && cube_logged < 80) {
@@ -6867,7 +9688,8 @@ void ResolveStateLocked(const u8 *device_state, u32 flags, const ClearRect *sour
         // sa2-nx (2026-10-28, sa2_renut_colour_handover): left in the target's image, or (single-sampled)
         // copied as before (CopyColourResolveLocked: drawn or copied, then the host levels).
         // wwe2k14 (2026-11-10, wwe2k14_strip_handover): a run of strips, handed over whole at its first one.
-        const bool strip = StripOn() && !multisampled && slice == 0 && z == 0 && dest_level == 0 && src.y1 == 0 &&
+        const bool strip = !stretch && StripOn() && !multisampled && slice == 0 && z == 0 && dest_level == 0 &&
+                           src.y1 == 0 &&
                            src.y2 == int32_t(surface->height) && dest_x == src.x1 && dest_y == 0 &&
                            dest->width == surface->width && dest->height == surface->height &&
                            src.x2 - src.x1 < int32_t(surface->width);

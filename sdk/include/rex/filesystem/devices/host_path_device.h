@@ -54,6 +54,10 @@ class HostPathDevice : public Device {
   // and read-only devices leave it off (see a5c3a963 ghost-file fix).
   bool allow_share_delete() const { return allow_share_delete_; }
   const std::filesystem::path& host_path() const { return host_path_; }
+  // wwe2k14 (2026-11-20): a writable device whose contents never change in practice (DLC packages) may still use
+  // the on-disk index, at this path (call before Initialize). The validation pass (every directory listed again,
+  // name/type/size) throws a stale index away, as for the game tree.
+  void UseIndexAt(const std::filesystem::path& path) { index_override_ = path; }
 
   const std::string& name() const override { return name_; }
   uint32_t attributes() const override { return 0; }
@@ -78,6 +82,7 @@ class HostPathDevice : public Device {
   std::unique_ptr<Entry> root_entry_;
   bool read_only_;
   bool allow_share_delete_;
+  std::filesystem::path index_override_;
 };
 
 }  // namespace rex::filesystem

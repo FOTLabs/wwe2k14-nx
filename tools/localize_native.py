@@ -59,9 +59,18 @@ DEF = re.compile(r'^DEFINE_REX_FUNC\((\w+)\) \{$')
 # helper runs the call when it must, reading the arguments from ctx). A localized copy keeps the plain call (banjo-nx's
 # rule): its registers are locals, synced around calls only.
 MEMCALL_WRAP = re.compile(r'\bREX_MEM(?:CPY|SET)_CONST\(\d+, ((?:__imp__)?sub_[0-9A-F]{8}\(ctx, base\))\);')
+INLINE_CALL = re.compile(r'\bREX_INL\((sub_[0-9A-F]{8})\)\(ctx, base\);')
+
+
+def restore_inline_calls(text):
+    # inline_leaves.py runs after localization in a fresh codegen. A later
+    # standalone regeneration reads its processed output; its inl_sub_* bodies
+    # belong to the original TU, so the copy must call the original direct leaf.
+    return INLINE_CALL.sub(r'__imp__\1(ctx, base);', text)
 
 
 def plain_calls(text):
+    text = restore_inline_calls(text)
     return MEMCALL_WRAP.sub(r'\1;', text) if 'REX_MEM' in text else text
 
 
@@ -73,7 +82,7 @@ def build_index(gen):
     if os.path.exists(INDEX):
         try:
             cached = json.load(open(INDEX, encoding='utf-8'))
-            if cached.get('stamp') == stamp and cached.get('gen') == os.path.abspath(gen):
+            if cached.get('version') == 2 and cached.get('stamp') == stamp and cached.get('gen') == os.path.abspath(gen):
                 return cached['funcs']
         except (OSError, ValueError):
             pass
@@ -106,7 +115,7 @@ def build_index(gen):
                     f[1].add(m.group(1))
     out = {k: [sorted(v[0]), sorted(v[1]), v[2]] for k, v in funcs.items()}
     os.makedirs(os.path.dirname(INDEX), exist_ok=True)
-    json.dump({'gen': os.path.abspath(gen), 'stamp': stamp, 'funcs': out}, open(INDEX, 'w', encoding='utf-8'))
+    json.dump({'version': 2, 'gen': os.path.abspath(gen), 'stamp': stamp, 'funcs': out}, open(INDEX, 'w', encoding='utf-8'))
     return out
 
 
@@ -118,7 +127,7 @@ def native_hooks():
     # sa2-nx (2026-10-28): and the bulk copies' hooks.
     for inc in glob.glob(os.path.join(ROOT, 'app', 'generated', 'hot', 'localized_bulk_hooks_*.inc')):
         text += open(inc, encoding='utf-8').read()
-    names = set(re.findall(r'SA2_HOT_HOOK(?:_UNGUARDED|_COPY)?\(([0-9A-F]{8}),', text))
+    names = set(re.findall(r'SA2_HOT_HOOK(?:_UNGUARDED|_COPY|_DEFAULT)?\(([0-9A-F]{8}),', text))
     # wwe2k14 (2026-11-12): the native command-list writers (src/wwe2k14_native_cmdwrite.cpp, one CMDWRITE_FN line
     # each) read r3-r6 and r13 and write memory and r3-r11 only, all within their originals' reach; sub_82BB27D8's
     # other override (wwe2k14_stage_prof.cpp) only counts the call. So a call of one syncs what its original reaches
@@ -242,7 +251,7 @@ def find_body(gen, name, keep_memcalls=False):
         text = open(path, encoding='utf-8', errors='replace').read()
         m = re.search(r'^DEFINE_REX_FUNC\(' + name + r'\) \{\n(.*?)^\}\n', text, re.S | re.M)
         if m:
-            body = m.group(1) if keep_memcalls else plain_calls(m.group(1))
+            body = restore_inline_calls(m.group(1)) if keep_memcalls else plain_calls(m.group(1))
             return unleaf(body), path
     return None, None
 
@@ -352,7 +361,7 @@ def bulk(path, gen, shards, sync):
     """The bulk list's copies and their hook files (localized_bulk_hooks_<N>.inc)."""
     hot = os.path.join(ROOT, 'app', 'generated', 'hot')
     # The hand-made hooks only (not the bulk files of an earlier run, which name this list's own functions).
-    taken = set(re.findall(r'SA2_(?:HOT_HOOK(?:_UNGUARDED|_COPY)?|COPY_FOR_HOOK)\(([0-9A-F]{8}),',
+    taken = set(re.findall(r'SA2_(?:HOT_HOOK(?:_UNGUARDED|_COPY|_DEFAULT)?|COPY_FOR_HOOK)\(([0-9A-F]{8}),',
                            open(os.path.join(ROOT, 'app', 'src', 'cpu', 'sa2_hot_guest.cpp'), encoding='utf-8').read()))
     mentioned = other_hooks()
     entries, seen = [], set()

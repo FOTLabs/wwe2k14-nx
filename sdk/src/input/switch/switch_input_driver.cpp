@@ -42,6 +42,13 @@ REXCVAR_DECLARE(bool, input_rumble);  // input_system.cpp
 REXCVAR_DEFINE_BOOL(input_xbox_layout, true, "Input",
                     "Face buttons by position, as on an Xbox 360 pad (the bottom button, B, acts as A). "
                     "false = by letter: the Switch's A acts as A");
+// By label (2026-11-15, the user's choice for WWE 2K14): true overrides input_xbox_layout and maps the face buttons by
+// the letter printed on them (the Switch's A, the right button, confirms as the Xbox A did; B, the bottom one, backs
+// out). Applies wherever input_xbox_layout is read: the game's pad, the settings menu (window_switch.cpp) and the
+// button-prompt icons (texture_replace.cpp, wwe2k14_button_icons = auto then shows Xbox A as the Switch A).
+REXCVAR_DEFINE_BOOL(input_buttons_by_label, false, "Input",
+                    "Face buttons by the letter printed on them (the Switch's A acts as A, B as B, X as X, Y as Y); "
+                    "true overrides input_xbox_layout");
 
 // Remapping, per player: which Switch buttons press each Xbox 360 button, read at start (sa2.toml sections
 // [input_p1] and [input_p2]: a = "B, ZR" there is input_p1_a). Empty = the default (the layout above for A/B/X/Y; for
@@ -665,6 +672,12 @@ void SwitchInputDriver::StartRumble() {
     REXLOG_ERROR("Rumble: thread start failed: 0x{:08X}", rc);
   } else {
     REXLOG_INFO("Rumble: thread started on core {}", rumble->core);
+    const rex::input::RumbleTuning t = rex::input::RumbleTuningFromCvars();
+    REXLOG_INFO(
+        "Rumble: tuning strength {:.2f} floor {:.2f} cap {:.2f} gamma {:.2f} gate {:.2f} sustain {:.2f} kick {:.2f}/{:.0f} "
+        "ms fade {:.0f} ms release {:.0f} ms blend {:.2f} other_hand {:.2f} low {:.0f}-{:.0f} Hz high {:.0f}-{:.0f} Hz",
+        t.strength, t.floor, t.cap, t.gamma, t.gate, t.sustain, t.kick, t.kick_ms, t.fade_ms, t.release_ms, t.blend,
+        t.other_hand, t.low_hz, t.low_hz_hit, t.high_hz, t.high_hz_hit);
   }
 }
 
@@ -854,7 +867,8 @@ void SwitchInputDriver::Poll(size_t index) {
   }
   DispatchMenuShortcuts(slot, held);
   X_INPUT_GAMEPAD gamepad{};
-  const ButtonTable& table = g_tables[slot.ordinal == 1 ? 1 : 0][REXCVAR_GET(input_xbox_layout) ? 1 : 0];
+  const bool by_position = REXCVAR_GET(input_xbox_layout) && !REXCVAR_GET(input_buttons_by_label);
+  const ButtonTable& table = g_tables[slot.ordinal == 1 ? 1 : 0][by_position ? 1 : 0];
   uint16_t buttons = 0;
   for (int i = 0; i < 16; ++i) {
     if (held & table.buttons[i]) {
@@ -893,6 +907,7 @@ void SwitchInputDriver::Poll(size_t index) {
 
 /* From the profiler (switch_perf.cpp): turns the GPU A/B test lap on and off. */
 extern "C" void RexSwitchPerfToggleAb(void);
+extern "C" void RexFrameCaptureRequest(void);  // wwe2k14 (2026-11-20): input_system.cpp
 /*
  * The SDK menus, on the controller
  *
@@ -983,6 +998,16 @@ void SwitchInputDriver::DispatchMenuShortcuts(Slot& slot, uint64_t held) {
     }
   }
   slot.menu_shortcuts = applet_now ? (slot.menu_shortcuts | kBitApplet) : (slot.menu_shortcuts & ~kBitApplet);
+
+  // wwe2k14 (2026-11-20, wwe2k14_frame_capture): L+R+Minus captures the renderer's next frame (render/draw.cpp).
+  const uint64_t kBitCapture = uint64_t(1) << 10;
+  const bool capture_now = modifier && (held & HidNpadButton_Minus) != 0;
+  const bool capture_before = (slot.menu_shortcuts & kBitCapture) != 0;
+  if (capture_now && !capture_before) {
+    RexFrameCaptureRequest();
+    REXLOG_INFO("menu shortcut: frame capture");
+  }
+  slot.menu_shortcuts = capture_now ? (slot.menu_shortcuts | kBitCapture) : (slot.menu_shortcuts & ~kBitCapture);
 }
 
 void SwitchInputDriver::ShowControllerApplet() {

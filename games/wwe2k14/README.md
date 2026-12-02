@@ -182,7 +182,7 @@ gap is not Renut's alone. None of this predicts the console's CPU or GPU cost.
 
 Prepared 2026-11-05, not yet run on a console.
 
-    $env:NVK_SDK='F:/ufc3-work/mesa262/sdk'   # headers only with -NoNvk
+    $env:NVK_SDK='<mesa sdk folder>'   # headers only with -NoNvk
     tools/win/build_switch.ps1 -Jobs 4 -LtoJobs 4 -Pgo none -NoNvk -Reconfigure
     tools/win/package_wwe2k14.sh <staging folder>
 
@@ -272,7 +272,7 @@ Move these to one per-game file when the layers split:
 `assets/game_root` is a junction to the folder holding `default.xex` (not committed). `game_data_root` may be the disc image:
 
 ```bash
-out/pc/sa2.exe --game_data_root="D:/WWE 2K14 (USA, Europe) (En,Fr,De,Es,It)/WWE 2K14 (USA, Europe) (En,Fr,De,Es,It).iso"
+out/pc/sa2.exe --game_data_root="<your disc image>.iso"
 ```
 
 On the Switch the image would be read into RAM (`sdk/src/core/mapped_memory_switch.cpp`), so the disc has to be extracted to

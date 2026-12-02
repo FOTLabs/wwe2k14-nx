@@ -21,6 +21,9 @@
 #pragma once
 
 #include <cstdint>
+#if defined(__aarch64__) && defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
 
 #include <rex/types.h>
 
@@ -80,7 +83,18 @@ enum class TextureSign : u32 {
 struct TextureFetch {
   u32 dword[6] = {};
 
-  static TextureFetch FromGuest(const d3d::TextureFetchConstant &guest);
+  // renut-ultimate port 248 (banjo-nx): exactly 24 bytes, with no load beyond the fetch.
+  static TextureFetch FromGuest(const d3d::TextureFetchConstant &guest) {
+    TextureFetch fetch;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+    const auto* bytes = reinterpret_cast<const uint8_t*>(&guest);
+    vst1q_u32(fetch.dword, vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(bytes))));
+    vst1_u32(fetch.dword + 4, vreinterpret_u32_u8(vrev32_u8(vld1_u8(bytes + 16))));
+#else
+    for (u32 i = 0; i < 6; ++i) fetch.dword[i] = guest.dword[i];
+#endif
+    return fetch;
+  }
   // The constant D3DDevice_SetTexture builds from a texture header: its CPU
   // base and mip addresses become GPU addresses.
   static TextureFetch FromHeader(const d3d::TextureFetchConstant &header);

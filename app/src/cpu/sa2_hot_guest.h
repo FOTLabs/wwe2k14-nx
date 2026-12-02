@@ -142,8 +142,12 @@ inline uint32_t CountCopyCall(uint8_t slot, std::atomic<uint32_t>& shared, PPCCo
 
 // KEY: the enhancement key (sa2_cpu_native_*); NS: namespace of the n_*.h header; ADDR: hex address without 0x;
 // BYTES / HASH: tools/guest_code_hash.py ADDR; CMP: sa2::hot::Cmp::kReturn or kAll.
-#define SA2_HOT_HOOK(ADDR, KEY, DESC, NS, WRITES, CMP, BYTES, HASH)                                            \
-  SA2_ENHANCEMENT(g_enh_##ADDR, KEY, sa2::enh::kCpu, true, DESC);                                          \
+// wwe2k14 (2026-11-13): SA2_HOT_HOOK_DEFAULT gives the key's default (the hand-written maths natives are off in code,
+// on in sa2_switch.toml); SA2_HOT_HOOK keeps the old default, on.
+#define SA2_HOT_HOOK(ADDR, KEY, DESC, NS, WRITES, CMP, BYTES, HASH) \
+  SA2_HOT_HOOK_DEFAULT(ADDR, KEY, true, DESC, NS, WRITES, CMP, BYTES, HASH)
+#define SA2_HOT_HOOK_DEFAULT(ADDR, KEY, DEFAULT, DESC, NS, WRITES, CMP, BYTES, HASH)                           \
+  SA2_ENHANCEMENT(g_enh_##ADDR, KEY, sa2::enh::kCpu, DEFAULT, DESC);                                       \
   REX_EXTERN(__imp__sub_##ADDR);                                                                           \
   REX_HOOK_RAW(sub_##ADDR) {                                                                               \
     SA2_D3D_CENSUS_SCOPE(ADDR);                                                                            \
@@ -179,7 +183,25 @@ inline uint32_t CountCopyCall(uint8_t slot, std::atomic<uint32_t>& shared, PPCCo
 // to 2x the samples). Leaves and functions that only call the save/restore helpers got faster.
 #define SA2_HOT_HOOK_UNGUARDED(ADDR, KEY, DESC, NS, BYTES, HASH) SA2_HOT_HOOK_COPY(ADDR, KEY, false, DESC, NS, BYTES, HASH)
 // The same with the key's default given (round 3: copies with smart sync).
-#define SA2_HOT_HOOK_COPY(ADDR, KEY, DEFAULT, DESC, NS, BYTES, HASH)                               \
+// wwe2k14 (2026-11-13): a function with a hand-written native in sa2_hot_guest.cpp (SA2_HAND_NATIVE_<ADDR> below) has
+// one override, the native's hook: its bulk copy (in a localized_bulk_hooks_<N>.inc written before
+// tools/localize_native.py --bulk left the function out) expands to nothing. Preprocessor probe: a name defined as
+// "~, 1" selects SA2_HOT_HOOK_COPY_1 (nothing), any other address SA2_HOT_HOOK_COPY_0 (the copy).
+#define SA2_HAND_NATIVE_825D0618 ~, 1
+#define SA2_HAND_NATIVE_82296630 ~, 1
+#define SA2_HAND_NATIVE_82C32A88 ~, 1
+#define SA2_HAND_NATIVE_82C32BC0 ~, 1
+#define SA2_HAND_NATIVE_82C32DE0 ~, 1
+#define SA2_HAND_NATIVE_82C32EC8 ~, 1
+#define SA2_HOT_SECOND_(a, b, ...) b
+#define SA2_HOT_PROBE_(...) SA2_HOT_SECOND_(__VA_ARGS__, 0, 0)
+#define SA2_HOT_CAT_(a, b) a##b
+#define SA2_HOT_CAT(a, b) SA2_HOT_CAT_(a, b)
+#define SA2_HAS_HAND_NATIVE(ADDR) SA2_HOT_PROBE_(SA2_HAND_NATIVE_##ADDR)
+#define SA2_HOT_HOOK_COPY(ADDR, KEY, DEFAULT, DESC, NS, BYTES, HASH) \
+  SA2_HOT_CAT(SA2_HOT_HOOK_COPY_, SA2_HAS_HAND_NATIVE(ADDR))(ADDR, KEY, DEFAULT, DESC, NS, BYTES, HASH)
+#define SA2_HOT_HOOK_COPY_1(ADDR, KEY, DEFAULT, DESC, NS, BYTES, HASH)
+#define SA2_HOT_HOOK_COPY_0(ADDR, KEY, DEFAULT, DESC, NS, BYTES, HASH)                             \
   SA2_ENHANCEMENT(g_enh_##ADDR, KEY, sa2::enh::kCpu, DEFAULT, DESC);                            \
   REX_EXTERN(__imp__sub_##ADDR);                                                                \
   REX_HOOK_RAW(sub_##ADDR) {                                                                    \

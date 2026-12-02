@@ -89,25 +89,36 @@ void EndFrame(int every_s) {
 
 }  // namespace
 
-REX_HOOK_RAW(sub_82BB53D0) {
+// One command (its guest address) into the census. wwe2k14_native_cmdplay.cpp's player calls Note and
+// stageprof::OnCommand for the commands it runs without this hook, so the census and the stage profile count the same
+// commands either way.
+namespace wwe2k14::cmdcensus {
+bool Active() {
+  static const bool on = REXCVAR_GET(wwe2k14_cmd_census) > 0;
+  return on;
+}
+void Note(uint8_t *base, uint32_t addr) {
   static const int every_s = REXCVAR_GET(wwe2k14_cmd_census);
-  if (every_s > 0) [[unlikely]] {
-    const uint64_t frame = g_sa2_game_frames.load(std::memory_order_relaxed);
-    if (frame != g.frame) {
-      EndFrame(every_s);
-      g.frame = frame;
-    }
-    const uint32_t cursor = ctx.r4.u32;
+  const uint64_t frame = g_sa2_game_frames.load(std::memory_order_relaxed);
+  if (frame != g.frame) {
+    EndFrame(every_s);
+    g.frame = frame;
+  }
+  Cmd cmd{addr, {}};
+  std::memcpy(cmd.bytes, rex::memory::GuestPtr<const uint8_t *>(base, addr), 16);
+  g.cur.push_back(cmd);
+  uint32_t op;
+  std::memcpy(&op, cmd.bytes, 4);
+  op = __builtin_bswap32(op);
+  ++g.ops[op & 127];
+}
+}  // namespace wwe2k14::cmdcensus
+
+REX_HOOK_RAW(sub_82BB53D0) {
+  if (::wwe2k14::cmdcensus::Active()) [[unlikely]] {
     uint32_t addr;
-    std::memcpy(&addr, rex::memory::GuestPtr<const uint8_t *>(base, cursor), 4);
-    addr = __builtin_bswap32(addr);
-    Cmd cmd{addr, {}};
-    std::memcpy(cmd.bytes, rex::memory::GuestPtr<const uint8_t *>(base, addr), 16);
-    g.cur.push_back(cmd);
-    uint32_t op;
-    std::memcpy(&op, cmd.bytes, 4);
-    op = __builtin_bswap32(op);
-    ++g.ops[op & 127];
+    std::memcpy(&addr, rex::memory::GuestPtr<const uint8_t *>(base, ctx.r4.u32), 4);
+    ::wwe2k14::cmdcensus::Note(base, __builtin_bswap32(addr));
   }
   ::wwe2k14::stageprof::OnCommand();
   __imp__sub_82BB53D0(ctx, base);

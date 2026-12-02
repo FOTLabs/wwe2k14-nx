@@ -84,6 +84,21 @@ struct Writes {
     }
     r[n++] = {addr, len};
   }
+  // wwe2k14 (console83): optional inputs read outside the written ranges that another guest thread may change while
+  // the guard runs both versions (a matrix being rewritten). The guard snapshots them before the native and, on a
+  // difference, compares them again after the original: if they moved, the two runs did not read one snapshot and the
+  // difference is not counted. Call after the Add()s; a range overlapping a written range, or beyond the room, is
+  // left out (the guard then works as without it).
+  static constexpr int kMaxReads = 2;
+  static constexpr uint32_t kMaxReadBytes = 256;
+  Region in[kMaxReads];
+  int n_in = 0;
+  void Read(uint32_t addr, uint32_t len) {
+    if (!len || n_in >= kMaxReads || len > kMaxReadBytes || uint64_t(addr) + len > 0x100000000ull) return;
+    for (int i = 0; i < n; ++i)
+      if (uint64_t(addr) < uint64_t(r[i].addr) + r[i].len && uint64_t(r[i].addr) < uint64_t(addr) + len) return;
+    in[n_in++] = {addr, len};
+  }
 };
 
 // What the guard compares besides memory: kReturn = r3, f1 and the non-volatile registers (the CRT natives, which

@@ -26,6 +26,7 @@
 #include <unordered_set>
 
 #include <rex/hook.h>
+#include <rex/cvar.h>
 
 #include "renut_engine/gpu/banjo_renut_select.h"
 #include <rex/types.h>
@@ -43,6 +44,10 @@
 #include "renut_engine/gpu/backend/video.h"
 
 using namespace renut::gpu;
+
+REXCVAR_DEFINE_BOOL(sa2_renut_texture_cpu_readback, true, "SA2",
+                   "Copy GPU-written RGBA8 textures to guest memory when the CPU locks them");
+REXCVAR_DECLARE(bool, wwe2k14_asset_trace);
 
 // N&B's XMemFree (0x822399D8), its own allocator (not D3D code): for the
 // memory of resources N&B's code allocated itself. sa2-nx: SA2's XMemFree
@@ -1702,4 +1707,24 @@ BANJO_RENUT_HOOK_RAW(sub_82CAD760) {
     ReleaseGuestDeclarationLocked(resource);
   });
   __imp__sub_82CAD760(ctx, base);
+}
+
+// D3DTexture_LockRect. WWE's manager material generator reads its resolved
+// RGBA8 levels here, then compresses them to DXT1 in guest code. Waiting for
+// the fence alone leaves the pixels in the host GPU image.
+BANJO_RENUT_HOOK_RAW(sub_82CA8628) {
+  const u32 texture = ctx.r3.u32, level = ctx.r4.u32, locked = ctx.r5.u32;
+  __imp__sub_82CA8628(ctx, base);
+  // This release-library entry point is void: r3 is a scratch value, not an HRESULT.
+  if (!locked || !LoadU32(locked + 4) || !REXCVAR_GET(sa2_renut_texture_cpu_readback) ||
+      (LoadU32(texture + 0x20) & 63) != 6) return;
+  render_thread::Queue([texture, level] {
+    const bool copied = Video::ReadbackTextureToGuestLocked(texture, level);
+    if (!copied && REXCVAR_GET(wwe2k14_asset_trace)) {
+      const auto* t = FindHostTextureLocked(texture);
+      RGPU_INFO("[readback] lock {:08X} level {} no copy: found {} GPU-written {} scale {} format {}",
+                 texture, level, t != nullptr, t && t->gpu_written, t ? t->scale.code : 0, t ? uint32_t(t->host_format) : 0);
+    }
+  });
+  render_thread::Drain();
 }
