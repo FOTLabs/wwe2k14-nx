@@ -19,6 +19,13 @@ The release's `README.txt` has the manual steps.
 
 See [docs/building.md](docs/building.md). The installer page lives in [`installer/`](installer/).
 
+More on how the port works:
+
+- [HD rumble](docs/rumble.md): how the game's vibration maps to the Joy-Con's HD rumble, and its settings.
+- [The deko3d renderer](docs/deko3d-renderer-guide.md): making a deko3d renderer for a ReXGlue Switch port, step by step.
+- [Enhancements](docs/enhancements.md): every performance change, its setting and what it measured.
+- [CPU optimisation rounds](docs/cpu-rounds.md): the CPU work the port builds on, how each change was found and checked.
+
 The base is [sa2-nx](https://github.com/ChanseyIsTheBest/sa2-nx) and
 [renut_nx_ultimate_base](https://github.com/ChanseyIsTheBest/renut_nx_ultimate_base) (ChanseyIsTheBest). WWE's function
 boundaries come from [wwe2k14-recomp](https://github.com/Jarrodfeng/wwe2k14-recomp).
