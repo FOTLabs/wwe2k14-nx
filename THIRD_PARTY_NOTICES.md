@@ -59,7 +59,7 @@ Libraries used by the SDK, the NRO and the code generator. Their sources are in 
 | [utfcpp](https://github.com/nemtrif/utfcpp) | BSL-1.0 |
 | [CLI11](https://github.com/CLIUtils/CLI11) | BSD-3-Clause |
 | [aes_128](https://github.com/openluopworld/aes_128) by LuoPeng, [tiny-AES-c](https://github.com/kokke/tiny-AES-c) | see the license file of each in the fetched tree (`sdk/thirdparty/aes_128`, `sdk/thirdparty/tiny-aes-c`) |
-| disruptorplus, the RenderDoc API header and the PowerPC disassembler (`disasm`) as shipped with ReXGlue SDK v0.10.0 | see the license file of each in the fetched tree |
+| disruptorplus, the RenderDoc API header, the PowerPC disassembler (`disasm`), `crypto` (SHA, RC4, AES, DES), `dxbc`, [inja](https://github.com/pantor/inja) (MIT), [stb](https://github.com/nothings/stb) and [Tracy](https://github.com/wolfpld/tracy) (BSD-3-Clause), as shipped with ReXGlue SDK v0.10.0 | see the license file of each in the fetched tree |
 | [libnx](https://github.com/switchbrew/libnx) and the devkitA64 runtime (newlib, libstdc++) | ISC; newlib and GCC runtime licenses |
 | Zstandard, from devkitPro's Switch portlibs (the shader packages); zlib and Expat were linked for Mesa up to 1.0.2.1 | BSD-3-Clause; zlib License; MIT |
 

@@ -2,14 +2,13 @@
 
 This guide covers how sa2-nx went from a Vulkan renderer on NVK (up to 1.0.2.1) to Renut's Direct3D-level renderer on
 deko3d, the Switch's own graphics API (1.0.3). It is written for the next port that wants the same, in the order of
-work that kept the picture checkable at every step. It assumes the port already boots and plays on the PC
-([porting-guide.md](porting-guide.md), sections 1-4).
+work that kept the picture checkable at every step. It assumes the port already boots and plays on the PC.
 
 The route is banjo-nx's (Banjo-Kazooie: Nuts & Bolts), which built the deko3d back end and the shader pipeline and
 wrote them up for the sibling ports in `docs/deko3d-native-renderer-kit.md`. peggle2-nx made the shaders in the
 installer page, and futari-nx added the frame latency probe and the deferred chain. This guide adds what SA2 needed on
 top: a second XDK layout, a game whose speed follows its frame rate, and a release with no game shaders inside the
-NRO. The full record, with every measurement, is [renut-renderer.md](renut-renderer.md).
+NRO.
 
 ## Contents
 
