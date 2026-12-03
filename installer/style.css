@@ -74,3 +74,5 @@ code { font: 13px ui-monospace, Consolas, monospace; background: #0003; padding:
 a { color: var(--accent-soft); }
 footer { margin-top: 26px; text-align: center; font-size: 12px; color: var(--muted); }
 footer p { margin: 8px 0; }
+footer .thanks { margin-bottom: 14px; font-size: 13px; }
+footer .thanks a { color: var(--accent-soft); }
