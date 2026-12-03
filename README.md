@@ -8,10 +8,14 @@ or in the releases.
 
 ## Play
 
+Needs Atmosphère and [Sphaira](https://github.com/ITotalJustice/sphaira).
+
 1. Get the newest release from [Releases](https://github.com/FOTLabs/wwe2k14-nx/releases).
 2. Make the game folder with the **[installer page](https://fotlabs.github.io/wwe2k14-nx/)**. It reads your Xbox 360
    disc image in the browser (nothing is uploaded) and writes `switch/wwe2k14-nx/` to the microSD card.
-3. Launch through a title override (hold R while starting a game) for full memory.
+3. In Sphaira, find WWE 2K14, press X for Options, choose Install Forwarder, set Address Space to 39-bit, choose
+   Create Forwarder, then start the game from the Home Screen. Start it through the forwarder: that is how it gets all
+   four CPU cores (a title takeover can't).
 
 The release's `README.txt` has the manual steps.
 

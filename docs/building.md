@@ -55,8 +55,8 @@ sdmc:/switch/wwe2k14-nx/
     game_root/         every file of the disc
 ```
 
-`tools/win/package_wwe2k14.sh <folder>` copies the NRO and the settings. Launch through a title override (hold R while
-starting a game) for full memory.
+`tools/win/package_wwe2k14.sh <folder>` copies the NRO and the settings. Start it through a Sphaira forwarder
+(Address Space 39-bit) so it gets all four CPU cores; see the README.
 
 ## PC build
 
